@@ -26,9 +26,14 @@ class HubBotsTest {
     private val bots = mutableListOf<JsonObject>()
     private val chats = mutableListOf<JsonObject>()
     private val availabilityOverrides = mutableMapOf<String, JsonObject>()
+    private val directConversations = mutableMapOf<String, String>()
+    private val directBodies = mutableListOf<Pair<String?, JsonObject>>()
+    private val sentMessageBodies = mutableListOf<JsonObject>()
+    private val cancelledJobs = mutableListOf<Pair<String, String>>()
+    private var messageReceiptOverride: ((JsonObject) -> JsonObject)? = null
     private var saved: HubState? = null
 
-    private val port = HubPort { _, path, _, _, _ ->
+    private val port = HubPort { _, path, _, body, id ->
         paths += path
         if (revoked) throw Revoked()
         if (mustChangePassword && path != "health") throw MustChangePassword()
@@ -36,13 +41,13 @@ class HubBotsTest {
         if (path in missing) throw HubRejected(405)
         buildJsonObject {
             put("ok", true)
-            when (path) {
-                "health" -> {
+            when {
+                path == "health" -> {
                     put("protocolVersion", PROTOCOL); put("hubId", "h"); put("minClientVersion", "0.1.0")
                     put("serverTimeMs", 1000)
                 }
-                "conversations/previews" -> put("previews", JsonArray(chats))
-                "directory/bots/availability" -> put("bots", JsonArray(bots.map { bot ->
+                path == "conversations/previews" -> put("previews", JsonArray(chats))
+                path == "directory/bots/availability" -> put("bots", JsonArray(bots.map { bot ->
                     val routeObj = bot.getValue("route").jsonObject
                     val key = BotRoute(
                         routeObj.id("hubId"),
@@ -58,11 +63,81 @@ class HubBotsTest {
                         })
                     }
                 }))
-                "directory/bots" -> put("bots", JsonArray(bots))
-                "bot-groups" -> putJsonArray("groups") {
+                path == "directory/bots" -> put("bots", JsonArray(bots))
+                path == "bot-groups" -> putJsonArray("groups") {
                     groups.forEach { (id, name) -> addJsonObject {
                         put("groupId", id); put("name", name); put("accountId", "u")
                     } }
+                }
+                path == "conversations/direct" -> {
+                    val reqBody = requireNotNull(body)
+                    directBodies += id to reqBody
+                    val routeKey = reqBody.id("targetRouteKey")
+                    val targetRoute = reqBody.getValue("targetRoute").jsonObject
+                    val existing = directConversations[routeKey]
+                    val convId = existing ?: "dm_${directConversations.size + 1}".also {
+                        directConversations[routeKey] = it
+                    }
+                    val created = existing == null
+                    val conv = buildJsonObject {
+                        put("conversationId", convId)
+                        put("hubId", "h")
+                        put("accountId", "u")
+                        put("kind", "dm")
+                        put("title", reqBody.string("title") ?: targetRoute.id("botId"))
+                        put("primaryBotRoute", targetRoute)
+                        put("pinned", false)
+                        put("updatedAtMs", 1000L)
+                    }
+                    if (created) {
+                        chats += chat(
+                            convId,
+                            targetRoute.botRoute(),
+                            pinned = false,
+                            at = 1000L
+                        )
+                    }
+                    put("created", created)
+                    put("deduplicated", !created)
+                    put("conversation", conv)
+                    put("data", conv)
+                    put("directDmCapability", if (targetRoute.id("providerId") == "grok") "remote_isolated_relay" else "cloud_direct")
+                }
+                path.startsWith("conversations/") && path.endsWith("/messages") -> {
+                    val reqBody = requireNotNull(body)
+                    sentMessageBodies += reqBody
+                    val roomId = path.removePrefix("conversations/").removeSuffix("/messages")
+                    val extra = messageReceiptOverride?.invoke(reqBody)
+                    put("data", buildJsonObject {
+                        put("conversationId", roomId)
+                        put("messageId", "msg_${sentMessageBodies.size}")
+                        put("text", reqBody.field("text"))
+                    })
+                    extra?.forEach { (k, v) -> put(k, v) }
+                }
+                path.startsWith("conversations/") && path.endsWith("/snapshot") -> {
+                    val roomId = path.removePrefix("conversations/").removeSuffix("/snapshot")
+                    put("conversation", buildJsonObject {
+                        put("conversationId", roomId)
+                        put("accountId", "u")
+                        put("kind", "dm")
+                        put("hubId", "h")
+                    })
+                    put("resumeCursor", "cur_1")
+                    putJsonArray("messages") {}
+                }
+                path.startsWith("conversations/") && path.contains("/relay-jobs/") && path.endsWith("/cancel") -> {
+                    val trimmed = path.removePrefix("conversations/").removeSuffix("/cancel")
+                    val roomId = trimmed.substringBefore("/relay-jobs/")
+                    val jobId = trimmed.substringAfter("/relay-jobs/")
+                    cancelledJobs += roomId to jobId
+                    put("job", buildJsonObject {
+                        put("jobId", jobId)
+                        put("conversationId", roomId)
+                        put("state", "cancelled")
+                        put("cancellationOutcome", "queued_cancelled")
+                        put("updatedAtMs", 2000L)
+                    })
                 }
                 else -> error(path)
             }
@@ -116,7 +191,7 @@ class HubBotsTest {
         assertEquals(listOf("工作" to listOf("C"), "生活" to listOf("B")), home.groups.map { it.name to it.bots.names() })
         assertEquals("star" to "red", home.pinned.single().hub!!.run { shape to color })
         assertEquals(HomeTarget.HUB, home.pinned.single().target(false))
-        assertEquals(HomeTarget.NONE, home.groups[0].bots.single().target(false))
+        assertEquals(HomeTarget.OPEN_DM, home.groups[0].bots.single().target(false))
     }
 
     @Test fun theSameBotAppearsOnceAndDesktopOnlyBotsStay() {
@@ -270,14 +345,15 @@ class HubBotsTest {
         val ownRow = home.groups.single().bots.single()
         assertEquals("A", ownRow.hub!!.name)
         assertNull(ownRow.chat)
-        assertEquals(HomeTarget.NONE, ownRow.target(canSend = false))
+        assertEquals(HomeTarget.OPEN_DM, ownRow.target(canSend = false))
 
         // Surviving a restart with empty previews must not resurrect deleted/revoked chats or peer Bots.
         val restored = Json.decodeFromString<HubState>(Json.encodeToString(saved!!))
         val restoredHome = client(restored).home()
         assertTrue(restoredHome.pinned.isEmpty())
         assertEquals(listOf("A"), restoredHome.all.names())
-        assertEquals(HomeTarget.NONE, restoredHome.all.single().target(canSend = false))
+        assertNull(restoredHome.all.single().chat)
+        assertEquals(HomeTarget.OPEN_DM, restoredHome.all.single().target(canSend = false))
     }
 
     @Test fun expiredPreviewsOnRestartKeepLastValidChats() {
@@ -480,5 +556,305 @@ class HubBotsTest {
         groups = (1..1001).map { "g$it" to "Group $it" }
         val client = client()
         assertThrows(IllegalArgumentException::class.java) { client.refreshBots() }
+    }
+
+    @Test fun capabilityParsingDistinguishesReadyOfflineQueueableAndManualBridge() {
+        val cloudReady = route("cloud-1", provider = "gemini")
+        val localOnline = route("local-grok", provider = "grok")
+        val localOffline = route("local-muse", provider = "meta-muse")
+        val dotManual = route("local-dot", provider = "dot")
+        val legacyDot = route("legacy-dot", provider = "dot")
+        bots += listOf(
+            bot(cloudReady, "Gemini", online = true),
+            bot(localOnline, "Grok", node = "node-a", online = true),
+            bot(localOffline, "Muse", node = "node-a", online = false),
+            bot(dotManual, "Dot", node = "node-a", online = true),
+            bot(legacyDot, "LegacyDot", node = "node-a", online = true)
+        )
+        availabilityOverrides[cloudReady.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+        availabilityOverrides[localOnline.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "remote_isolated_relay")
+            put("directDmState", "local_online")
+            put("isAvailable", false)
+            put("compactLabel", "仅直聊")
+        }
+        availabilityOverrides[localOffline.key] = buildJsonObject {
+            put("directDmAvailable", false)
+            put("directDmExecutionCapability", "remote_isolated_relay")
+            put("directDmState", "waiting_local_node")
+            put("isAvailable", false)
+            put("compactLabel", "等待本地节点")
+        }
+        availabilityOverrides[dotManual.key] = buildJsonObject {
+            put("directDmAvailable", false)
+            put("directDmExecutionCapability", "catalog_only_manual_bridge")
+            put("directDmState", "catalog_only_manual_bridge")
+            put("isAvailable", false)
+            put("compactLabel", "仅目录/手工")
+            put("officialWebUrl", "https://chatgpt.com/dots")
+        }
+        // legacyDot intentionally omits directDmExecutionCapability to test older Hub fallback.
+        val client = client()
+        client.refreshBots()
+        val homeRows = client.home().all.associateBy { it.hub!!.route.key }
+
+        assertEquals(DirectDmStatus.READY, homeRows.getValue(cloudReady.key).hub!!.directDmStatus())
+        assertEquals(HomeTarget.OPEN_DM, homeRows.getValue(cloudReady.key).target(false))
+
+        assertEquals(DirectDmStatus.READY, homeRows.getValue(localOnline.key).hub!!.directDmStatus())
+        assertTrue(homeRows.getValue(localOnline.key).hub!!.available)
+        assertEquals(HomeTarget.OPEN_DM, homeRows.getValue(localOnline.key).target(false))
+
+        assertEquals(DirectDmStatus.OFFLINE_QUEUEABLE, homeRows.getValue(localOffline.key).hub!!.directDmStatus())
+        assertFalse(homeRows.getValue(localOffline.key).hub!!.available)
+        assertEquals(HomeTarget.OPEN_DM, homeRows.getValue(localOffline.key).target(false))
+
+        assertEquals(DirectDmStatus.MANUAL_BRIDGE, homeRows.getValue(dotManual.key).hub!!.directDmStatus())
+        assertFalse(homeRows.getValue(dotManual.key).hub!!.available)
+        assertEquals("https://chatgpt.com/dots", homeRows.getValue(dotManual.key).hub!!.officialWebUrl)
+        assertEquals(HomeTarget.MANUAL_BRIDGE, homeRows.getValue(dotManual.key).target(false))
+
+        // Older Hub without directDmExecutionCapability still fails closed on local dot.
+        assertEquals(DirectDmStatus.MANUAL_BRIDGE, homeRows.getValue(legacyDot.key).hub!!.directDmStatus())
+        assertFalse(homeRows.getValue(legacyDot.key).hub!!.available)
+        assertEquals(HomeTarget.MANUAL_BRIDGE, homeRows.getValue(legacyDot.key).target(false))
+    }
+
+    @Test fun openDirectDmIdempotentlyCreatesAndUpdatesChatsForCloudAndOnlineLocalBots() {
+        val cloud = route("cloud-gem", provider = "gemini")
+        val localGrok = route("local-grok", provider = "grok")
+        bots += listOf(
+            bot(cloud, "Gemini", "g1", online = true),
+            bot(localGrok, "Grok", "g1", node = "node-a", online = true)
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+        }
+        availabilityOverrides[localGrok.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "remote_isolated_relay")
+            put("directDmState", "local_online")
+            put("isAvailable", false)
+        }
+        val client = client()
+        client.refreshBots()
+        assertTrue(client.state.botList!!.chats.isEmpty())
+
+        val firstCloud = client.openDirectDm(cloud, title = "Gemini")
+        val secondCloud = client.openDirectDm(cloud, title = "Gemini")
+        assertTrue(firstCloud.created)
+        assertTrue(secondCloud.deduplicated)
+        assertEquals(firstCloud.conversationId, secondCloud.conversationId)
+        assertEquals(firstCloud.conversationId, client.state.botList!!.chats[cloud.key]?.room)
+        assertEquals(firstCloud.conversationId, saved!!.botList!!.chats[cloud.key]?.room)
+
+        val firstLocal = client.openDirectDm(localGrok, title = "Grok")
+        val secondLocal = client.openDirectDm(localGrok, title = "Grok")
+        assertTrue(firstLocal.created)
+        assertTrue(secondLocal.deduplicated)
+        assertEquals(firstLocal.conversationId, secondLocal.conversationId)
+        assertEquals("remote_isolated_relay", firstLocal.directDmCapability)
+        assertEquals(firstLocal.conversationId, client.state.botList!!.chats[localGrok.key]?.room)
+        assertNotEquals(firstCloud.conversationId, firstLocal.conversationId)
+
+        // Wire targetRouteKey uses `::` matching Rust Hub, and Idempotency-Key is non-blank.
+        assertEquals(cloud.wireKey, directBodies[0].second.id("targetRouteKey"))
+        assertEquals(localGrok.wireKey, directBodies[2].second.id("targetRouteKey"))
+        assertTrue(directBodies.all { !it.first.isNullOrBlank() })
+
+        // Home rows now point directly to HUB conversations.
+        val rows = client.home().all.associateBy { it.hub!!.route.key }
+        assertEquals(HomeTarget.HUB, rows.getValue(cloud.key).target(false))
+        assertEquals(HomeTarget.HUB, rows.getValue(localGrok.key).target(false))
+    }
+
+    @Test fun openDirectDmBlocksCatalogOnlyManualBridgeWithoutNetworkRequest() {
+        val dot = route("dot-1", provider = "dot")
+        bots += bot(dot, "Dot", node = "node-a", online = true)
+        availabilityOverrides[dot.key] = buildJsonObject {
+            put("directDmAvailable", false)
+            put("directDmExecutionCapability", "catalog_only_manual_bridge")
+            put("directDmState", "catalog_only_manual_bridge")
+            put("officialWebUrl", "https://chatgpt.com/dots")
+        }
+        val client = client()
+        client.refreshBots()
+        paths.clear()
+
+        val thrown = assertThrows(DirectDmUnsupported::class.java) {
+            client.openDirectDm(dot, title = "Dot")
+        }
+        assertEquals("https://chatgpt.com/dots", thrown.officialWebUrl)
+        assertTrue("Must not send any request for catalog_only_manual_bridge", paths.isEmpty())
+
+        // Even before refreshBots() loads botList, dot fails closed with zero network calls.
+        val cold = client()
+        assertThrows(DirectDmUnsupported::class.java) { cold.openDirectDm(dot) }
+        assertTrue(paths.isEmpty())
+    }
+
+    @Test fun offlineQueuePolicyFailClosedPromptsThenQueueCancellableAndCancel() {
+        val localGrok = route("local-grok", provider = "grok")
+        bots += bot(localGrok, "Grok", node = "node-a", online = false)
+        availabilityOverrides[localGrok.key] = buildJsonObject {
+            put("directDmAvailable", false)
+            put("directDmExecutionCapability", "remote_isolated_relay")
+            put("directDmState", "waiting_local_node")
+        }
+        val client = client()
+        client.refreshBots()
+        val dm = client.openDirectDm(localGrok, title = "Grok")
+
+        messageReceiptOverride = { body ->
+            if (body.string("offlineQueuePolicy") == OFFLINE_QUEUE_CANCELLABLE) {
+                buildJsonObject {
+                    putJsonArray("routingReceipts") {
+                        addJsonObject {
+                            put("routeKey", localGrok.wireKey)
+                            put("deliveryStatus", "queued_offline")
+                            put("relayJobId", "grj_offline_1")
+                            put("relayState", "queued_offline")
+                            put("queueable", true)
+                            put("expiresAtMs", 901_000L)
+                            put("errorCode", "NODE_OFFLINE")
+                        }
+                    }
+                    putJsonArray("relayJobs") {
+                        addJsonObject {
+                            put("jobId", "grj_offline_1")
+                            put("conversationId", dm.conversationId)
+                            put("state", "queued_offline")
+                            put("status", "queued_offline")
+                            put("targetRouteKey", localGrok.wireKey)
+                            put("expiresAtMs", 901_000L)
+                            put("errorCode", "NODE_OFFLINE")
+                        }
+                    }
+                }
+            } else {
+                buildJsonObject {
+                    putJsonArray("routingReceipts") {
+                        addJsonObject {
+                            put("routeKey", localGrok.wireKey)
+                            put("deliveryStatus", "node_offline_queueable")
+                            put("queueable", true)
+                            put("errorCode", "NODE_OFFLINE")
+                            put("queueableHint", "Confirm with offlineQueuePolicy=queue_cancellable")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 1: Default fail_closed surfaces explicit prompt and creates zero queued jobs.
+        client.enqueue(dm.conversationId, "hello offline")
+        client.sync(dm.conversationId)
+        assertNull(sentMessageBodies.last()["offlineQueuePolicy"])
+        assertNotNull(client.offlineQueuePrompt(dm.conversationId))
+        assertTrue(client.relayJobs(dm.conversationId).isEmpty())
+
+        // Step 2: Explicit user opt-in with queue_cancellable creates queued_offline job.
+        val prompt = client.offlineQueuePrompt(dm.conversationId)!!
+        client.enqueue(
+            room = dm.conversationId,
+            text = prompt.text,
+            offlineQueuePolicy = OFFLINE_QUEUE_CANCELLABLE,
+            offlineQueueTtlMs = DEFAULT_OFFLINE_QUEUE_TTL_MS
+        )
+        client.sync(dm.conversationId)
+        assertEquals(OFFLINE_QUEUE_CANCELLABLE, sentMessageBodies.last().string("offlineQueuePolicy"))
+        assertEquals(DEFAULT_OFFLINE_QUEUE_TTL_MS, sentMessageBodies.last()["offlineQueueTtlMs"]?.jsonPrimitive?.longOrNull)
+        assertNull(client.offlineQueuePrompt(dm.conversationId))
+        val queuedJob = client.relayJobs(dm.conversationId).single()
+        assertEquals("queued_offline", queuedJob.state)
+        assertTrue(queuedJob.isCancellable)
+        assertTrue(describeRelayJobStatus(queuedJob).contains("离线队列"))
+
+        // Step 3: Cancel queued_offline job cleanly.
+        val cancelled = client.cancelRelayJob(dm.conversationId, queuedJob.jobId)
+        assertEquals("cancelled", cancelled.state)
+        assertEquals("queued_cancelled", cancelled.cancellationOutcome)
+        assertEquals(listOf(dm.conversationId to "grj_offline_1"), cancelledJobs)
+        assertTrue(describeRelayJobStatus(cancelled).contains("已取消"))
+    }
+
+    @Test fun relayJobStreamingProgressIgnoresStaleTransientAfterTerminalAndWipesOnRevoke() {
+        val localGrok = route("local-grok", provider = "grok")
+        bots += bot(localGrok, "Grok", node = "node-a", online = true)
+        chats += chat("room-dm", localGrok)
+        val client = client()
+        client.refreshBots()
+
+        val streaming = parseRelayJobSnapshot("room-dm", buildJsonObject {
+            put("jobId", "grj_live_1")
+            put("conversationId", "room-dm")
+            put("state", "running")
+            put("transient", true)
+            put("progressPreview", "正在整理回复内容…")
+            put("progressPhase", "streaming")
+            put("updatedAtMs", 100L)
+        })!!
+        client.handleRelayJobEvent("room-dm", streaming)
+        val active = client.relayJobs("room-dm").single()
+        assertEquals("正在整理回复内容…", active.progressPreview)
+        assertTrue(active.isCancellable)
+
+        val completed = parseRelayJobSnapshot("room-dm", buildJsonObject {
+            put("jobId", "grj_live_1")
+            put("conversationId", "room-dm")
+            put("state", "completed")
+            put("transient", false)
+            put("updatedAtMs", 200L)
+        })!!
+        client.handleRelayJobEvent("room-dm", completed)
+        assertNull(client.relayJobs("room-dm").single().progressPreview)
+        assertTrue(client.relayJobs("room-dm").single().isTerminal)
+
+        // Late transient heartbeat after completion must never resurrect progress or active state.
+        client.handleRelayJobEvent("room-dm", streaming)
+        assertEquals("completed", client.relayJobs("room-dm").single().state)
+        assertNull(client.relayJobs("room-dm").single().progressPreview)
+
+        // Terminal copy checks for revoked_cancelled and timeout.
+        val revokedJob = parseRelayJobSnapshot("room-dm", buildJsonObject {
+            put("jobId", "grj_rev"); put("conversationId", "room-dm"); put("state", "revoked_cancelled")
+        })!!
+        val timeoutJob = parseRelayJobSnapshot("room-dm", buildJsonObject {
+            put("jobId", "grj_to"); put("conversationId", "room-dm"); put("state", "timeout")
+            put("errorCode", "OFFLINE_QUEUE_TTL_EXPIRED")
+        })!!
+        assertTrue(describeRelayJobStatus(revokedJob).contains("撤销"))
+        assertTrue(describeRelayJobStatus(timeoutJob).contains("超时"))
+
+        // Single-room MEMBERSHIP_REVOKED wipes room relay jobs cleanly.
+        client.handleStreamSignal("room-dm", StreamSignal.MEMBERSHIP_REVOKED)
+        assertTrue(client.relayJobs("room-dm").isEmpty())
+    }
+
+    @Test fun openDirectDmAndCancelRelayJobRespectMustChangePasswordAndReadOnlyScope() {
+        val cloud = route("cloud-gem", provider = "gemini")
+        bots += bot(cloud, "Gemini", online = true)
+        chats += chat("room-1", cloud)
+        val prepared = client()
+        prepared.refreshBots()
+        paths.clear()
+
+        val pwdGated = client(prepared.state.copy(mustChangePassword = true))
+        assertThrows(MustChangePassword::class.java) { pwdGated.openDirectDm(cloud) }
+        assertThrows(MustChangePassword::class.java) { pwdGated.cancelRelayJob("room-1", "grj_1") }
+        assertTrue(paths.isEmpty())
+
+        val readOnly = client(prepared.state.copy(grant = prepared.state.grant!!.copy(syncWrite = false)))
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnly.openDirectDm(cloud) }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnly.cancelRelayJob("room-1", "grj_1") }.status)
+        assertTrue(paths.isEmpty())
     }
 }

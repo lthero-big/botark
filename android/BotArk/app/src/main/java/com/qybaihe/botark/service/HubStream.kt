@@ -6,13 +6,18 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal enum class StreamSignal { READY, PONG, EVENT, CONFIG_CHANGED, DISCONNECTED, DEVICE_REVOKED, USER_DISABLED, MEMBERSHIP_REVOKED }
+internal enum class StreamSignal {
+    READY, PONG, EVENT, RELAY_PROGRESS, CONFIG_CHANGED, DISCONNECTED, DEVICE_REVOKED, USER_DISABLED, MEMBERSHIP_REVOKED
+}
 
 // Lifecycle owner closes this handle on room change, background or account switch.
 // Only a committed snapshot cursor is resumable: replay batches can share a final cursor.
 internal class HubStream(
-    private val profile: HubProfile, private val device: String, private val room: String?,
-    private val notify: (StreamSignal) -> Unit
+    private val profile: HubProfile,
+    private val device: String,
+    private val room: String?,
+    private val notify: (StreamSignal) -> Unit,
+    private val onRelayJobUpdate: (RelayJobSnapshot) -> Unit = {}
 ) : WebSocketListener(), AutoCloseable {
     private val ended = AtomicBoolean()
     // A connection-local replay window. After reconnect the durable run ledger
@@ -69,13 +74,20 @@ internal class HubStream(
                     val type = (event["type"] ?: event["eventType"]) as? JsonPrimitive ?: return
                     when (type.content) {
                         // Only invalidate the authenticated list. Never consume a projected payload.
-                        "bot.updated", "conversation.updated", "config.changed" -> StreamSignal.CONFIG_CHANGED
+                        "bot.updated", "bot.revoked", "conversation.updated", "config.changed" -> StreamSignal.CONFIG_CHANGED
                         "collab_run.updated", "collab_thread.updated" -> {
                             event.string("eventId")?.takeIf { it.isNotBlank() }?.let {
                                 if (!collaborationEvents.add(id.content to it)) return
                                 if (collaborationEvents.size > 512) collaborationEvents.remove(collaborationEvents.first())
                             }
                             StreamSignal.EVENT
+                        }
+                        "group_relay.job_updated" -> {
+                            if (id.content != room || room == "__hub__") return
+                            val payload = event["payload"] as? JsonObject ?: return
+                            val snapshot = parseRelayJobSnapshot(id.content, payload) ?: return
+                            onRelayJobUpdate(snapshot)
+                            if (snapshot.transient && snapshot.isActive) StreamSignal.RELAY_PROGRESS else StreamSignal.EVENT
                         }
                         "message.created", "message.edited", "message.deleted", "attachment.attached",
                         "conversation.created", "participant.added", "participant.updated", "participant.removed",
@@ -105,7 +117,7 @@ internal class HubStream(
             }
         }.getOrDefault(StreamSignal.DISCONNECTED)
         when (signal) {
-            StreamSignal.READY, StreamSignal.EVENT, StreamSignal.CONFIG_CHANGED, StreamSignal.PONG -> notify(signal)
+            StreamSignal.READY, StreamSignal.EVENT, StreamSignal.RELAY_PROGRESS, StreamSignal.CONFIG_CHANGED, StreamSignal.PONG -> notify(signal)
             else -> end(webSocket, signal)
         }
     }

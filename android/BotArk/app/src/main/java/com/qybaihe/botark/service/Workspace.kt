@@ -16,6 +16,7 @@ internal data class BotRoute(
     @SerialName("botId") val bot: String
 ) {
     val key get() = listOf(hub, provider, account, bot).joinToString("") { "${it.length}:$it" }
+    val wireKey get() = listOf(hub, provider, account, bot).joinToString("::")
     fun accepts(message: SyncedMessage) = message.botId == bot &&
         (message.accountId.isBlank() || message.accountId == account)
 }

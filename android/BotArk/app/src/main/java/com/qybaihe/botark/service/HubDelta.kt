@@ -63,7 +63,7 @@ internal fun mergePage(profile: HubProfile, room: String, base: JsonObject, page
                 if (existing == null) rows[id] = row
                 else require(existing["text"] == row["text"] && existing["authorId"] == row["authorId"])
             }
-            "cursor.acked", "collab_run.updated", "collab_thread.updated" -> Unit
+            "cursor.acked", "collab_run.updated", "collab_thread.updated", "group_relay.job_updated" -> Unit
             else -> error("Refresh snapshot for mutations or membership changes")
         }
     }

@@ -27,7 +27,7 @@ class LoopbackHubTest {
                 cmd("frame a __hub__,message.created")
                 cmd("frame a other,config.changed,type,a,wrong")
                 for (id in listOf("__hub__", "other", room)) {
-                    for (type in listOf("bot.updated", "conversation.updated", "config.changed")) {
+                    for (type in listOf("bot.updated", "bot.revoked", "conversation.updated", "config.changed")) {
                         cmd("frame a $id,$type")
                         assertEquals(StreamSignal.CONFIG_CHANGED, events.poll(5, TimeUnit.SECONDS))
                     }
@@ -391,5 +391,120 @@ class LoopbackHubTest {
         assertTrue(a.nodeNotice!!.contains("云端"))
         assertTrue(a.state.queue.isEmpty())
         println("503 queueable + routed_cloud + mixed receipt without replay")
+    }
+
+    @Test fun directDmStreamingCancelOfflineQueueAndRevocation() = withServers { cmd ->
+        val url = cmd("start a")
+        val owner = pair(cmd, url, "a", "work")
+        val stranger = pair(cmd, url, "a", "other")
+
+        val cloudRoute = BotRoute("a", "gemini", "work", "gem-cloud")
+        val localGrokRoute = BotRoute("a", "grok", "work", "grok-mac")
+        val localDotRoute = BotRoute("a", "dot", "work", "dot-mac")
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", cloudRoute.provider); put("botId", cloudRoute.bot)
+            put("displayName", "Gemini Cloud"); put("locality", "cloud_bot")
+        })
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", localGrokRoute.provider); put("botId", localGrokRoute.bot)
+            put("displayName", "Grok Mac"); put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1"); put("acceptsDelegation", false)
+        })
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", localDotRoute.provider); put("botId", localDotRoute.bot)
+            put("displayName", "Dot Calpico"); put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1"); put("acceptsDelegation", false)
+        })
+        owner.post("nodes/status", buildJsonObject {
+            put("nodeId", "mac-1"); put("displayName", "MacBook"); put("platform", "mac"); put("status", "online")
+        })
+        owner.refreshBots()
+
+        // 1. Catalog-only dot is blocked honestly without opening any DM; cross-account owner_only denied 403.
+        assertThrows(DirectDmUnsupported::class.java) { owner.openDirectDm(localDotRoute) }
+        assertEquals(
+            403,
+            assertThrows(HubRejected::class.java) { stranger.openDirectDm(localGrokRoute) }.status
+        )
+
+        // 2. Idempotent POST /conversations/direct for cloud & online local bot updates botList.chats.
+        val cloudDm1 = owner.openDirectDm(cloudRoute, title = "Gemini Cloud")
+        val cloudDm2 = owner.openDirectDm(cloudRoute, title = "Gemini Cloud")
+        assertTrue(cloudDm1.created && cloudDm2.deduplicated)
+        assertEquals(cloudDm1.conversationId, cloudDm2.conversationId)
+        assertEquals(cloudDm1.conversationId, owner.state.botList!!.chats[cloudRoute.key]?.room)
+
+        val grokDm1 = owner.openDirectDm(localGrokRoute, title = "Grok Mac")
+        val grokDm2 = owner.openDirectDm(localGrokRoute, title = "Grok Mac")
+        assertTrue(grokDm1.created && grokDm2.deduplicated)
+        assertEquals(grokDm1.conversationId, grokDm2.conversationId)
+        assertEquals("remote_isolated_relay", grokDm1.directDmCapability)
+        assertEquals(grokDm1.conversationId, owner.state.botList!!.chats[localGrokRoute.key]?.room)
+
+        // 3. Streaming group_relay.job_updated (progressPreview -> completed) + real reply sync + mid-flight cancel.
+        val dmId = grokDm1.conversationId
+        owner.sync(dmId)
+        owner.listen(dmId, events::offer).use {
+            await(StreamSignal.PONG)
+            owner.enqueue(dmId, "hello grok")
+            owner.sync(dmId)
+            val job1 = owner.relayJobs(dmId).single()
+            assertEquals("queued", job1.state)
+
+            cmd("relay a $dmId,${job1.jobId},running,正在整理答案...")
+            await(StreamSignal.RELAY_PROGRESS)
+            assertEquals("正在整理答案...", owner.relayJobs(dmId).single().progressPreview)
+
+            cmd("relay a $dmId,${job1.jobId},completed,真实回复内容")
+            await(StreamSignal.EVENT)
+            owner.sync(dmId)
+            assertEquals(listOf("hello grok", "真实回复内容"),
+                owner.state.messages(dmId).map { it.field("text") })
+            assertEquals("completed", owner.relayJobs(dmId).single().state)
+            assertNull(owner.relayJobs(dmId).single().progressPreview)
+
+            // Mid-flight cancelRelayJob
+            owner.enqueue(dmId, "cancel me")
+            owner.sync(dmId)
+            val job2 = owner.relayJobs(dmId).first { it.isActive }
+            cmd("relay a $dmId,${job2.jobId},running,半截输出...")
+            await(StreamSignal.RELAY_PROGRESS)
+            val cancelled = owner.cancelRelayJob(dmId, job2.jobId)
+            assertEquals("cancelled", cancelled.state)
+            assertEquals("local_wait_aborted", cancelled.cancellationOutcome)
+        }
+
+        // 4. Offline node triggers explicit fail_closed prompt, then opt-in queue_cancellable + cancel.
+        owner.post("nodes/status", buildJsonObject {
+            put("nodeId", "mac-1"); put("displayName", "MacBook"); put("platform", "mac"); put("status", "offline")
+        })
+        owner.enqueue(dmId, "offline turn")
+        owner.sync(dmId)
+        assertNotNull(owner.offlineQueuePrompt(dmId))
+
+        owner.enqueue(
+            room = dmId,
+            text = "offline turn",
+            offlineQueuePolicy = OFFLINE_QUEUE_CANCELLABLE,
+            offlineQueueTtlMs = DEFAULT_OFFLINE_QUEUE_TTL_MS
+        )
+        owner.sync(dmId)
+        assertNull(owner.offlineQueuePrompt(dmId))
+        val queuedOffline = owner.refreshRelayJobs(dmId).first { it.state == "queued_offline" }
+        assertTrue(queuedOffline.isCancellable)
+        val cancelledOffline = owner.cancelRelayJob(dmId, queuedOffline.jobId)
+        assertEquals("cancelled", cancelledOffline.state)
+        assertEquals("queued_cancelled", cancelledOffline.cancellationOutcome)
+
+        // 5. Device revocation still wipes grant, botList, and relay jobs cleanly.
+        events.clear()
+        owner.listen(dmId, events::offer).use {
+            await(StreamSignal.PONG)
+            cmd("revoke a ${owner.state.grant!!.deviceId}")
+            await(StreamSignal.DEVICE_REVOKED)
+        }
+        assertNull(owner.state.grant)
+        assertNull(owner.state.botList)
+        assertTrue(owner.relayJobs(dmId).isEmpty())
     }
 }

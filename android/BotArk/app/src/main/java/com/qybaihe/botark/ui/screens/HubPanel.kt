@@ -643,6 +643,11 @@ internal fun HubPanel(
                 }
                 fun sync() = run(current) {
                     current.sync(room)
+                    room?.let { targetRoom ->
+                        if (!current.state.blocked && current.state.grant != null) {
+                            runCatching { current.refreshRelayJobs(targetRoom) }
+                        }
+                    }
                     reconcile(room)
                     if (current.state.blocked) "版本或身份不兼容，已停止收发并保留队列" else "已同步"
                 }
@@ -667,6 +672,9 @@ internal fun HubPanel(
                                 try {
                                     withContext(Dispatchers.IO) {
                                         current.sync(target)
+                                        if (target != null && !current.state.blocked && current.state.grant != null) {
+                                            runCatching { current.refreshRelayJobs(target) }
+                                        }
                                         reconcile(target)
                                         if (!current.state.blocked) {
                                             handle = current.listen(target) {
@@ -688,6 +696,10 @@ internal fun HubPanel(
                                     when (val signal = withTimeoutOrNull(15000) { signals.receive() }) {
                                         StreamSignal.READY -> streaming = true
                                         StreamSignal.PONG -> Unit
+                                        StreamSignal.RELAY_PROGRESS -> {
+                                            streaming = true
+                                            revision++
+                                        }
                                         StreamSignal.DISCONNECTED -> {
                                             notice = "实时连接中断，正在重连。"
                                             break
@@ -714,9 +726,10 @@ internal fun HubPanel(
                                                 sync()
                                             } else run(current) {
                                                 current.refreshPreviews()
+                                                runCatching { current.refreshBots() }
                                                 reconcile(target)
                                                 if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
-                                                else "已刷新会话列表"
+                                                else "已刷新会话与 Bot 状态"
                                             }
                                         }
                                     }
@@ -729,6 +742,7 @@ internal fun HubPanel(
                                 handle?.close()
                                 signals.close()
                             }
+                            if (current.state.grant == null || current.state.mustChangePassword) break
                             delay(if (current.state.blocked) 30_000L else 3_000L)
                         }
                     }
@@ -794,6 +808,115 @@ internal fun HubPanel(
                             { link, selection -> openLink(current, link, selection = selection) }) {
                             notice = describeHubFailure(it, current)
                             revision++
+                        }
+                    }
+                    val roomRelayJobs = remember(revision, target) { current.relayJobs(target) }
+                    roomRelayJobs.forEach { job ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "${job.targetDisplayName ?: "本机 Bot"} · ${describeRelayJobStatus(job)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (job.isCancellable) {
+                                        TextButton(
+                                            enabled = !busy && state.grant.syncWrite != false,
+                                            onClick = {
+                                                run(current) {
+                                                    val cancelled = current.cancelRelayJob(target, job.jobId)
+                                                    runCatching { current.refreshRelayJobs(target) }
+                                                    describeRelayJobStatus(cancelled)
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(if (job.state == "queued_offline") "取消排队" else "停止回复")
+                                        }
+                                    } else {
+                                        TextButton(
+                                            enabled = !busy,
+                                            onClick = {
+                                                current.dismissTerminalRelayJob(target, job.jobId)
+                                                revision++
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("收起")
+                                        }
+                                    }
+                                }
+                                val previewText = job.progressPreview
+                                if (job.isActive && !previewText.isNullOrBlank()) {
+                                    Text(
+                                        text = previewText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    val offlinePrompt = remember(revision, target) { current.offlineQueuePrompt(target) }
+                    offlinePrompt?.let { prompt ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 2.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "桌面本地执行节点离线，消息未自动排队。确认后可加入可取消离线队列（最长 15 分钟）：",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = !busy && !state.blocked && state.grant.syncWrite != false,
+                                        onClick = {
+                                            run(current) {
+                                                current.clearOfflineQueuePrompt(target)
+                                                current.enqueue(
+                                                    room = target,
+                                                    text = prompt.text,
+                                                    mentions = prompt.mentions,
+                                                    reply = prompt.reply,
+                                                    quoteSelection = prompt.quoteSelection,
+                                                    offlineQueuePolicy = OFFLINE_QUEUE_CANCELLABLE,
+                                                    offlineQueueTtlMs = DEFAULT_OFFLINE_QUEUE_TTL_MS
+                                                )
+                                                current.sync(target)
+                                                runCatching { current.refreshRelayJobs(target) }
+                                                reconcile(target)
+                                                current.nodeNotice ?: "已提交可取消离线队列任务"
+                                            }
+                                        }
+                                    ) { Text("加入离线队列（15 分钟）") }
+                                    TextButton(
+                                        enabled = !busy,
+                                        onClick = {
+                                            current.clearOfflineQueuePrompt(target)
+                                            revision++
+                                        }
+                                    ) { Text("暂不排队") }
+                                }
+                            }
                         }
                     }
                     state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text + "（同步至 Hub 后可复制链接）") }
@@ -866,6 +989,16 @@ internal fun HubPanel(
                         }) { Text("移除所选图片") }
                         if (selectionError.isNotEmpty()) Text(selectionError)
                     } else Text("图片功能需重新配对并授权 attachment:read，文字可继续发送。")
+                    var allowOfflineQueue by remember(target) { mutableStateOf(false) }
+                    val dmPreview = state.previews.firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
+                    val dmRoute = (dmPreview?.get("primaryBotRoute") as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+                    val dmBot = dmRoute?.let { r -> state.botList?.bots?.firstOrNull { it.route == r } }
+                    if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(allowOfflineQueue, { allowOfflineQueue = it }, enabled = !busy)
+                            Text("节点离线时允许加入可取消队列（最长 15 分钟）", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
                     Button(enabled = !busy && draft.isNotBlank() && !state.blocked &&
@@ -873,6 +1006,7 @@ internal fun HubPanel(
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft
                         val currentQuote = quoteDraft
+                        val queueOffline = allowOfflineQueue && dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE
                         run(current) {
                             val uploads = try {
                                 var used = current.state.queue.sumOf { pending ->
@@ -888,7 +1022,16 @@ internal fun HubPanel(
                                 selectionError = "图片无法读取、格式不支持或待发图片合计超过 20 MiB，已保留选择，可重试或重选。"
                                 return@run selectionError
                             }
-                            current.enqueue(target, text, mentions, currentQuote?.messageId, uploads, currentQuote?.selection)
+                            current.enqueue(
+                                room = target,
+                                text = text,
+                                mentions = mentions,
+                                reply = currentQuote?.messageId,
+                                files = uploads,
+                                quoteSelection = currentQuote?.selection,
+                                offlineQueuePolicy = if (queueOffline) OFFLINE_QUEUE_CANCELLABLE else null,
+                                offlineQueueTtlMs = if (queueOffline) DEFAULT_OFFLINE_QUEUE_TTL_MS else null
+                            )
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
                                 if (draft == text) draft = ""
                                 mentions = emptyList()
@@ -897,8 +1040,9 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
+                            runCatching { current.refreshRelayJobs(target) }
                             reconcile(target)
-                            if (current.state.blocked) "需升级，保留待发" else "已同步"
+                            if (current.state.blocked) "需升级，保留待发" else current.nodeNotice ?: "已同步"
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
                 }
