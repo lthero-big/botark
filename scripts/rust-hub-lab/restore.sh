@@ -54,8 +54,8 @@ if [[ -f "$CHECKSUM" ]]; then
 fi
 
 # Never combine an older backup with an unrelated hot replay window.
-if [[ -L "$TARGET_DIR" || ( -d "$TARGET_DIR" && -n "$(ls -A "$TARGET_DIR")" ) ]]; then
-  echo "[rust-restore] FATAL: use an empty restore directory" >&2
+if [[ -L "$TARGET_DIR" || ( -d "$TARGET_DIR" && -n "$(find "$TARGET_DIR" -type l -print -quit)" ) ]]; then
+  echo "[rust-restore] FATAL: refusing symbolic links in restore target" >&2
   exit 1
 fi
 if ! tar -tvzf "$ARCHIVE" | awk 'substr($0,1,1) !~ /^[-d]$/ {bad=1} END {exit bad}'; then
@@ -64,11 +64,13 @@ if ! tar -tvzf "$ARCHIVE" | awk 'substr($0,1,1) !~ /^[-d]$/ {bad=1} END {exit ba
 fi
 
 # Strictly reject path traversal or unexpected entries inside the archive.
+HAS_REPLAY=false
 while IFS= read -r entry; do
   clean="${entry#./}"
   [[ -z "$clean" || "$clean" == "." ]] && continue
   case "$clean" in
-    event-log.json|content-slots.json|security-state.json|replay-state.json|users-state.json|connectors-vault.json|attachments|attachments/) ;;
+    replay-state.json) HAS_REPLAY=true ;;
+    event-log.json|content-slots.json|security-state.json|users-state.json|connectors-vault.json|attachments|attachments/) ;;
     *)
       if [[ ! "$clean" =~ ^attachments/att_[a-f0-9]{16,32}\.bin\.enc$ ]]; then
         echo "[rust-restore] FATAL: unexpected archive entry rejected: $entry" >&2
@@ -77,6 +79,11 @@ while IFS= read -r entry; do
       ;;
   esac
 done < <(tar -tzf "$ARCHIVE")
+
+if [[ "$HAS_REPLAY" == false && -e "$TARGET_DIR/replay-state.json" ]]; then
+  echo "[rust-restore] FATAL: legacy archive would leave a stale replay window. Restore into a fresh directory." >&2
+  exit 1
+fi
 
 mkdir -p "$TARGET_DIR"
 chmod 0700 "$TARGET_DIR"
