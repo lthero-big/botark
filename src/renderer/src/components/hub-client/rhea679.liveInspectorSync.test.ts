@@ -80,7 +80,7 @@ function makeFixture() {
     capabilities: ['search'],
     acceptsDelegation: true,
     enabled: true,
-    disambiguationLabel: 'AlphaBot · Unit A',
+    disambiguationLabel: 'AlphaBot · Unit A (gemini)',
     configVersion: 2
   }
 
@@ -140,7 +140,16 @@ function makeFixture() {
     }
   })
 
-  return { hubId, accountId, botId, connectorId, route, routeKey, scopeKey, connectorV1 }
+  const directoryRead = vi.spyOn(hubClient, 'fetchDirectoryBots').mockImplementation(async () =>
+    [...useHubConnectionStore.getState().scopedData[scopeKey]!.bots])
+  vi.spyOn(hubClient, 'fetchExecutionNodes').mockResolvedValue([])
+  vi.spyOn(hubClient, 'fetchAccountPolicy').mockResolvedValue({
+    hubId, accountId, tenantId: 'default', accountAlias: 'QA', providerId: 'gemini', ownerId: 'qa',
+    collaborationMode: 'isolated_account', workspaceMode: 'isolated_account',
+    revision: 'v3', denied: [], updatedAtMs: Date.now()
+  })
+  const connectorsRead = vi.spyOn(hubClient, 'listHubCloudConnectors').mockResolvedValue([connectorV1])
+  return { hubId, accountId, botId, connectorId, route, routeKey, scopeKey, directoryRead, connectorsRead }
 }
 
 function getTextContent(node: unknown): string {
@@ -175,10 +184,8 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
     vi.useRealTimers()
   })
 
-  it('projects non-secret bot.updated fields into scopedData.connectors & bots, respects hubId/version guards, and schedules debounced syncActiveHub', () => {
-    const { hubId, accountId, connectorId, route, routeKey, scopeKey } = makeFixture()
-    const syncSpy = vi.fn().mockResolvedValue(undefined)
-    useHubConnectionStore.setState({ syncActiveHub: syncSpy })
+  it('projects non-secret bot.updated fields into scopedData.connectors & bots, respects hubId/version guards, and schedules debounced directory refresh', async () => {
+    const { hubId, accountId, connectorId, route, routeKey, scopeKey, connectorsRead } = makeFixture()
 
     // 1. Out-of-order / stale version (configVersion = 2 <= 2) must be dropped
     useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
@@ -207,7 +214,7 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
     expect(useHubConnectionStore.getState().scopedData[scopeKey]?.connectors?.[0]?.config?.model).toBe(
       'gemini-2.5-flash'
     )
-    expect(syncSpy).not.toHaveBeenCalled()
+    expect(connectorsRead).not.toHaveBeenCalled()
 
     // 2. Cross-hub event (different hubId) must be dropped
     useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
@@ -237,7 +244,7 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
       'gemini-2.5-flash'
     )
 
-    // 3. Valid newer bot.updated (configVersion = 5) projects connector & bot metadata immediately + debounces syncActiveHub
+    // 3. Valid newer bot.updated (configVersion = 5) projects connector & bot metadata immediately + debounces the directory refresh
     useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
       opaqueCursor: '',
       conversationId: '__hub__',
@@ -302,47 +309,15 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
     expect(nextBot.acceptsDelegation).toBe(false)
     expect(nextBot.configVersion).toBe(5)
 
-    // 150ms debounced syncActiveHub fires for authoritative systemInstruction sync
-    expect(syncSpy).not.toHaveBeenCalled()
-    vi.advanceTimersByTime(160)
-    expect(syncSpy).toHaveBeenCalledTimes(1)
+    // 150ms debounced directory refresh fires for authoritative systemInstruction sync
+    expect(connectorsRead).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(150)
+    expect(connectorsRead).toHaveBeenCalledTimes(1)
   })
 
   it('refreshes an already-open HubGeminiConfigSection live without remounting even after local loadConnectors() cached v1', async () => {
-    const { hubId, accountId, botId, connectorId, route, routeKey, scopeKey, connectorV1 } =
+    const { hubId, accountId, botId, connectorId, route, routeKey, scopeKey, connectorsRead } =
       makeFixture()
-
-    // Simulate mount-time `listHubCloudConnectors` returning v1 (previously permanently shadowed store updates!)
-    vi.spyOn(hubClient, 'listHubCloudConnectors').mockResolvedValue([connectorV1])
-    const syncSpy = vi.fn().mockImplementation(async () => {
-      // Simulate authoritative `/connectors` refresh returning v2 with updated systemInstruction
-      const prev = useHubConnectionStore.getState().scopedData[scopeKey]!
-      const updatedConn: HubCloudConnectorView = {
-        ...prev.connectors![0]!,
-        alias: '星辰架构师',
-        configVersion: 6,
-        updatedAtMs: 1_700_000_006_000,
-        config: {
-          ...(prev.connectors![0]!.config ?? {}),
-          model: 'gemini-2.5-pro',
-          temperature: 0.85,
-          thinkingLevel: 'high',
-          showThinking: true,
-          enableSearchGrounding: true,
-          systemInstruction: 'SYS_UNIT_V2_LIVE'
-        }
-      }
-      useHubConnectionStore.setState((st) => ({
-        scopedData: {
-          ...st.scopedData,
-          [scopeKey]: {
-            ...st.scopedData[scopeKey]!,
-            connectors: [updatedConn]
-          }
-        }
-      }))
-    })
-    useHubConnectionStore.setState({ syncActiveHub: syncSpy })
 
     const { container } = mount(
       createElement(HubGeminiConfigSection, {
@@ -384,6 +359,24 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
     expect(getTextContent(inspector)).toContain('gemini-2.5-flash')
     expect(tempSliderBefore.value).toBe('0.2')
     expect(promptBefore.value).toBe('SYS_UNIT_V1')
+
+    const prev = useHubConnectionStore.getState().scopedData[scopeKey]!
+    const updatedConn: HubCloudConnectorView = {
+      ...prev.connectors![0]!,
+      alias: '星辰架构师',
+      configVersion: 6,
+      updatedAtMs: 1_700_000_006_000,
+      config: {
+        ...(prev.connectors![0]!.config ?? {}),
+        model: 'gemini-2.5-pro',
+        temperature: 0.85,
+        thinkingLevel: 'high',
+        showThinking: true,
+        enableSearchGrounding: true,
+        systemInstruction: 'SYS_UNIT_V2_LIVE'
+      }
+    }
+    connectorsRead.mockClear().mockResolvedValue([updatedConn])
     expect(thinkingBefore.checked).toBe(false)
     expect(searchBefore.checked).toBe(false)
     expect(getControlValue(levelBefore)).toBe('low')
@@ -427,14 +420,15 @@ describe('RHEA-679 Finding 2: bot.updated WS projection & already-open HubGemini
     expect(searchBefore.checked).toBe(true)
     expect(getControlValue(levelBefore)).toBe('high')
 
-    // After 150ms debounced syncActiveHub completes, authoritative systemInstruction updates live too!
+    // After 150ms debounced directory refresh completes, authoritative systemInstruction updates live too!
     await act(async () => {
-      vi.advanceTimersByTime(160)
+      await vi.advanceTimersByTimeAsync(150)
       await Promise.resolve()
       await Promise.resolve()
     })
 
-    expect(syncSpy).toHaveBeenCalledTimes(1)
+    expect(connectorsRead).toHaveBeenCalledTimes(1)
+    expect(connectorsRead).toHaveBeenCalledWith(expect.anything(), true)
     expect(promptBefore.value).toBe('SYS_UNIT_V2_LIVE')
     expect(getTextContent(inspector)).toContain('星辰架构师')
   })
@@ -452,13 +446,14 @@ describe('RHEA-762 private directory live changes', () => {
   })
 
   function setup() {
-    const { hubId, accountId, scopeKey } = makeFixture()
+    const { hubId, accountId, scopeKey, directoryRead } = makeFixture()
     const active = () => store.getState().getActiveScopedData()!
     const cloud = active().bots[0]!
     const route = { hubId, accountId, providerId: 'gemini-web' as const, botId: 'mac' }
     const routeKey = [hubId, route.providerId, accountId, route.botId].join('::')
     const local: HubBotDirectoryItem = {
       ...cloud, route, routeKey, providerId: route.providerId, locality: 'desktop_local_node',
+      disambiguationLabel: 'AlphaBot · Unit A (gemini-web)',
       visibilityScope: 'owner_only', executionNodeId: 'mac', connectorState: 'ready',
       executionCapability: 'remote_isolated_relay'
     }
@@ -474,12 +469,12 @@ describe('RHEA-762 private directory live changes', () => {
           type, actorId: accountId, occurredAtMs: Date.now(),
           payload: { route, routeKey, configSeq: version, ...patch } }
       })
-    return { cloud, local, active, setBots, emit, sync, accountId, hubId }
+    return { cloud, local, active, setBots, emit, sync, accountId, hubId, directoryRead }
   }
 
   it('fetches new routes through the authorized snapshot and coalesces status and scope changes', async () => {
-    const { cloud, local, active, setBots, emit, sync } = setup()
-    sync.mockImplementationOnce(async () => setBots([cloud, local]))
+    const { cloud, local, active, emit, directoryRead, sync } = setup()
+    directoryRead.mockResolvedValueOnce([cloud, local])
     emit('bot.updated', 3, { displayName: 'Mac', visibilityScope: 'owner_only' })
     expect(active().bots).toEqual([cloud])
     await vi.advanceTimersByTimeAsync(150)
@@ -492,9 +487,10 @@ describe('RHEA-762 private directory live changes', () => {
     emit('bot.updated', 4, { connectorState: 'error' })
     expect(active().bots[1]).toMatchObject({ connectorState: 'ready', visibilityScope: 'owner_only' })
     expect(active().bots[1]?.workspaceId).toBeUndefined()
-    expect(sync).toHaveBeenCalledTimes(1)
+    expect(directoryRead).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(150)
-    expect(sync).toHaveBeenCalledTimes(2)
+    expect(directoryRead).toHaveBeenCalledTimes(2)
+    expect(sync).not.toHaveBeenCalled()
   })
 
   it('keeps owner routes and node bindings during scope narrowing and mode switches', async () => {

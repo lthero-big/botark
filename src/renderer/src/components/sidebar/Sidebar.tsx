@@ -1,3 +1,4 @@
+import { hubSessionLabel } from '@/services/hubSessionView'
 import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { RoomDndNotice } from '@/rooms/RoomSidebarList'
 import { useMemo, useState, type KeyboardEvent } from 'react'
@@ -71,7 +72,8 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
     return scopedData[`${activeProfile.hubId}::${activeSession.accountId}`] ?? null
   }, [activeProfile, activeSession, scopedData])
 
-  const connected = Boolean(activeProfile?.hubId && activeSession && activeProfile.connectionState === 'connected')
+  const statusLabel = hubSessionLabel(activeProfile, Boolean(activeSession), wsStatus)
+  const connected = !statusLabel
   const userLabel =
     activeScope?.authMe?.user?.displayName ||
     activeScope?.authMe?.user?.username ||
@@ -91,7 +93,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
           title={
             connected && activeProfile
               ? `${activeProfile.displayName} (${activeProfile.hubId}) · ${userLabel ?? ''}`
-              : '连接中央服务器'
+              : statusLabel ?? '连接中央服务器'
           }
           aria-label="连接服务器与安全"
           onClick={() => openHubOpsDrawer('server')}
@@ -128,7 +130,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
           title={
             connected && activeProfile
               ? `${activeProfile.displayName} (${activeProfile.hubId}) · ${userLabel ?? '已连接'}`
-              : '连接服务器'
+              : statusLabel ?? '连接服务器'
           }
           onClick={() => openHubOpsDrawer('server')}
           className={cn(
@@ -159,7 +161,7 @@ function HubStatusStrip({ compact = false }: { compact?: boolean }) {
               {connected && activeProfile?.hubId ? (
                 <span className="truncate">{userLabel ?? '已连接'}</span>
               ) : (
-                <span>仅本机模式</span>
+                <span>{statusLabel}</span>
               )}
             </span>
           </span>
