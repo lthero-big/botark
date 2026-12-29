@@ -4886,7 +4886,7 @@ async fn handle_relay(
     let signal = state.hub.relay_signal(&ctx.tenant_id);
     let changed = signal.notified();
     let claim = |ctx: &RequestContext| {
-        let plans = state.hub.plan_relay_consults(&state.delegation, ctx, node);
+        let plans = state.hub.plan_relay_consults(&state.delegation, ctx, node, &body);
         let leases = state.hub.claim(ctx, node, &body, &plans);
         state.hub.spawn_pending_relay_consults(&state.delegation);
         leases
@@ -6061,7 +6061,7 @@ async fn handle_connector_run(
                             caller_display_name: Some(task_view.alias.clone()),
                             user_prompt: task_prompt.clone(),
                             explicit_target_routes: None,
-                            explicit_targets_only: false,
+                            pinned_target_keys: None,
                             trace: collab_trace.clone(),
                             default_timeout_ms: None,
                             max_retries: None,
@@ -6336,7 +6336,7 @@ async fn handle_connector_run(
                                     caller_display_name: Some(task_view.alias.clone()),
                                     user_prompt: directive.question,
                                     explicit_target_routes: Some(delegatable_routes),
-                                    explicit_targets_only: false,
+                                    pinned_target_keys: None,
                                     trace: collab_trace.clone(),
                                     default_timeout_ms: None,
                                     max_retries: None,
@@ -7091,7 +7091,7 @@ async fn handle_friends_autonomous_dm(
             .map(String::from),
         user_prompt,
         explicit_target_routes,
-        explicit_targets_only: false,
+        pinned_target_keys: None,
         trace,
         default_timeout_ms: obj.get("defaultTimeoutMs").and_then(|v| v.as_u64()),
         max_retries: obj

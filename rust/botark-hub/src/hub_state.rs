@@ -647,6 +647,8 @@ pub struct HubEngine {
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
     /// Consultations accepted under the state lock, started by the HTTP handler right after.
     pending_relay_consults: std::sync::Mutex<Vec<relay_consult::PendingRelayConsult>>,
+    /// Taken before the state lock by relay completions and cancels.
+    relay_writeback: std::sync::Mutex<()>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
     pub(crate) grok_routine_collab_links:
@@ -858,6 +860,7 @@ impl HubEngine {
             relay_attachment_grants: Default::default(),
             relay_progress_throttle: Default::default(),
             pending_relay_consults: Default::default(),
+            relay_writeback: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
             grok_routine_collab_links: RwLock::new(HashMap::new()),
@@ -14998,6 +15001,7 @@ impl HubEngine {
         };
 
         let mut receipts = Vec::new();
+        let undo = relay::RelayUndo::begin(&inner);
         let mut enqueued_jobs: Vec<GroupRelayJobRecord> = Vec::new();
         let mut pending_events: Vec<HubEvent> = Vec::new();
 
@@ -15066,10 +15070,7 @@ impl HubEngine {
         }
 
         if !pending_events.is_empty() {
-            self.persist_event_log(&inner)?;
-            for ev in &pending_events {
-                self.broadcast_event_locked(&inner, ev);
-            }
+            self.commit_relay_locked(&mut inner, undo, &pending_events)?;
         }
 
         let any_offline = receipts
@@ -20434,6 +20435,17 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        if Self::consult_parent_stopped_locked(
+            &inner,
+            &ctx.tenant_id,
+            idempotency_key,
+            correlation_id,
+        ) {
+            return Err(HubError::conflict(
+                "PARENT_TURN_STOPPED",
+                "The direct DM turn that asked for this consultation is no longer active",
+            ));
+        }
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (src_conv, caller_human) = Self::require_active_participant(
             &inner,
@@ -21107,6 +21119,23 @@ impl HubEngine {
             .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
         let run_snap = inner.event_log.collab_runs[idx].clone();
         if run_snap.state.is_terminal() {
+            return Ok(None);
+        }
+        if let Some(job_id) = Self::consult_parent_stopped_locked(
+            &inner,
+            &ctx.tenant_id,
+            &run_snap.idempotency_key,
+            &run_snap.correlation_id,
+        )
+        .then(|| relay_consult::parent_job_id(&run_snap))
+        .flatten()
+        {
+            let mut undo = relay::RelayUndo::begin(&inner);
+            let (events, stopped) =
+                Self::stop_consult_runs_locked(&mut inner, &mut undo, job_id, now);
+            self.commit_relay_locked(&mut inner, undo, &events)?;
+            drop(inner);
+            self.signal_consult_runs_stopped(&ctx.tenant_id, &stopped);
             return Ok(None);
         }
 

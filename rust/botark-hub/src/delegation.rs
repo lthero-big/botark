@@ -288,9 +288,10 @@ pub struct AutonomousFriendDmInput {
     pub caller_display_name: Option<String>,
     pub user_prompt: String,
     pub explicit_target_routes: Option<Vec<BotRouteTuple>>,
-    /// Consult exactly `explicit_target_routes`; never add targets mentioned in the text.
-    #[serde(default)]
-    pub explicit_targets_only: bool,
+    /// Set by the Hub only: consult exactly `explicit_target_routes`, never targets mentioned in
+    /// the text, each under its own idempotency key (by route key), whatever their order.
+    #[serde(skip)]
+    pub pinned_target_keys: Option<HashMap<String, String>>,
     pub trace: Option<Vec<DelegationTraceHop>>,
     pub default_timeout_ms: Option<u64>,
     pub max_retries: Option<usize>,
@@ -3640,7 +3641,7 @@ impl DelegationEngine {
                 .map(|c| c.kind.clone())
         });
 
-        let (matched_routes, ambiguous_names, trigger_mode) = if input.explicit_targets_only {
+        let (matched_routes, ambiguous_names, trigger_mode) = if input.pinned_target_keys.is_some() {
             (Vec::new(), Vec::new(), "none".to_string())
         } else {
             detect_autonomous_friend_targets_for_conversation(
@@ -3820,12 +3821,17 @@ impl DelegationEngine {
             target_specs.into_iter().enumerate()
         {
             let target_rk = target_route.route_key();
+            let pinned_key = input
+                .pinned_target_keys
+                .as_ref()
+                .and_then(|m| m.get(&target_rk));
             let target_idem = match input
                 .idempotency_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                _ if pinned_key.is_some() => pinned_key.cloned().unwrap_or_default(),
                 Some(k) if single_target => k.to_string(),
                 Some(k) => format!("{}:{}", k, idx),
                 None => format!("fdm_auto_{}_{}", generate_uuid_v7(now), idx),

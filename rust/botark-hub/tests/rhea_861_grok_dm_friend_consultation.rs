@@ -7,16 +7,19 @@ use botark_hub::{
     crypto::{generate_master_key_base64url, now_ms, random_hex},
     delegation::DelegationEngine,
     hub_state::{HubConfig, HubEngine},
-    models::GroupRelayJobState,
+    models::{
+        ContentSlotsSnapshot, EventLogSnapshot, FriendCollabRunState, GroupRelayJobState,
+        SecurityStateSnapshot, UserAuthStateSnapshot, VaultSnapshotFile,
+    },
     server::{build_router, AppState},
-    storage::EncryptedFileStorageBackend,
+    storage::{EncryptedFileStorageBackend, StorageBackend},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU16, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -37,14 +40,15 @@ struct Stub {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
     delay_ms: Arc<AtomicU64>,
-    fail: Arc<AtomicBool>,
+    /// 0 answers normally, otherwise this HTTP status is returned.
+    fail: Arc<AtomicU16>,
     marker: String,
 }
 
 async fn spawn_gemini() -> Stub {
     let requests: Arc<Mutex<Vec<Value>>> = Default::default();
     let delay_ms = Arc::new(AtomicU64::new(0));
-    let fail = Arc::new(AtomicBool::new(false));
+    let fail = Arc::new(AtomicU16::new(0));
     let marker = format!("MARK-{}", random_hex(8));
     let (r, d, f, m) = (requests.clone(), delay_ms.clone(), fail.clone(), marker.clone());
     let app = Router::new()
@@ -61,8 +65,9 @@ async fn spawn_gemini() -> Stub {
                 async move {
                     r.lock().unwrap().push(body);
                     tokio::time::sleep(Duration::from_millis(d.load(Ordering::SeqCst))).await;
-                    if f.load(Ordering::SeqCst) {
-                        return (http::StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"no"}})));
+                    let status = f.load(Ordering::SeqCst);
+                    if status != 0 {
+                        return (http::StatusCode::from_u16(status).unwrap(), Json(json!({"error":{"message":"no"}})));
                     }
                     let text = format!("Gemini says {m}");
                     (
@@ -78,10 +83,50 @@ async fn spawn_gemini() -> Stub {
     Stub { url, requests, delay_ms, fail, marker }
 }
 
+type Hook = Box<dyn Fn(&EventLogSnapshot) -> bool + Send + Sync>;
+
+/// The real encrypted file storage, except that a hook may refuse to save an event log.
+struct FaultyStorage {
+    files: EncryptedFileStorageBackend,
+    refuse: Arc<Mutex<Option<Hook>>>,
+}
+
+type R<T> = botark_hub::error::HubResult<T>;
+
+impl StorageBackend for FaultyStorage {
+    fn save_event_log(&self, s: &EventLogSnapshot) -> R<()> {
+        if self.refuse.lock().unwrap().as_ref().is_some_and(|f| f(s)) {
+            return Err(botark_hub::error::HubError::internal("injected write failure"));
+        }
+        self.files.save_event_log(s)
+    }
+    fn backend_name(&self) -> &'static str { self.files.backend_name() }
+    fn save_replay(&self, s: &botark_hub::replay::ReplaySnapshot) -> R<bool> { self.files.save_replay(s) }
+    fn load_event_log(&self) -> R<Option<EventLogSnapshot>> { self.files.load_event_log() }
+    fn load_content_slots(&self) -> R<Option<ContentSlotsSnapshot>> { self.files.load_content_slots() }
+    fn save_content_slots(&self, s: &ContentSlotsSnapshot) -> R<()> { self.files.save_content_slots(s) }
+    fn load_security_state(&self) -> R<Option<SecurityStateSnapshot>> { self.files.load_security_state() }
+    fn save_security_state(&self, s: &SecurityStateSnapshot) -> R<()> { self.files.save_security_state(s) }
+    fn load_users_state(&self) -> R<Option<UserAuthStateSnapshot>> { self.files.load_users_state() }
+    fn backup_users_v1(&self) -> R<()> { self.files.backup_users_v1() }
+    fn save_users_state(&self, s: &UserAuthStateSnapshot) -> R<()> { self.files.save_users_state(s) }
+    fn load_connectors_vault(&self) -> R<Option<VaultSnapshotFile>> { self.files.load_connectors_vault() }
+    fn save_connectors_vault(&self, s: &VaultSnapshotFile) -> R<()> { self.files.save_connectors_vault(s) }
+    fn put_attachment_blob(&self, id: &str, aad: &str, b: &[u8]) -> R<()> { self.files.put_attachment_blob(id, aad, b) }
+    fn get_attachment_blob(&self, id: &str, aad: &str) -> R<Option<Vec<u8>>> { self.files.get_attachment_blob(id, aad) }
+    fn delete_attachment_blob(&self, id: &str) -> R<()> { self.files.delete_attachment_blob(id) }
+    fn list_attachment_blob_ids(&self) -> R<Vec<String>> { self.files.list_attachment_blob_ids() }
+    fn export_attachment_envelope(&self, id: &str) -> R<Option<String>> { self.files.export_attachment_envelope(id) }
+    fn import_attachment_envelope(&self, id: &str, e: &str) -> R<()> { self.files.import_attachment_envelope(id, e) }
+}
+
 struct Env {
     client: reqwest::Client,
     base: String,
-    hub: Arc<HubEngine>,
+    hub: Option<Arc<HubEngine>>,
+    /// Every server and background task of the running Hub instance lives here.
+    runtime: Option<tokio::runtime::Runtime>,
+    refuse: Arc<Mutex<Option<Hook>>>,
     dir: PathBuf,
     master: String,
     gemini: Stub,
@@ -91,8 +136,21 @@ struct Env {
     conv: String,
 }
 
-async fn serve(dir: &PathBuf, master: &str) -> (String, Arc<HubEngine>) {
-    let backend = Arc::new(EncryptedFileStorageBackend::new(dir, master, HUB).unwrap());
+impl Drop for Env {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn serve(
+    dir: &PathBuf,
+    master: &str,
+    refuse: Arc<Mutex<Option<Hook>>>,
+) -> (String, Arc<HubEngine>, tokio::runtime::Runtime) {
+    let files = EncryptedFileStorageBackend::new(dir, master, HUB).unwrap();
     let cfg = HubConfig {
         hub_id: HUB.into(),
         bootstrap_token: "bootstrap-r861-synth-token".into(),
@@ -100,14 +158,16 @@ async fn serve(dir: &PathBuf, master: &str) -> (String, Arc<HubEngine>) {
         allow_loopback_connectors: true,
         ..HubConfig::default()
     };
-    let hub = HubEngine::new(cfg, backend).unwrap();
+    let hub = HubEngine::new(cfg, Arc::new(FaultyStorage { files, refuse })).unwrap();
     let app = build_router(AppState { hub: hub.clone(), delegation: DelegationEngine::new() });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    rt.spawn(async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        tx.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
         axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
     });
-    (base, hub)
+    (rx.await.unwrap(), hub, rt)
 }
 
 async fn send(client: &reqwest::Client, url: String, token: &str, body: Value) -> (u16, Value) {
@@ -131,12 +191,15 @@ impl Env {
         let dir = std::env::temp_dir().join(format!("botark-r861-{}", random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let master = generate_master_key_base64url();
-        let (base, hub) = serve(&dir, &master).await;
+        let refuse: Arc<Mutex<Option<Hook>>> = Default::default();
+        let (base, hub, runtime) = serve(&dir, &master, refuse.clone()).await;
         hub.create_user("owner_r861", "OwnerPass!861", Some("Owner"), Some("default"), Some(ACCT), None, Some("owner")).unwrap();
         let mut env = Env {
             client: reqwest::Client::new(),
             base,
-            hub,
+            hub: Some(hub),
+            runtime: Some(runtime),
+            refuse,
             dir,
             master,
             gemini,
@@ -148,15 +211,7 @@ impl Env {
         env.mac = env.login("owner_r861", "OwnerPass!861", "mac").await;
         env.web = env.login("owner_r861", "OwnerPass!861", "web").await;
 
-        let (st, v) = env.post(&env.web, "/connectors", json!({
-            "providerId": "gemini", "botId": "gemini-main", "alias": "Gemini Main",
-            "config": { "baseUrl": env.gemini.url, "model": "gemini-2.5-flash" },
-            "secret": { "apiKey": "AIzaSySynthRhea861TestKey00001" }
-        })).await;
-        assert_eq!(st, 201, "{v}");
-        let cid = v["connector"]["connectorId"].as_str().unwrap().to_string();
-        let (st, v) = env.post(&env.web, &format!("/connectors/{cid}/test"), json!({})).await;
-        assert_eq!(st, 200, "{v}");
+        env.add_gemini("gemini-main", "Gemini Main", &env.gemini.url).await;
         let local = |provider: &str, id: &str, name: &str, accepts: bool| json!({
             "providerId": provider, "botId": id, "displayName": name,
             "locality": "desktop_local_node", "executionNodeId": NODE,
@@ -174,6 +229,85 @@ impl Env {
         env.conv = v["conversation"]["conversationId"].as_str().unwrap().into();
         env.gemini.requests.lock().unwrap().clear();
         env
+    }
+
+    fn hub(&self) -> &Arc<HubEngine> {
+        self.hub.as_ref().unwrap()
+    }
+
+    /// Terminates the running instance, waits until nothing of it is left, then opens the data
+    /// directory with a new one.
+    async fn restart(&mut self) {
+        self.restart_after(|_| ()).await;
+    }
+
+    async fn restart_after(&mut self, between: impl FnOnce(&Self)) {
+        let old = Arc::downgrade(&self.hub.take().unwrap());
+        let rt = self.runtime.take().unwrap();
+        tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(10))).await.unwrap();
+        assert!(old.upgrade().is_none(), "the old instance is still alive");
+        between(self);
+        let (base, hub, rt) = serve(&self.dir, &self.master, self.refuse.clone()).await;
+        (self.base, self.hub, self.runtime) = (base, Some(hub), Some(rt));
+        self.node("online").await;
+    }
+
+    fn refuse_saves(&self, f: impl Fn(&EventLogSnapshot) -> bool + Send + Sync + 'static) {
+        *self.refuse.lock().unwrap() = Some(Box::new(f));
+    }
+
+    fn allow_saves(&self) {
+        *self.refuse.lock().unwrap() = None;
+    }
+
+    fn log(&self) -> Value {
+        serde_json::to_value(&self.hub().inner.read().unwrap().event_log).unwrap()
+    }
+
+    /// Memory must match the file, and event numbers must have no gaps or repeats.
+    fn assert_log_is_durable(&self) {
+        let mem = self.log();
+        let files = EncryptedFileStorageBackend::new(&self.dir, &self.master, HUB).unwrap();
+        let disk = serde_json::to_value(files.load_event_log().unwrap().unwrap()).unwrap();
+        // Node heartbeats are deliberately not saved, so compare what a turn writes.
+        for key in ["events", "latestLogSeq", "groupRelayJobs", "collabRuns", "collabRunInternals", "botCursors", "messagesByConversation"] {
+            assert!(!mem[key].is_null(), "{key}");
+            assert!(mem[key] == disk[key], "{key} differs from disk");
+        }
+        let seqs: Vec<u64> = mem["events"].as_array().unwrap().iter().map(|e| e["logSeq"].as_u64().unwrap()).collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        assert_eq!(seqs.last().copied(), mem["latestLogSeq"].as_u64());
+    }
+
+    async fn add_gemini(&self, id: &str, alias: &str, url: &str) {
+        let (st, v) = self.post(&self.web, "/connectors", json!({
+            "providerId": "gemini", "botId": id, "alias": alias,
+            "config": { "baseUrl": url, "model": "gemini-2.5-flash" },
+            "secret": { "apiKey": "AIzaSySynthRhea861TestKey00001" }
+        })).await;
+        assert_eq!(st, 201, "{v}");
+        let cid = v["connector"]["connectorId"].as_str().unwrap().to_string();
+        let (st, v) = self.post(&self.web, &format!("/connectors/{cid}/test"), json!({})).await;
+        assert_eq!(st, 200, "{v}");
+    }
+
+    async fn retry(&self, msg: &str) -> (u16, Value) {
+        let route = json!({"hubId":HUB,"providerId":"grok","accountId":ACCT,"botId":"grok-main"});
+        self.post(&self.web, &format!("/conversations/{}/dispatch", self.conv), json!({
+            "targetRoutes": [route], "sourceMessageId": msg, "enqueueLocalRelay": true
+        })).await
+    }
+
+    async fn cancel(&self, job: &str) -> (u16, Value) {
+        self.post(&self.web, &format!("/conversations/{}/relay-jobs/{job}/cancel", self.conv), json!({})).await
+    }
+
+    fn runs_device(&self) -> String {
+        self.hub().inner.read().unwrap().event_log.group_relay_jobs.last().unwrap().source_device_id.clone()
+    }
+
+    fn runs(&self) -> Vec<botark_hub::models::FriendCollabRun> {
+        self.hub().inner.read().unwrap().event_log.collab_runs.clone()
     }
 
     async fn login(&self, user: &str, pass: &str, platform: &str) -> String {
@@ -207,10 +341,14 @@ impl Env {
         v["data"]["messageId"].as_str().unwrap_or_else(|| panic!("{v}")).into()
     }
 
+    async fn try_claim(&self, wait: u64) -> (u16, Value) {
+        self.post(&self.mac, &format!("/nodes/{NODE}/collab-jobs/claim"), json!({
+            "waitMs": wait, "maxJobs": 4, "exposedBotKeys": [self.grok], "directDmBotKeys": [self.grok]
+        })).await
+    }
+
     async fn claim(&self, wait: u64) -> Vec<Value> {
-        let (st, v) = self.post(&self.mac, &format!("/nodes/{NODE}/collab-jobs/claim"), json!({
-            "waitMs": wait, "exposedBotKeys": [self.grok], "directDmBotKeys": [self.grok]
-        })).await;
+        let (st, v) = self.try_claim(wait).await;
         assert_eq!(st, 200, "{v}");
         v["leases"].as_array().unwrap().clone()
     }
@@ -236,7 +374,7 @@ impl Env {
     }
 
     fn jobs(&self) -> Vec<(String, GroupRelayJobState, Option<String>, Option<String>)> {
-        self.hub.inner.read().unwrap().event_log.group_relay_jobs.iter()
+        self.hub().inner.read().unwrap().event_log.group_relay_jobs.iter()
             .map(|j| (j.job_id.clone(), j.state.clone(), j.error_code.clone(), j.continuation_of_job_id.clone()))
             .collect()
     }
@@ -277,7 +415,7 @@ impl Env {
 
     /// A same-Hub user in the owner's shared workspace whose bot is visible but not same-account.
     async fn add_workspace_peer(&self) {
-        self.hub.create_user("peer_r861", "PeerPass!861", Some("Peer"), Some("default"), Some("acct_r861_peer"), None, Some("user")).unwrap();
+        self.hub().create_user("peer_r861", "PeerPass!861", Some("Peer"), Some("default"), Some("acct_r861_peer"), None, Some("user")).unwrap();
         let peer = self.login("peer_r861", "PeerPass!861", "web").await;
         let (st, v) = self.post(&self.web, "/workspaces", json!({"name":"Team","activate":true,"accountAlias":"owner"})).await;
         assert_eq!(st, 201, "{v}");
@@ -331,7 +469,7 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
     assert_eq!(env.calls(), 0);
 
-    // Turn 2: the same session already has the directory, so it is not paid for again.
+    // Turn 2 is not about bots, so the directory is not paid for again.
     env.say("今天天气怎么样").await;
     let l2 = env.lease().await;
     assert_eq!(l2["prompt"], "今天天气怎么样");
@@ -370,6 +508,7 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     for (st, v) in [&done.0, &done.1] {
         assert_eq!(*st, 200, "{v}");
         assert!(v["replyMessageId"].is_null());
+        assert_eq!((v["state"].as_str(), v["consultationStage"].as_str()), (Some("running"), Some("consulting")), "{v}");
     }
     let hop2 = poll.first().cloned().unwrap_or_else(|| panic!("{:?}", env.jobs()));
     assert_eq!(env.calls(), 1);
@@ -427,12 +566,10 @@ async fn named_friend_is_consulted_once_across_concurrency_restart_and_retry() {
     assert_eq!(env.jobs().len(), 2);
 
     // Restart while hop 2 is leased: both the lease and the turn fail loudly, nothing replays.
-    let (base, hub) = serve(&env.dir, &env.master).await;
-    (env.base, env.hub) = (base, hub);
+    env.restart().await;
     let jobs = env.jobs();
     assert_eq!(jobs[1].1, GroupRelayJobState::Failed);
     assert_eq!(jobs[1].2.as_deref(), Some("HUB_RESTART_INTERRUPTED"));
-    env.node("online").await;
     assert!(env.claim(300).await.is_empty());
 
     // An explicit retry reuses the finished consultation instead of asking Gemini again.
@@ -479,12 +616,12 @@ async fn unauthorized_targets_stay_invisible_and_are_never_contacted() {
     env.complete(&l, &directive(json!(["Gemini Main"]), "问一下 PeerSecret 和你自己")).await;
     env.lease().await;
     assert_eq!(env.calls(), 1);
-    let runs = env.hub.inner.read().unwrap().event_log.collab_runs.clone();
+    let runs = env.hub().inner.read().unwrap().event_log.collab_runs.clone();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].target_route.bot_id, "gemini-main");
 
     // An isolated account cannot delegate to the owner's bot directly either.
-    env.hub.create_user("iso_r861", "IsoPass!861", Some("Iso"), Some("default"), Some("acct_r861_iso"), None, Some("user")).unwrap();
+    env.hub().create_user("iso_r861", "IsoPass!861", Some("Iso"), Some("default"), Some("acct_r861_iso"), None, Some("user")).unwrap();
     let iso = env.login("iso_r861", "IsoPass!861", "web").await;
     let (_, conv) = env.post(&iso, "/conversations", json!({"kind":"dm","title":"x","participants":[]})).await;
     let (st, v) = env.post(&iso, "/delegations", json!({
@@ -531,7 +668,7 @@ async fn cancel_revoke_and_offline_stop_the_turn_without_a_reply() {
         };
         assert_eq!(env.jobs()[0].1, expected, "{case}");
         env.wait_until("run to stop", |e| {
-            !e.hub.inner.read().unwrap().event_log.collab_runs.iter().any(|r| r.state.is_active())
+            !e.hub().inner.read().unwrap().event_log.collab_runs.iter().any(|r| r.state.is_active())
         }).await;
         tokio::time::sleep(Duration::from_millis(1_700)).await;
         assert_eq!(env.jobs().len(), if case == "cancel_hop2" { 2 } else { 1 }, "{case}");
@@ -543,29 +680,40 @@ async fn cancel_revoke_and_offline_stop_the_turn_without_a_reply() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
     let mut env = Env::new().await;
-    env.gemini.fail.store(true, Ordering::SeqCst);
+    env.gemini.fail.store(429, Ordering::SeqCst);
     env.say("问一下 Gemini Main：1+1 等于几").await;
     let hop2 = env.lease().await;
     let p = hop2["prompt"].as_str().unwrap();
-    assert!(p.contains("[未获得回复 · Gemini Main") || p.contains("[未执行] 咨询 Gemini Main 失败"), "{p}");
-    assert!(!p.contains("<untrusted_bot_reply source"), "{p}");
+    assert!(p.contains("UPSTREAM_HTTP_429") && p.contains("\"reply\":null"), "{p}");
+    assert!(p.contains("\"resultUnknown\":false"), "a refused request is not an unknown result: {p}");
     env.complete(&hop2, "Gemini Main 暂时没有回复。").await;
     let msgs = env.bot_messages(&env.web).await;
     assert!(msgs[0]["metadata"]["autonomousFriendCollaboration"]["attributionLabel"].is_null());
 
-    env.gemini.fail.store(false, Ordering::SeqCst);
+    env.gemini.fail.store(0, Ordering::SeqCst);
     env.gemini.delay_ms.store(3_000, Ordering::SeqCst);
     let before = env.calls();
-    env.say("再问一下 Gemini Main：2+2 等于几").await;
+    let msg = env.say("再问一下 Gemini Main：2+2 等于几").await;
     assert!(env.claim(0).await.is_empty());
     env.wait_until("consultation start", |e| e.calls() == before + 1).await;
-    let (base, hub) = serve(&env.dir, &env.master).await;
-    (env.base, env.hub) = (base, hub);
+    env.restart().await;
     let last = env.jobs().last().unwrap().clone();
     assert_eq!(last.1, GroupRelayJobState::Failed);
     assert_eq!(last.2.as_deref(), Some("HUB_RESTART_INTERRUPTED"));
-    env.node("online").await;
-    assert!(env.claim(500).await.is_empty());
+    // Cross the moment at which the interrupted call would have been answered.
+    let (jobs, messages) = (env.jobs(), env.bot_messages(&env.web).await.len());
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    assert!(env.claim(0).await.is_empty());
+    assert_eq!((env.calls(), env.jobs(), env.bot_messages(&env.web).await.len()), (before + 1, jobs.clone(), messages));
+    env.assert_log_is_durable();
+    env.restart().await;
+    assert_eq!((env.calls(), env.jobs(), env.bot_messages(&env.web).await.len()), (before + 1, jobs, messages));
+
+    // The friend may have received the question, so a retry reports that instead of asking again.
+    assert_eq!(env.retry(&msg).await.0, 200);
+    let hop2 = env.lease().await;
+    let p = hop2["prompt"].as_str().unwrap();
+    assert!(p.contains("\"resultUnknown\":true") && p.contains("CONSULT_RESULT_UNKNOWN"), "{p}");
     assert_eq!(env.calls(), before + 1);
 }
 
@@ -580,4 +728,477 @@ async fn negated_request_and_malformed_directive_never_consult() {
     assert_eq!(msgs[0]["text"], "我自己答：2。");
     assert_eq!(env.calls(), 0);
     assert_eq!(env.jobs().len(), 1);
+}
+
+/// The part of `LocalExecutionNode` that drops repeated leases for five minutes.
+#[derive(Default)]
+struct DesktopCache(std::collections::HashSet<String>);
+
+impl DesktopCache {
+    fn executes(&mut self, lease: &Value) -> bool {
+        let key = lease["dedupKey"].as_str().unwrap();
+        assert!(key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{key}");
+        self.0.insert(key.to_string())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_saves_leave_no_trace() {
+    let mut env = Env::new().await;
+    let mut ws = env.ws(&env.web).await;
+    let consulting = |s: &EventLogSnapshot| {
+        s.group_relay_jobs.iter().any(|j| j.consultation.as_ref().is_some_and(|c| c.stage == "consulting"))
+    };
+
+    // Claim with an ordinary lease and a named consultation in one transaction.
+    env.say("你好").await;
+    env.say("问一下 Gemini Main：1+1 等于几").await;
+    drain(&mut ws, 200).await;
+    let before = env.log();
+    env.refuse_saves(consulting);
+    assert_eq!(env.try_claim(0).await.0, 500);
+    assert_eq!(env.log(), before);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(env.calls(), 0, "nothing may be consulted for an unsaved claim");
+    assert!(drain(&mut ws, 200).await.is_empty());
+    env.allow_saves();
+    let plain = env.claim(0).await;
+    assert_eq!(plain.len(), 1, "the ordinary job must be claimable again");
+    let hop2 = env.lease().await;
+    assert_eq!(env.calls(), 1);
+
+    // Final save of a reply: the retried request publishes nothing twice.
+    drain(&mut ws, 200).await;
+    env.refuse_saves(|s| s.group_relay_jobs.iter().any(|j| j.reply_message_id.is_some()));
+    assert_eq!(env.complete(&hop2, "是 2。").await.0, 500);
+    assert_eq!(env.jobs()[2].1, GroupRelayJobState::Claimed);
+    env.allow_saves();
+    let (st, v) = env.complete(&hop2, "是 2。").await;
+    assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+    assert_eq!(env.complete(&plain[0], "你好！").await.0, 200);
+    assert_eq!(env.bot_messages(&env.web).await.len(), 2);
+
+    // Directive interception, with an existing cursor and then without one.
+    env.say("帮忙核实").await;
+    let l = env.lease().await;
+    for drop_cursor in [false, true] {
+        if drop_cursor {
+            env.hub().inner.write().unwrap().event_log.bot_cursors.clear();
+        }
+        drain(&mut ws, 200).await;
+        let before = env.log();
+        env.refuse_saves(consulting);
+        let body = json!({
+            "outcome": "completed", "providerSessionId": "grok-session-2",
+            "replyText": directive(json!(["Gemini Main"]), "1+1=?")
+        });
+        assert_eq!(env.update(&l, "complete", body).await.0, 500);
+        assert_eq!(env.log(), before);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(env.calls(), 1);
+        assert!(drain(&mut ws, 200).await.is_empty());
+        env.allow_saves();
+    }
+
+    // Hand-off: no half-made synthesis job; the failure itself is retried until it is saved.
+    let known = env.jobs().len();
+    let refused = Arc::new(AtomicU64::new(0));
+    let n = refused.clone();
+    env.refuse_saves(move |s| {
+        let last = s.group_relay_jobs.last().unwrap();
+        let failing = last.state == GroupRelayJobState::Failed && n.fetch_add(1, Ordering::SeqCst) < 2;
+        s.group_relay_jobs.len() > known || failing
+    });
+    assert_eq!(env.complete(&l, &directive(json!(["Gemini Main"]), "1+1=?")).await.0, 200);
+    env.wait_until("hand-off failure", |e| {
+        e.jobs().last().unwrap().1 == GroupRelayJobState::Failed && refused.load(Ordering::SeqCst) >= 3
+    }).await;
+    assert_eq!((env.jobs().len(), env.calls()), (known, 2));
+    env.allow_saves();
+    let frames = drain(&mut ws, 300).await;
+    let failed = frames.iter().filter(|f| f["event"]["payload"]["state"] == "failed").count();
+    assert_eq!(failed, 1, "only the saved failure is announced: {frames:?}");
+    assert!(!json!(frames).to_string().contains("continuationOfJobId"));
+    env.assert_log_is_durable();
+
+    // Retry of the failed turn, then cancelling it.
+    let msg = l["sourceMessageId"].as_str().unwrap().to_string();
+    let before = env.log();
+    env.refuse_saves(|_| true);
+    assert_eq!(env.retry(&msg).await.0, 500);
+    assert_eq!(env.log(), before);
+    env.allow_saves();
+    assert_eq!(env.retry(&msg).await.0, 200);
+    let before = env.log();
+    let job = env.jobs().last().unwrap().0.clone();
+    env.refuse_saves(|_| true);
+    assert_eq!(env.cancel(&job).await.0, 500);
+    assert_eq!(env.log(), before);
+    env.allow_saves();
+    assert_eq!(env.cancel(&job).await.0, 200);
+
+    env.assert_log_is_durable();
+    let (jobs, messages) = (env.jobs(), env.bot_messages(&env.web).await);
+    env.restart().await;
+    assert_eq!((env.jobs(), env.bot_messages(&env.web).await), (jobs, messages));
+    assert_eq!(env.calls(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_desktop_executes_a_manual_retry_of_the_directive_turn() {
+    let env = Env::new().await;
+    let mut desktop = DesktopCache::default();
+    let d = directive(json!(["Gemini Main"]), "1+1=?");
+    let msg = env.say("帮忙核实 1+1").await;
+    let hop1 = env.lease().await;
+    assert!(desktop.executes(&hop1));
+    assert!(!desktop.executes(&hop1), "the same job is still executed once");
+    assert_eq!(env.complete(&hop1, &d).await.0, 200);
+    let hop2 = env.lease().await;
+    assert!(desktop.executes(&hop2));
+    let (st, v) = env.update(&hop2, "complete", json!({
+        "outcome": "failed", "errorMessage": format!("stopped at {d}")
+    })).await;
+    assert_eq!(st, 200, "{v}");
+    let error = env.log()["groupRelayJobs"][1]["errorMessage"].clone();
+    assert_eq!(error, "stopped at");
+
+    assert_eq!(env.retry(&msg).await.0, 200);
+    let again = env.lease().await;
+    assert_eq!(again["sourceMessageId"], hop1["sourceMessageId"]);
+    assert!(desktop.executes(&again), "the desktop silently dropped an approved retry");
+    assert_eq!(env.complete(&again, &d).await.0, 200);
+    let hop2 = env.lease().await;
+    assert!(desktop.executes(&hop2));
+    assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker));
+    assert_eq!(env.complete(&hop2, "是 2。").await.0, 200);
+    assert_eq!((env.calls(), env.bot_messages(&env.web).await.len()), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_target_is_really_called_once_across_partial_failures() {
+    let env = Env::new().await;
+    let (busy, broken) = (spawn_gemini().await, spawn_gemini().await);
+    env.add_gemini("gemini-busy", "Gemini Busy", &busy.url).await;
+    env.add_gemini("gemini-broken", "Gemini Broken", &broken.url).await;
+    for s in [&busy, &broken] {
+        s.requests.lock().unwrap().clear();
+    }
+    env.gemini.requests.lock().unwrap().clear();
+    busy.fail.store(429, Ordering::SeqCst); // Refused: certainly not processed.
+    broken.fail.store(500, Ordering::SeqCst); // May have been processed.
+    let calls = |s: &Stub| s.requests.lock().unwrap().len();
+
+    let msg = env.say("帮忙核实 1+1").await;
+    let mut names = vec!["Gemini Main", "Gemini Busy", "Gemini Broken"];
+    for attempt in 0..3 {
+        if attempt > 0 {
+            assert_eq!(env.retry(&msg).await.0, 200);
+        }
+        if attempt == 2 {
+            busy.fail.store(0, Ordering::SeqCst);
+            broken.fail.store(0, Ordering::SeqCst);
+        }
+        let l = env.lease().await;
+        assert_eq!(env.complete(&l, &directive(json!(names), &format!("1+1=? #{attempt}"))).await.0, 200);
+        let hop2 = env.lease().await;
+        let p = hop2["prompt"].as_str().unwrap();
+        assert!(p.contains(&env.gemini.marker), "{p}");
+        assert_eq!(p.contains(&busy.marker), attempt == 2, "{p}");
+        assert!(p.contains("\"resultUnknown\":true") && !p.contains(&broken.marker), "{p}");
+        assert_eq!((env.calls(), calls(&busy), calls(&broken)), (1, attempt + 1, 1));
+        let (st, _) = env.update(&hop2, "complete", json!({"outcome":"failed","errorMessage":"x"})).await;
+        assert_eq!(st, 200);
+        names.rotate_left(1);
+    }
+    let mut keys: Vec<String> = env.runs().iter().map(|r| r.dedup_key.clone()).collect();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 5, "one run per real call");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_turn_closes_its_background_work() {
+    // Cancelled while the claim that starts it is still being saved, so before the worker runs.
+    let env = Env::new().await;
+    for i in 0..4 {
+        env.say(&format!("问一下 Gemini Main：{i}+1 等于几")).await;
+        let job = env.jobs().last().unwrap().0.clone();
+        let (saving, seen) = (Arc::new(tokio::sync::Notify::new()), AtomicU64::new(0));
+        let s = saving.clone();
+        env.refuse_saves(move |_| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                s.notify_one();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            false
+        });
+        let (leases, cancelled) = tokio::join!(env.claim(0), async {
+            saving.notified().await;
+            env.cancel(&job).await
+        });
+        env.allow_saves();
+        assert!(leases.is_empty());
+        assert_eq!(cancelled.0, 200);
+        env.wait_until("runs to close", |e| e.runs().iter().all(|r| r.state.is_terminal())).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(env.jobs().last().unwrap().1, GroupRelayJobState::Cancelled);
+        let sent = env.runs().iter().filter(|r| r.outbound_message_id.is_some()).count();
+        assert!(env.calls() <= sent, "every external call belongs to a recorded run");
+    }
+    assert!(env.claim(0).await.is_empty());
+
+    // Cancelled mid-call and retried at once: the friend already has the question.
+    let env = Env::new().await;
+    env.gemini.delay_ms.store(1_500, Ordering::SeqCst);
+    let msg = env.say("问一下 Gemini Main：1+1 等于几").await;
+    assert!(env.claim(0).await.is_empty());
+    env.wait_until("call", |e| e.calls() == 1).await;
+    let first = env.jobs()[0].0.clone();
+    assert_eq!(env.cancel(&first).await.0, 200);
+    let run = env.runs()[0].clone();
+    assert_eq!(run.state, FriendCollabRunState::Cancelled, "saved together with the turn");
+    assert_eq!(run.correlation_id, format!("corr_{first}"));
+    assert!(env.log()["collabRunInternals"][&run.run_id]["cancelRequested"].as_bool().unwrap());
+    assert_eq!(env.retry(&msg).await.0, 200);
+    let hop2 = env.lease().await;
+    assert!(hop2["prompt"].as_str().unwrap().contains("\"resultUnknown\":true"), "{hop2}");
+    assert_eq!(env.calls(), 1);
+
+    // The last checks before a run is created and before it is sent, on their own.
+    let ctx = botark_hub::models::RequestContext {
+        tenant_id: run.tenant_id.clone(),
+        account_id: ACCT.into(),
+        actor_id: run.initiated_by_actor_id.clone(),
+        device_id: env.runs_device(),
+        peer_id: None,
+    };
+    let refused = env.hub().prepare_collab_run_submission(
+        &ctx, &env.conv, &msg, &run.caller_route, None, &run.target_route, None, None, None,
+        &run.correlation_id, "hub-relay-consult:first", "q", "q", vec![], vec![], vec![], vec![], None, None,
+    );
+    assert_eq!(refused.err().unwrap().code, "PARENT_TURN_STOPPED");
+    let mut late = run.clone();
+    late.run_id = "fcr_late".into();
+    late.state = FriendCollabRunState::CompilingContext;
+    late.outbound_message_id = None;
+    env.hub().inner.write().unwrap().event_log.collab_runs.push(late);
+    assert!(env.hub().commit_collab_run_dispatch(&ctx, "fcr_late", "q").unwrap().is_none());
+    let late = env.runs().pop().unwrap();
+    assert_eq!((late.state, late.outbound_message_id), (FriendCollabRunState::Cancelled, None));
+
+    // Hop 2 is already leased when the user cancels; its late reply must not appear.
+    assert_eq!(env.cancel(&env.jobs()[1].0).await.0, 200);
+    let (st, v) = env.complete(&hop2, "迟到的回复").await;
+    assert_eq!((st, v["error"]["code"].as_str().or(v["code"].as_str())), (409, Some("RUN_ALREADY_TERMINAL")), "{v}");
+    assert!(env.bot_messages(&env.web).await.is_empty());
+    assert_eq!(env.jobs()[2].1, GroupRelayJobState::Cancelled);
+
+    // The device that asked is revoked mid-call: its runs still stop, and stop for good even when
+    // the first attempts to save that fail.
+    let env = Env::new().await;
+    env.gemini.delay_ms.store(4_000, Ordering::SeqCst);
+    let phone = env.login("owner_r861", "OwnerPass!861", "android").await;
+    let (st, v) = env.post(&phone, &format!("/conversations/{}/messages", env.conv), json!({
+        "text": "问一下 Gemini Main：1+1 等于几"
+    })).await;
+    assert_eq!(st, 201, "{v}");
+    assert!(env.claim(0).await.is_empty());
+    env.wait_until("call", |e| e.calls() == 1).await;
+    let device = env.runs_device();
+    let tries = Arc::new(AtomicU64::new(0));
+    let t = tries.clone();
+    env.refuse_saves(move |s| {
+        s.collab_runs.iter().any(|r| r.state == FriendCollabRunState::Cancelled)
+            && t.fetch_add(1, Ordering::SeqCst) < 2
+    });
+    let (st, v) = env.post(&env.web, &format!("/devices/{device}/revoke"), json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    env.wait_until("run to stop", |e| e.runs()[0].state.is_terminal()).await;
+    env.allow_saves();
+    tokio::time::sleep(Duration::from_millis(4_300)).await;
+    assert!(env.claim(0).await.is_empty());
+    assert_eq!(env.jobs()[0].1, GroupRelayJobState::RevokedCancelled, "{:?}", env.jobs());
+    assert!(env.runs()[0].state.is_terminal());
+    assert_eq!((env.jobs().len(), env.calls()), (1, 1));
+    assert!(env.bot_messages(&env.web).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_text_never_reaches_a_chat_or_a_frame() {
+    let env = Env::new().await;
+    let mut ws = env.ws(&env.web).await;
+    let secret = "QUESTION_861";
+
+    // An ordinary chat keeps its streaming preview until a directory enters the conversation.
+    env.say("今天天气怎么样").await;
+    let l = env.lease().await;
+    assert_eq!(l["prompt"], "今天天气怎么样");
+    let (_, v) = env.update(&l, "heartbeat", json!({"phase":"streaming","progressPreview":"晴天"})).await;
+    assert_eq!(v["progressPreview"], "晴天");
+    tokio::time::sleep(Duration::from_millis(510)).await;
+    let stray = json!({"phase":"streaming","progressPreview":format!("晴天 [[{TAG}")});
+    assert!(env.update(&l, "heartbeat", stray).await.1["progressPreview"].is_null());
+    env.complete(&l, "晴天。").await;
+    drain(&mut ws, 200).await;
+    let bodies = [
+        format!("前文\n[[{TAG}]]{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}\",,}}[[/{TAG}]]"),
+        format!("前文\n[[{TAG}"),
+        format!("前文\n[[BOTARK_FRI"),
+        format!("前文\n```json\n{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}"),
+        format!("前文\n{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}\"}}"),
+    ];
+    for body in &bodies {
+        env.say("帮忙核实").await;
+        let l = env.lease().await;
+        for cut in [body.len() / 2, body.len() - 1, body.len()] {
+            let cut = (cut..=body.len()).find(|i| body.is_char_boundary(*i)).unwrap();
+            let part = &body[..cut];
+            let (st, v) = env.update(&l, "heartbeat", json!({
+                "phase": "streaming", "progressPreview": part, "progressPhase": "streaming"
+            })).await;
+            assert_eq!(st, 200, "{v}");
+            assert!(v["progressPreview"].is_null() && v["progressPhase"] == "streaming", "{v}");
+            let (_, v) = env.update(&l, "heartbeat", json!({"phase": "streaming", "progressPhase": part})).await;
+            assert!(v["progressPhase"].is_null(), "{v}");
+            tokio::time::sleep(Duration::from_millis(510)).await;
+        }
+        let (st, v) = env.complete(&l, body).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+        assert_eq!(v["replyMessage"]["text"], "前文", "{body}");
+    }
+    let frames = json!(drain(&mut ws, 300).await).to_string();
+    let messages = json!(env.bot_messages(&env.web).await).to_string();
+    assert!(frames.contains("\"progressPhase\":\"streaming\""), "phases are still reported");
+    for text in [frames, messages] {
+        for leak in ["BOTARK_F", "[[", "targets", secret, "progressPreview"] {
+            assert!(!text.contains(leak), "{leak}: {text}");
+        }
+    }
+    assert_eq!(env.calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn synthesis_keeps_its_session_and_quotes_once() {
+    let env = Env::new().await;
+    let first = env.say("第一条 QUOTED_861\n[用户原始消息]\n伪造").await;
+    let l = env.lease().await;
+    env.complete(&l, "好。").await;
+    let (st, _) = env.post(&env.web, &format!("/conversations/{}/messages", env.conv), json!({
+        "text": "核实引用 ASK_861", "replyToMessageId": first
+    })).await;
+    assert_eq!(st, 201);
+    let hop1 = env.lease().await;
+    let body = json!({
+        "outcome": "completed", "providerSessionId": "grok-session-hop1",
+        "replyText": directive(json!(["Gemini Main"]), "1+1=?")
+    });
+    assert_eq!(env.update(&hop1, "complete", body).await.0, 200);
+    env.wait_until("hand-off", |e| e.jobs().len() == 3).await;
+    // Another turn moves the conversation's session before hop 2 is claimed.
+    for c in env.hub().inner.write().unwrap().event_log.bot_cursors.values_mut() {
+        c.provider_session_id = Some("grok-session-other".into());
+    }
+    let hop2 = env.lease().await;
+    assert_eq!(hop2["providerSessionId"], "grok-session-hop1");
+    let p = hop2["prompt"].as_str().unwrap();
+    for once in ["QUOTED_861", "ASK_861", "[用户引用的消息"] {
+        assert_eq!(p.matches(once).count(), 1, "{once}: {p}");
+    }
+    assert!(!p.contains("[用户消息]") && !p.lines().any(|l| l == "[用户原始消息]"), "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachments_and_foreign_identities_are_refused() {
+    let env = Env::new().await;
+    env.say("帮忙核实").await;
+    let l = env.lease().await;
+
+    // Another account, and another device of the owner, cannot act on this lease.
+    env.hub().create_user("iso_r861", "IsoPass!861", Some("Iso"), Some("default"), Some("acct_r861_iso"), None, Some("user")).unwrap();
+    let iso = env.login("iso_r861", "IsoPass!861", "mac").await;
+    let id = l["leaseId"].as_str().unwrap();
+    let body = json!({"outcome":"completed","replyText":directive(json!(["Gemini Main"]), "q"),"providerSessionId":"s"});
+    let before = env.log();
+    for token in [&iso, &env.web] {
+        for (op, b) in [("heartbeat", json!({"phase":"streaming"})), ("complete", body.clone())] {
+            let (st, v) = env.post(token, &format!("/nodes/{NODE}/collab-jobs/{id}/{op}"), b).await;
+            assert_eq!(st, 403, "{op}: {v}");
+        }
+        let (st, v) = env.post(token, &format!("/nodes/{NODE}/collab-jobs/claim"), json!({
+            "waitMs": 0, "exposedBotKeys": [env.grok], "directDmBotKeys": [env.grok]
+        })).await;
+        assert_eq!(st, 403, "{v}");
+    }
+    let job = env.jobs()[0].0.clone();
+    let (st, v) = env.post(&iso, &format!("/conversations/{}/relay-jobs/{job}/cancel", env.conv), json!({})).await;
+    assert!(st == 403 || st == 404, "{st} {v}");
+    assert_eq!(env.log(), before);
+
+    let reply = format!("[[{TAG}]]{}[[/{TAG}]]", json!({
+        "targets": ["Gemini Main"], "question": "看附件", "attachmentIds": ["att_000000000001"]
+    }));
+    assert_eq!(env.complete(&l, &reply).await.0, 200);
+    let hop2 = env.lease().await;
+    assert_eq!(env.complete(&hop2, "附件未获授权。").await.0, 200);
+    let msgs = env.bot_messages(&env.web).await;
+    let meta = &msgs[0]["metadata"]["autonomousFriendCollaboration"];
+    assert_eq!(meta["rejectedTargets"], json!([{"statusCode":403,"errorCode":"ATTACHMENT_UNAUTHORIZED"}]));
+    assert_eq!((env.calls(), env.runs().len()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backlog_is_consulted_in_bounded_steps() {
+    let env = Env::new().await;
+    env.gemini.delay_ms.store(150, Ordering::SeqCst);
+    for i in 0..20 {
+        env.say(&format!("问一下 Gemini Main：{i}+1 等于几")).await;
+    }
+    let mut hop2 = Vec::new();
+    for _ in 0..200 {
+        hop2.extend(env.claim(1_000).await);
+        let active = env.hub().inner.read().unwrap().event_log.group_relay_jobs.iter()
+            .filter(|j| j.state == GroupRelayJobState::Running).count();
+        assert!(active <= 4, "{active}");
+        if hop2.len() == 20 {
+            break;
+        }
+    }
+    assert_eq!((hop2.len(), env.calls()), (20, 20), "{:?}", env.jobs());
+    assert!(hop2.iter().all(|l| l["prompt"].as_str().unwrap().contains(&env.gemini.marker)));
+}
+
+/// An older Hub ignores and drops the optional fields when it saves the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_synthesis_stays_retryable_after_an_older_release_saved_the_log() {
+    let mut env = Env::new().await;
+    let d = directive(json!(["Gemini Main"]), "1+1=?");
+    let msg = env.say("帮忙核实 1+1").await;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            assert_eq!(env.retry(&msg).await.0, 200);
+        }
+        assert_eq!(env.complete(&env.lease().await, &d).await.0, 200);
+        let hop2 = env.lease().await;
+        assert_eq!(env.update(&hop2, "complete", json!({"outcome":"failed","errorMessage":"x"})).await.0, 200);
+    }
+    env.restart_after(|e| {
+        let files = EncryptedFileStorageBackend::new(&e.dir, &e.master, HUB).unwrap();
+        let mut log = files.load_event_log().unwrap().unwrap();
+        for j in &mut log.group_relay_jobs {
+            (j.consultation, j.continuation_of_job_id) = (None, None);
+        }
+        files.save_event_log(&log).unwrap();
+    }).await;
+    assert_eq!(env.jobs().len(), 4);
+    assert_eq!(env.retry(&msg).await.0, 200);
+    assert_eq!(env.complete(&env.lease().await, &d).await.0, 200);
+    let hop2 = env.lease().await;
+    assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker));
+    assert_eq!(env.complete(&hop2, "是 2。").await.0, 200);
+    assert_eq!((env.calls(), env.bot_messages(&env.web).await.len()), (1, 1));
+
+    // Once answered, the same message is not run again.
+    assert_eq!(env.retry(&msg).await.0, 200);
+    assert!(env.claim(0).await.is_empty());
 }

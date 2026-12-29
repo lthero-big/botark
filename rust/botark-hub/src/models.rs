@@ -2004,8 +2004,6 @@ pub struct RelayConsultation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub directory_digest: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub continued_by_job_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<String>,
