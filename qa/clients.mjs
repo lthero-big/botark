@@ -40,6 +40,7 @@ export async function web(client, account, { width = 1280, height = 800, mobile 
   browser ??= await chromium.launch({ executablePath: '/usr/bin/google-chrome', args: ['--no-sandbox'] })
   const context = await browser.newContext({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile, locale: 'zh-CN' })
   const page = watch(await context.newPage(), client)
+  page.setDefaultTimeout(8000)
   await page.goto(state.clients[client])
   await loginWeb(page, account)
   return page
@@ -47,7 +48,7 @@ export async function web(client, account, { width = 1280, height = 800, mobile 
 
 export async function loginWeb(page, account) {
   const user = page.locator(id('auth-username-input'))
-  const connect = page.locator(`${id('sidebar-connect-server-btn')}, ${id('topbar-connect-server-btn')}`).first()
+  const connect = page.locator(`${id('sidebar-connect-server-btn')}, ${id('topbar-connect-server-btn')}`).or(page.getByRole('button', { name: '连接中央服务器' })).first()
   await user.or(connect).first().waitFor()
   if (!(await user.isVisible())) {
     await connect.click()
@@ -96,6 +97,7 @@ export async function desktop({ app, dir, client, keyring, workspace = demoWorks
   const cdp = await until(() => chromium.connectOverCDP('http://127.0.0.1:' + port), 'desktop start', 40000)
   const context = cdp.contexts()[0]
   const page = watch(await until(() => context.pages().find((p) => p.url().includes('/renderer/index.html')), 'desktop window'), client)
+  page.setDefaultTimeout(8000)
   await page.setViewportSize({ width, height })
   await page.waitForFunction(() => window.api?.serverProfiles && document.readyState === 'complete')
   if (workspace && !(await page.evaluate(() => localStorage.getItem('qa.seeded')))) {

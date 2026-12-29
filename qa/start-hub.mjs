@@ -6,7 +6,9 @@
  *
  * The state file holds the addresses and the synthetic logins. Every client gets its own address, so one can be
  * taken offline without the others. Control (all GET, on `control`):
- *   /cut/<client>  /join/<client>   take a client offline, bring it back
+ *   /cut/<client>                   drop the client's connections, like a lost network
+ *   /down/<client>                  answer 503, like a gateway whose Hub is down
+ *   /join/<client>                  bring the client back
  *   /restart                        stop the Hub and start it again on the same data
  *   /upstream                       requests the fake Gemini service received
  * Ctrl+C or SIGTERM stops everything and deletes the data.
@@ -51,9 +53,13 @@ const hubPort = await freePort()
 const proxies = {}
 for (const name of CLIENTS) {
   const sockets = new Set()
-  const proxy = { cut: false, sockets }
+  const proxy = { mode: 'join', sockets }
   const server = net.createServer((down) => {
-    if (proxy.cut) return down.destroy()
+    if (proxy.mode === 'cut') return down.destroy()
+    if (proxy.mode === 'down') {
+      down.on('error', () => down.destroy())
+      return down.once('data', () => down.end('HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\n{"ok":false}'))
+    }
     const up = net.connect(hubPort, host)
     for (const s of [down, up]) { sockets.add(s); s.on('error', () => s.destroy()); s.on('close', () => { sockets.delete(s); down.destroy(); up.destroy() }) }
     down.pipe(up).pipe(down)
@@ -130,9 +136,9 @@ try {
     const [, action, name] = req.url.split('/')
     const proxy = proxies[name]
     if (action === 'restart') { await stopHub(); await startHub() }
-    else if ((action === 'cut' || action === 'join') && proxy) {
-      proxy.cut = action === 'cut'
-      if (proxy.cut) for (const s of proxy.sockets) s.destroy()
+    else if (['cut', 'down', 'join'].includes(action) && proxy) {
+      proxy.mode = action
+      if (action !== 'join') for (const s of proxy.sockets) s.destroy()
     } else if (action !== 'upstream') return res.writeHead(404).end()
     res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(action === 'upstream' ? upstream : { ok: true }))
   })
