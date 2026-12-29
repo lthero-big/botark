@@ -23,6 +23,7 @@ import {
 import { dismissLostGroupEdits, getBotGroupLinks, getLostGroupEditsElsewhere, setUnsentGroupEdits, useBotGroupLinksVersion } from '@/lib/botGroupLinks'
 import { dismissLostPins, getBotPins, getLostPinsElsewhere, useBotPinsVersion } from '@/lib/botPins'
 import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
+import { describeUnsentBotSettings } from '@/services/botSettingsSync'
 import {
   getHubBotAppearance,
   useHubBotAppearanceVersion
@@ -456,7 +457,14 @@ function HubBotGroupItems({ view, bot, testIdSuffix, onDone }: {
 }
 
 /** Edits to shared groups that are not on the Hub yet, and those the Hub's values replace. */
-function GroupEditStatus({ scopeKey, shared, connected }: { scopeKey: string | null; shared: boolean; connected: boolean }) {
+function GroupEditStatus({ scopeKey, shared, connected, routeKeys }: {
+  scopeKey: string | null
+  shared: boolean
+  connected: boolean
+  /** Route keys of this Mac's Bots by local ID. */
+  routeKeys: ReadonlyMap<string, string>
+}) {
+  void useBotSettingsBaselineVersion()
   void useBotGroupLinksVersion()
   void useBotPinsVersion()
   const { unsent, lost, order } = getBotGroupLinks(scopeKey ?? '')
@@ -466,6 +474,7 @@ function GroupEditStatus({ scopeKey, shared, connected }: { scopeKey: string | n
   const lostHere = connected ? text(lost, pins.lost) : ''
   const lostElsewhere = text(getLostGroupEditsElsewhere(scopeKey), getLostPinsElsewhere(scopeKey))
   const unsentText = text(unsent, Object.values(pins.pending))
+  const unsentSettings = shared && !connected ? describeUnsentBotSettings(scopeKey ?? '', routeKeys) : ''
   const line = 'px-2 text-[11.5px] leading-4 text-status-attention-ink'
   return (
     <>
@@ -488,6 +497,11 @@ function GroupEditStatus({ scopeKey, shared, connected }: { scopeKey: string | n
           {unsentText
             ? desktopCopy('未同步：{0}。连接恢复后会自动同步；在那之前切换账号或退出登录，这些改动会丢失。', 'Not synced: {0}. This syncs when you reconnect, but is lost if you switch accounts or sign out first.', [unsentText])
             : desktopCopy('分组改动未同步，连接恢复后会自动同步。', 'Group changes are not synced yet and will sync when you reconnect.')}
+        </p>
+      )}
+      {unsentSettings && (
+        <p role="status" data-testid="sidebar-unsent-bot-settings" className={line}>
+          {desktopCopy('未同步：{0}。连接恢复后会自动同步。', 'Not synced: {0}. This syncs when you reconnect.', [unsentSettings])}
         </p>
       )}
     </>
@@ -1516,7 +1530,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             </section>
           )}
 
-          <GroupEditStatus scopeKey={hubScopeKey} shared={Boolean(view.target?.mac)} connected={hubConnected} />
+          <GroupEditStatus scopeKey={hubScopeKey} shared={Boolean(view.target?.mac)} connected={hubConnected} routeKeys={localToRouteKey} />
 
           {sections.map(({ group, bots: groupBots, dms, remoteBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
             // A match inside a collapsed group must not stay hidden.

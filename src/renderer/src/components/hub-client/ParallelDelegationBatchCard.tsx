@@ -20,7 +20,7 @@ import {
   type ParallelDelegationTaskSnapshot,
   type ParallelDelegationTaskStatus
 } from '@shared/botDelegation/parallelBatch'
-import { BotAvatar } from '@/components/ui/Avatar'
+import { HubBotAvatar } from '@/components/unified-bot/HubBotAvatar'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
@@ -347,7 +347,7 @@ export function ParallelDelegationBatchCard({
               {firstTask && (
                 <span className="inline-flex items-center gap-0.5">
                   <ArrowRight className="size-2.5 text-ink-faint" />
-                  <BotAvatar
+                  <HubBotAvatar
                     emoji=""
                     seed={firstTask.targetRouteKey}
                     platformId={firstTargetPlatform}

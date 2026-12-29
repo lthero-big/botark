@@ -126,7 +126,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
         workspaceRows.push({
           key: `bot:${bot.id}`,
           title: bot.name,
-          lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} platformId={bot.platformId} size="xs" />,
+          lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} avatarShape={bot.avatarShape} avatarColor={bot.avatarColor} platformId={bot.platformId} size="xs" />,
           run: openBot(bot.id)
         })
         continue
@@ -240,7 +240,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
             key: `msg:${bot.id}:${message.id}`,
             title: bot.name,
             subtitle: highlight(buildSearchSnippet(message.text, wanted), wanted),
-            lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} platformId={bot.platformId} size="xs" />,
+            lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} avatarShape={bot.avatarShape} avatarColor={bot.avatarColor} platformId={bot.platformId} size="xs" />,
             run: () => {
               selectBot(bot.id)
               const { webSessionOpen, closeWebSession } = useBotStore.getState()

@@ -37,7 +37,7 @@ import {
   resolveCollabMediaPresentation,
   type FetchCollabMediaBlobFn
 } from '@/components/hub-client/CollabMediaAttachments'
-import { BotAvatar } from '@/components/ui/Avatar'
+import { HubBotAvatar } from '@/components/unified-bot/HubBotAvatar'
 import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
@@ -323,7 +323,7 @@ export function ActiveCollabRunsStrip({
             >
               <div className="flex min-w-0 flex-1 items-center gap-2">
                 <span className="inline-flex shrink-0 items-center gap-1" aria-hidden>
-                  <BotAvatar
+                  <HubBotAvatar
                     emoji=""
                     seed={run.callerRouteKey || run.callerDisplayName}
                     platformId={resolvePlatform(run.callerRoute?.providerId)}
@@ -331,7 +331,7 @@ export function ActiveCollabRunsStrip({
                     ringClassName="ring-surface"
                   />
                   <ArrowRight className="size-3 text-ink-faint" />
-                  <BotAvatar
+                  <HubBotAvatar
                     emoji=""
                     seed={run.targetRouteKey || run.targetDisplayName}
                     platformId={resolvePlatform(run.targetRoute?.providerId)}
@@ -510,7 +510,7 @@ export function FriendCollabRunCard({
         headerTestId={`${testIdPrefix}-toggle-${run.runId}`}
         leading={
           <span className="inline-flex items-center gap-1" aria-hidden>
-            <BotAvatar
+            <HubBotAvatar
               emoji=""
               seed={run.callerRouteKey || run.callerDisplayName}
               platformId={callerPlatform}
@@ -518,7 +518,7 @@ export function FriendCollabRunCard({
               ringClassName="ring-surface"
             />
             <ArrowRight className="size-3 text-ink-faint" />
-            <BotAvatar
+            <HubBotAvatar
               emoji=""
               seed={run.targetRouteKey || run.targetDisplayName}
               platformId={targetPlatform}

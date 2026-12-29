@@ -614,6 +614,24 @@ export class HubClientError extends Error {
   }
 }
 
+/**
+ * Only an HTTP status that really came from the Hub may count as 401. Without one the Hub said
+ * nothing about this session, so the caller must keep the login and retry.
+ */
+export function desktopAuthFailure(failure: {
+  readonly statusCode?: number
+  readonly errorCode: string
+  readonly errorMessage: string
+}): HubClientError {
+  const offline =
+    !failure.statusCode && (failure.errorCode === 'network_error' || failure.errorCode === 'timeout')
+  return new HubClientError(
+    failure.statusCode ?? 0,
+    offline ? 'NETWORK_ERROR' : failure.errorCode,
+    failure.errorMessage
+  )
+}
+
 export function humanizeHubError(code: string, rawMessage: string, status: number): string {
   switch (code) {
     case 'NETWORK_ERROR':
@@ -1846,11 +1864,7 @@ export async function issueHubWsTicket(
     }
     const res = await desktopBridge.issueWsTicket({ hubId, accountId })
     if (!res.ok) {
-      throw new HubClientError(
-        res.statusCode ?? 401,
-        res.errorCode,
-        res.errorMessage
-      )
+      throw desktopAuthFailure(res)
     }
     return { desktopSocketId: res.id }
   }
