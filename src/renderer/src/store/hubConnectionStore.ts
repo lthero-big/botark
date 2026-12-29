@@ -1647,7 +1647,10 @@ export interface HubConnectionStoreState {
     readonly route: BotRouteTuple
     readonly nextDisplayName: string
     readonly patch?: Omit<Parameters<typeof updateHubCloudConnectorConfig>[2], 'displayName' | 'alias'>
-  }) => Promise<{ ok: true; connector: HubCloudConnectorView } | { ok: false; error: string }>
+  }) => Promise<
+    | { ok: true; connector: HubCloudConnectorView }
+    | { ok: false; error: string; cause?: unknown }
+  >
   readonly pinHubConversation: (
     conversationId: string,
     pinned: boolean
@@ -8184,10 +8187,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }))
         }
         const msg = err instanceof HubClientError ? err.friendlyMessage : '修改 Bot 名称失败，已回滚'
-        if (stAfter.wsStatus !== 'revoked') {
+        // The editor merges or asks about a version conflict itself.
+        if (stAfter.wsStatus !== 'revoked' && !(err instanceof HubClientError && err.status === 409)) {
           pushNotice('error', msg)
         }
-        return { ok: false, error: msg }
+        return { ok: false, error: msg, cause: err }
       }
     },
 

@@ -63,6 +63,42 @@ describe('Bot details', () => {
     expect(findByTestId(render(drawer(hub.item)), 'bot-detail-edit-hub-bot')).toBeFalsy()
   })
 
+  it('shows the model, skills, actions and node of a cloud Bot, and keeps IDs folded away', async () => {
+    const hub = await createTestHub({ desktop: false, directory: {
+      locality: 'cloud_bot', providerId: 'gemini', onlineStatus: 'online', acceptsDelegation: true, executionCapability: 'cloud_direct',
+      capabilities: ['coding', 'text'] as never
+    } })
+    const item = { ...hub.item, route: { ...hub.item.route, providerId: 'gemini' as const } }
+    const connector = { connectorId: 'c', providerId: 'gemini', accountId: ACCOUNT, botId: item.route.botId, config: { model: 'model-x' } }
+    const connect = (connectors: unknown[]) => useHubConnectionStore.setState((s) => ({
+      scopedData: { ...s.scopedData, [SCOPE]: { ...s.scopedData[SCOPE]!, connectors: connectors as never } }
+    }))
+    const overview = (host: ReturnType<typeof render>) => findByTestId(host, 'bot-detail-overview')!.textContent
+    connect([connector])
+    const host = render(drawer(item))
+    expect(overview(host)).toContain('模型model-x')
+    expect(overview(host)).toContain('擅长编码执行')
+    expect(overview(host)).toContain('可私聊、可委派')
+    expect(overview(host)).toContain('执行节点云端直连')
+    expect(host.textContent).not.toContain(item.routeKey)
+    act(() => clickNode(findByTestId(host, 'bot-detail-technical-toggle')!))
+    expect(host.textContent).toContain(item.routeKey)
+
+    connect([{ ...connector, config: {} }])
+    expect(overview(render(drawer(item)))).toContain('模型默认模型')
+    // Another account's Bot with the same ID, and one without a connector: nothing is claimed.
+    connect([{ ...connector, accountId: 'someone-else' }])
+    expect(overview(render(drawer(item)))).not.toContain('模型')
+  })
+
+  it('shows the computer of a local Bot, or that it is not known', async () => {
+    const hub = await createTestHub({ desktop: false, directory: { nodeDisplayName: 'Studio Mac' } })
+    const text = findByTestId(render(drawer(hub.item)), 'bot-detail-overview')!.textContent
+    expect(text).toContain('由官方客户端决定')
+    expect(text).toContain('Studio Mac · 节点待确认')
+    expect(text).not.toContain('擅长')
+  })
+
   it('shows both names on the Mac and changes nothing until the user picks one', async () => {
     const hub = await createTestHub({ bot: localBot({ name: 'Mac', nameLocked: true }), directory: { displayName: 'Web' } })
     useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB, ACCOUNT, true)

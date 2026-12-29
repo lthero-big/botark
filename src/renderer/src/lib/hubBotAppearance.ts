@@ -8,6 +8,7 @@
 import { useSyncExternalStore } from 'react'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { forgetAgreedGroupValues } from './botGroupLinks'
+import { forgetPendingPins } from './botPins'
 import { clearBotSettingsBaseline } from './botSettingsBaseline'
 
 export interface HubBotAppearanceOverride {
@@ -114,6 +115,7 @@ export function setHubBotAppearance(
 export function clearHubBotAppearanceForScope(scopeKey: string): void {
   clearBotSettingsBaseline(scopeKey)
   forgetAgreedGroupValues((key) => key === scopeKey)
+  forgetPendingPins((key) => key === scopeKey)
   const { [scopeKey]: _directory, ...otherScopes } = directory
   directory = otherScopes
   const all = readAll()

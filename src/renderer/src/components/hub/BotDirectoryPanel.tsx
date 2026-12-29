@@ -53,7 +53,7 @@ const CAPABILITY_OPTIONS: readonly { id: BotCapabilityTag; label: string }[] = [
   { id: 'planning', label: '规划' }
 ]
 
-const CAPABILITY_LABEL: Record<BotCapabilityTag, string> = {
+export const CAPABILITY_LABEL: Record<BotCapabilityTag, string> = {
   search: '检索',
   design: '设计',
   coding: '编码',

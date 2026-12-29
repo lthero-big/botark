@@ -82,7 +82,7 @@ async function createClient(platform, credentials) {
     }
   }
   const root = '../../src/renderer/src/'
-  const [api, sync, actions, { useBotStore }, hubStore, { useAccountSyncSettingsStore }, access] = await run(() => Promise.all([
+  const [api, sync, actions, { useBotStore }, hubStore, { useAccountSyncSettingsStore }, access, pins] = await run(() => Promise.all([
     import(root + 'services/hubClient.ts'),
     import(root + 'services/botGroupSync.ts'),
     import(root + 'services/botGroups.ts'),
@@ -90,6 +90,7 @@ async function createClient(platform, credentials) {
     import(root + 'store/hubConnectionStore.ts'),
     import(root + 'services/accountSyncSettings.ts'),
     import(root + 'services/localNodeAccess.ts'),
+    import(root + 'services/botPinSync.ts'),
   ]))
   const session = await api.loginWithHubUser(endpointUrl, 0, { ...credentials, platform, deviceName: platform })
   const { accountId, deviceId } = session.device
@@ -131,6 +132,13 @@ async function createClient(platform, credentials) {
       await hub.getState().syncActiveHub()
       await sync.syncBotGroups(deviceId)
     }),
+    pinPass: () => run(async () => {
+      await hub.getState().syncActiveHub()
+      await sync.syncBotGroups(deviceId)
+      await pins.syncBotPins(deviceId)
+    }),
+    setPin: (id, pinned) => run(() => pins.setBotPin(id, pinned)),
+    pinned: (id) => Boolean(useBotStore.getState().bots.find((b) => b.id === id).pinned),
     localNames: () => useBotStore.getState().groups.map((g) => g.name),
     localGroupOf: (id) => {
       const { bots, groups } = useBotStore.getState()
@@ -226,6 +234,9 @@ it('repeating a creation returns the same group', async () => {
   const input = { name: 'Once', creationKey: 'wire-creation-key-1' }
   const { group } = await web.api.createHubBotGroup(web.auth, input)
   expect((await web.api.createHubBotGroup(web.auth, input)).group.groupId).toBe(group.groupId)
+  // Lets a device that never got the answer find its group again.
+  const { groups } = await web.api.fetchHubBotGroups(web.auth)
+  expect(groups.find((g) => g.creationKey === input.creationKey)?.groupId).toBe(group.groupId)
   await web.api.deleteHubBotGroup(web.auth, group.groupId)
   await expect(web.api.createHubBotGroup(web.auth, input)).rejects.toMatchObject({ status: 410, code: 'BOT_GROUP_DELETED' })
 })
@@ -338,4 +349,33 @@ it('deleting on the Mac reaches the Hub, and the last group is kept', async () =
   await expect(web.api.deleteHubBotGroup(web.auth, hub.id('From Mac'))).rejects.toMatchObject({ status: 409, code: 'LAST_BOT_GROUP' })
   await mac.pass()
   expect(mac.localNames()).toEqual(['From Mac'])
+})
+
+it('a pin follows the Bot between the Mac and the web, on one chat that keeps the name of the Bot', async () => {
+  const chats = async () => {
+    await web.run(() => web.hub().syncActiveHub())
+    return web.state().previews.filter((p) => p.kind === 'dm' && p.primaryBotRoute?.botId === keys.a.split('::')[3])
+  }
+  // A pin from before the update does not create a chat.
+  await mac.run(() => mac.useBotStore.getState().setBotPinned('a', true, false))
+  await mac.pinPass()
+  expect(await chats()).toEqual([])
+  expect(mac.pinned('a')).toBe(true)
+
+  await mac.setPin('a', true)
+  let [chat, ...others] = await chats()
+  expect(others).toEqual([])
+  expect(chat).toMatchObject({ pinned: true })
+  expect(chat.titleCustomized ?? false).toBe(false)
+
+  await web.run(() => web.hub().pinHubConversation(chat.conversationId, false))
+  await mac.pinPass()
+  expect(mac.pinned('a')).toBe(false)
+
+  await web.run(() => web.hub().pinHubConversation(chat.conversationId, true))
+  await mac.pinPass()
+  expect(mac.pinned('a')).toBe(true)
+  await mac.setPin('a', false)
+  ;[chat, ...others] = await chats()
+  expect([chat.pinned, others]).toEqual([false, []])
 })

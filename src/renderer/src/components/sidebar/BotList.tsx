@@ -20,6 +20,9 @@ import {
   resolveDmPrimaryBotRoute,
   resolveLiveConversationTitle
 } from '@/lib/botDisplayName'
+import { dismissLostGroupEdits, getBotGroupLinks, getLostGroupEditsElsewhere, setUnsentGroupEdits, useBotGroupLinksVersion } from '@/lib/botGroupLinks'
+import { dismissLostPins, getBotPins, getLostPinsElsewhere, useBotPinsVersion } from '@/lib/botPins'
+import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
 import {
   getHubBotAppearance,
   useHubBotAppearanceVersion
@@ -46,6 +49,8 @@ import {
   addBotGroup, moveHubBotToGroup, removeBotGroup, renameBotGroup, reorderBotGroup, useBotGroupCounts, useBotGroups,
   type BotGroupsView
 } from '@/services/botGroups'
+import { describeGroupEdits, findUnsentGroupEdits, hasUnsentGroups } from '@/services/botGroupSync'
+import { describePinEdits, pinHubBot } from '@/services/botPinSync'
 import type { HubConversationPreview } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
@@ -398,8 +403,14 @@ const BotRow = memo(function BotRow({
     setActiveSurface('bot')
     selectBot(botId)
   }
+  // Shown only while pins are shared, where a pin that is not on the Hub would be a surprise.
+  void useBotPinsVersion()
+  const { target } = useBotGroups()
+  const pinState = !target?.mac ? undefined
+    : mappedRouteKey && getBotPins(target.scopeKey).pending[mappedRouteKey] ? 'pending' as const
+    : bot.pinned && !bot.pinOnAccount ? 'device' as const : undefined
   return (
-    <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}
+    <BotListItem bot={bot} layout={layout} pinState={pinState} status={status} last={last} typing={typing}
       activity={activity} selected={selected} onSelect={handleSelect} />
   )
 })
@@ -444,6 +455,45 @@ function HubBotGroupItems({ view, bot, testIdSuffix, onDone }: {
   )
 }
 
+/** Edits to shared groups that are not on the Hub yet, and those the Hub's values replace. */
+function GroupEditStatus({ scopeKey, shared, connected }: { scopeKey: string | null; shared: boolean; connected: boolean }) {
+  void useBotGroupLinksVersion()
+  void useBotPinsVersion()
+  const { unsent, lost, order } = getBotGroupLinks(scopeKey ?? '')
+  const pins = getBotPins(scopeKey ?? '')
+  const text = (edits: typeof lost, pinEdits: typeof pins.lost) =>
+    [edits && describeGroupEdits(edits), describePinEdits(pinEdits)].filter(Boolean).join('、')
+  const lostHere = connected ? text(lost, pins.lost) : ''
+  const lostElsewhere = text(getLostGroupEditsElsewhere(scopeKey), getLostPinsElsewhere(scopeKey))
+  const unsentText = text(unsent, Object.values(pins.pending))
+  const line = 'px-2 text-[11.5px] leading-4 text-status-attention-ink'
+  return (
+    <>
+      {(lostHere || lostElsewhere) && (
+        <div role="status" data-testid="sidebar-lost-group-edits" className={line}>
+          {lostHere && desktopCopy('离开此账号前这些改动没有同步，已按云端恢复：{0}。', 'These changes were not synced before you left this account, so the Hub’s version was restored: {0}.', [lostHere])}
+          {lostElsewhere && desktopCopy('切换账号前这些改动没有同步到原账号：{0}。切回后以云端为准。', 'These changes were not synced to the previous account: {0}. The Hub’s version applies when you switch back.', [lostElsewhere])}
+          <button type="button" data-testid="sidebar-lost-group-edits-dismiss" className="ml-1 rounded underline hover:text-ink" onClick={() => { dismissLostGroupEdits(); dismissLostPins() }}>
+            {desktopCopy('知道了', 'Got it')}
+          </button>
+        </div>
+      )}
+      {shared && !connected && order === undefined && (
+        <p role="status" data-testid="sidebar-untracked-group-edits" className={line}>
+          {desktopCopy('此账号还没有同步过分组。连接后以云端为准，现在做的移动、改名和排序不会保留。', 'Groups of this account are not synced yet. The Hub’s version applies once connected, so moves, renames and a new order made now are not kept.')}
+        </p>
+      )}
+      {shared && !connected && (unsentText || hasUnsentGroups(scopeKey!)) && (
+        <p role="status" data-testid="sidebar-unsent-group-edits" className={line}>
+          {unsentText
+            ? desktopCopy('未同步：{0}。连接恢复后会自动同步；在那之前切换账号或退出登录，这些改动会丢失。', 'Not synced: {0}. This syncs when you reconnect, but is lost if you switch accounts or sign out first.', [unsentText])
+            : desktopCopy('分组改动未同步，连接恢复后会自动同步。', 'Group changes are not synced yet and will sync when you reconnect.')}
+        </p>
+      )}
+    </>
+  )
+}
+
 const HubConversationRow = memo(function HubConversationRow({
   conv,
   scopeKey,
@@ -480,7 +530,7 @@ const HubConversationRow = memo(function HubConversationRow({
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
   const view = useBotGroups()
   const { groups } = view
-  // A DM is shown in its Bot's group on every device; anything else is grouped on this device only.
+  // With shared groups a DM is shown in its Bot's group on every device, and group chats have no group.
   const followsBot = Boolean(view.target) && conv.kind === 'dm'
   const appearanceVersion = useHubBotAppearanceVersion()
   void appearanceVersion
@@ -610,7 +660,7 @@ const HubConversationRow = memo(function HubConversationRow({
       {followsBot && hubBot && (
         <HubBotGroupItems view={view} bot={hubBot} testIdSuffix={conv.conversationId} onDone={() => setMenuOpen(false)} />
       )}
-      {!followsBot && groups.length > 0 && (
+      {!view.target && groups.length > 0 && (
         <>
           <MenuSeparator />
           <MenuLabel>移动到会话分组（仅本设备）</MenuLabel>
@@ -757,7 +807,7 @@ const HubConversationRow = memo(function HubConversationRow({
             status={avatarHealthStatus}
             isWorking={isActivelyRunning}
             followPointer
-            size="md"
+            size={layout === 'pinned' ? 'xl' : 'md'}
             ringClassName="ring-canvas"
           />
         ) : (
@@ -806,6 +856,9 @@ function RemoteBotMenu({ view, bot }: { view: BotGroupsView; bot: HubBotDirector
         <MoreHorizontal className="size-3.5" />
       </MenuTrigger>
       <MenuContent align="end" className="min-w-44">
+        <MenuItem data-testid={`hub-bot-pin-${bot.route.botId}`} onSelect={() => void pinHubBot(bot)}>
+          <Pin aria-hidden /> {t('Pin')}
+        </MenuItem>
         <HubBotGroupItems view={view} bot={bot} testIdSuffix={bot.route.botId} />
       </MenuContent>
     </Menu>
@@ -960,6 +1013,14 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     }
   }, [hubScope?.hubId, hubScope?.accountId, hubSession?.deviceId, bots, accounts])
 
+  // Remembered as soon as they are made: after a switch or sign-out there is nothing left to compare with.
+  const unsentScope = view.target?.mac ? view.target.scopeKey : undefined
+  const settingsBaselineVersion = useBotSettingsBaselineVersion()
+  const groupLinksVersion = useBotGroupLinksVersion()
+  useEffect(() => {
+    if (unsentScope && (localToRouteKey.size || !bots.length)) setUnsentGroupEdits(unsentScope, findUnsentGroupEdits(unsentScope, (id) => localToRouteKey.get(id)))
+  }, [unsentScope, localToRouteKey, bots, groups, settingsBaselineVersion, groupLinksVersion])
+
   const openHubDmRouteKeys = useMemo(() => {
     const keys = new Set<string>()
     if (!hubScope) return keys
@@ -1042,7 +1103,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     return view.groupIdOf(bot?.route.accountId === hubScope?.accountId ? bot?.groupId : undefined)
   }, [dmRouteKey, hubBotDirByRouteKey, view, hubScope?.accountId])
 
-  const renderHubConv = (conv: (typeof hubRows)[number], layout: 'expanded' | 'collapsed') => {
+  const renderHubConv = (conv: (typeof hubRows)[number], layout: SidebarRowLayout) => {
     if (!hubScope) return null
     const fullConv = hubScope.conversationsById[conv.conversationId]
     const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
@@ -1096,6 +1157,22 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
         onOpen={openHubConversation}
       />
     )
+  }
+
+  /** Bots whose row shows a problem of their own. A lost Hub connection is not one: it would mark every group. */
+  const countHubExceptions = (dms: readonly HubConversationPreview[], remoteBots: readonly HubBotDirectoryItem[]) => {
+    if (!hubScope || !hubConnected) return 0
+    const failing = new Set<string>()
+    for (const conv of dms) {
+      const bot = hubBotDirByRouteKey.get(dmRouteKey(conv) ?? '')
+      const tone = bot && resolveHubBotAvailability({ bot, nodes: hubScope.nodes }).dotTone
+      if (tone === 'error' || tone === 'attention') failing.add(bot!.routeKey)
+    }
+    for (const bot of remoteBots) {
+      const tone = summarizeHubBotAvailability(bot, hubScope.nodes, hubConnected, 'direct_dm').exceptionTone
+      if (tone === 'error' || tone === 'warning') failing.add(bot.routeKey)
+    }
+    return failing.size
   }
 
   const renderHubConvLi = (conv: (typeof hubRows)[number]) => {
@@ -1196,7 +1273,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           exceptionTone={summary.exceptionTone}
           selected={isSelected}
           testId={`sidebar-remote-bot-${hb.route.botId}`}
-          trailing={shared && groups.length > 1 ? <RemoteBotMenu view={view} bot={hb} /> : undefined}
+          trailing={shared ? <RemoteBotMenu view={view} bot={hb} /> : undefined}
           onClick={() => openRemoteBot(hb)}
         />
       </li>
@@ -1258,7 +1335,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
         group,
         bots: filteredBots.filter((b) => !b.pinned &&
           (b.groupId === group.id || (index === 0 && !groups.some((g) => g.id === b.groupId)))),
-        dms: shared ? hubRows.filter((c) => c.kind === 'dm' && groupOfDm(c) === group.id) : [],
+        dms: shared ? hubRows.filter((c) => c.kind === 'dm' && !c.effectivePinned && groupOfDm(c) === group.id) : [],
         remoteBots: shared ? remoteOnlyHubBots.filter((b) => view.groupIdOf(b.groupId) === group.id) : [],
         localRooms:
           index === 0 && kindFilter !== 'dm'
@@ -1287,7 +1364,9 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
       })),
     [filteredBots, groups, shared, hubRows, groupOfDm, remoteOnlyHubBots, view, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
   )
-  const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
+  // Bots of this account that are not on this device: their pin is the one on the private chat.
+  const pinnedDms = shared ? hubRows.filter((c) => c.kind === 'dm' && c.effectivePinned) : []
+  const pinnedCount = pinnedBots.length + pinnedDms.length + pinnedRooms.length + pinnedPeerRooms.length
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
@@ -1301,6 +1380,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           {pinnedBots.map((bot) => (
             <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
           ))}
+          {pinnedDms.map((conv) => renderHubConv(conv, 'collapsed'))}
           {pinnedRooms.map((room) => (
             <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
           ))}
@@ -1400,7 +1480,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
         <div className="flex min-h-full flex-col gap-2.5 px-0 pt-1.5">
           {/* Grok Bot Pinned Tiles Grid (`sand-pinned-grid`) */}
           {pinnedCount > 0 && (
-            <section aria-label={t('Pinned')} className="px-0.5 pb-1">
+            <section aria-label={t('Pinned')} data-testid="sidebar-pinned" className="px-0.5 pb-1">
               <div
                 className={cn(
                   'grid gap-1.5',
@@ -1420,6 +1500,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                     <BotRow bot={bot} layout="pinned" mappedRouteKey={localToRouteKey.get(bot.id)} />
                   </div>
                 ))}
+                {pinnedDms.map((conv) => renderHubConv(conv, 'pinned'))}
                 {pinnedRooms.map((room) => (
                   <RoomSidebarItem key={`room:${room.id}`} room={room} layout="pinned" />
                 ))}
@@ -1434,6 +1515,8 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
               </div>
             </section>
           )}
+
+          <GroupEditStatus scopeKey={hubScopeKey} shared={Boolean(view.target?.mac)} connected={hubConnected} />
 
           {sections.map(({ group, bots: groupBots, dms, remoteBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
             // A match inside a collapsed group must not stay hidden.
@@ -1493,7 +1576,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                   exceptionCount={groupBots.filter((b) => {
                     const st = getBotStatus(b, accounts)
                     return st === 'error' || st === 'attention'
-                  }).length}
+                  }).length + countHubExceptions(dms, remoteBots)}
                   collapsed={isCollapsed}
                   onToggle={() => toggleGroup(group.id)}
                   onGroupDragStart={(e) => {
@@ -1607,7 +1690,8 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             const unassignedHubPreviews: typeof deduplicatedHubPreviews = []
             const hubPreviewsByGroupId = new Map<string, typeof deduplicatedHubPreviews>()
             for (const conv of deduplicatedHubPreviews) {
-              const localGid = getLocalHubConversationGroupId(activeScopeKey, conv.conversationId)
+              // Shared groups hold Bots, so their names are not repeated here for group chats.
+              const localGid = shared ? undefined : getLocalHubConversationGroupId(activeScopeKey, conv.conversationId)
               if (localGid && validGroupIds.has(localGid)) {
                 const bucket = hubPreviewsByGroupId.get(localGid) ?? []
                 bucket.push(conv)

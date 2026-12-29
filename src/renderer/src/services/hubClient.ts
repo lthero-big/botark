@@ -3195,6 +3195,11 @@ export interface HubCloudConnectorView {
   readonly keyVersion?: number
   readonly keyFingerprint?: string
   readonly configVersion?: number
+  /**
+   * The version at which this client last read the whole configuration. Live `bot.updated` events raise
+   * `configVersion` but leave out fields such as the system instruction, so edits must be based on this one.
+   */
+  readonly configReadVersion?: number
   readonly revoked?: boolean
   readonly lastTestedAtMs?: number
   readonly updatedAtMs?: number
@@ -3221,6 +3226,8 @@ export interface HubGeminiModelsFetchResult {
 }
 
 export interface HubCloudConnectorConfigPatchInput {
+  /** The Hub answers 409 `VERSION_CONFLICT` when the configuration has moved on. */
+  readonly expectedConfigVersion?: number
   readonly displayName?: string
   readonly alias?: string
   readonly secret?: {
@@ -3323,6 +3330,7 @@ function parseConnectorView(
     keyVersion: typeof nested['keyVersion'] === 'number' ? nested['keyVersion'] : undefined,
     keyFingerprint: typeof nested['keyFingerprint'] === 'string' ? nested['keyFingerprint'] : undefined,
     configVersion: typeof nested['configVersion'] === 'number' ? nested['configVersion'] : undefined,
+    configReadVersion: typeof nested['configVersion'] === 'number' ? nested['configVersion'] : undefined,
     revoked: typeof nested['revoked'] === 'boolean' ? nested['revoked'] : undefined,
     lastTestedAtMs:
       typeof nested['lastTestedAtMs'] === 'number' ? nested['lastTestedAtMs'] : undefined,
@@ -3682,6 +3690,7 @@ export async function updateHubCloudConnectorConfig(
   const body: Record<string, unknown> = {}
   if (patch.displayName !== undefined) body['displayName'] = patch.displayName
   if (patch.alias !== undefined) body['alias'] = patch.alias
+  if (patch.expectedConfigVersion !== undefined) body['expectedConfigVersion'] = patch.expectedConfigVersion
   if (patch.secret && (patch.secret.apiKey?.trim() || patch.secret.token?.trim())) {
     body['secret'] = {
       ...(patch.secret.apiKey?.trim() ? { apiKey: patch.secret.apiKey.trim() } : {}),
@@ -4158,6 +4167,8 @@ export interface HubBotGroupRecord {
   readonly name: string
   readonly sortOrder: number
   readonly configVersion?: number
+  /** Chosen by the client that created the group. */
+  readonly creationKey?: string
 }
 
 /** Strictly reuses existing Rust Hub `/api/hub/v1/bot-groups*` endpoints (`RHEA-768 P1-1`). */
