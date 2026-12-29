@@ -1491,6 +1491,27 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
     let initial_cv = enrolled["connector"]["configVersion"].as_u64().unwrap();
     let route_key = format!("{}::gemini::acct_dw_791::cloud-dw-791", hub_id);
 
+    // Create two bot groups before opening WS so Case B2 can attempt an immediate group reorder
+    // right after consecutive vault+event_log failure.
+    let (st_g1, g1_res) = post_json(
+        &client,
+        &format!("{}/bot-groups", api),
+        &tok,
+        json!({ "name": "DW Alpha Group", "sortOrder": 1 }),
+    )
+    .await;
+    assert_eq!(st_g1, 201, "create group 1 failed: {g1_res}");
+    let g1_id = g1_res["group"]["groupId"].as_str().unwrap().to_string();
+    let (st_g2, g2_res) = post_json(
+        &client,
+        &format!("{}/bot-groups", api),
+        &tok,
+        json!({ "name": "DW Beta Group", "sortOrder": 2 }),
+    )
+    .await;
+    assert_eq!(st_g2, 201, "create group 2 failed: {g2_res}");
+    let g2_id = g2_res["group"]["groupId"].as_str().unwrap().to_string();
+
     let mut ws_web = open_ws(&client, &base, &ws_base, &tok).await;
 
     let patch_body = json!({
@@ -1600,14 +1621,16 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
     }
 
     // Case B2 (P1-2 consecutive failure): Vault write succeeds -> EventLog fails -> compensating
-    // Vault rollback ALSO fails -> Hub MUST fail-closed on reads & startup until storage recovers,
-    // then startup reconciliation & in-process recovery converge Vault and Directory cleanly!
+    // Vault rollback ALSO fails -> Hub MUST fail-closed on ordinary config writes (bot-group reorder),
+    // reads, and startup until storage recovers, and startup reconciliation MUST compare against
+    // per-Bot `dir_bot.config_version` (immune to global `event_log.config_seq` advances)!
+    let seq_before_b2 = hub.inner.read().unwrap().event_log.config_seq;
     backing_store
         .fail_event_log_saves_remaining
         .store(1, Ordering::SeqCst);
     backing_store
         .arm_vault_fails_on_next_event_log_fail
-        .store(4, Ordering::SeqCst);
+        .store(5, Ordering::SeqCst);
     let (st_fail_consec, _) = patch_json(
         &client,
         &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
@@ -1619,9 +1642,41 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
         st_fail_consec, 500,
         "consecutive event_log + compensating vault failure must return 500"
     );
+    assert!(
+        hub.inner
+            .read()
+            .unwrap()
+            .pending_compensation
+            .vault_rollback_pending,
+        "failed compensating vault rollback must set vault_rollback_pending"
+    );
+
+    // Immediately attempt an unrelated config write (`PATCH /bot-groups` reorder) while pending ->
+    // MUST fail closed (500) and MUST NOT advance global `config_seq`!
+    let (st_fc_reorder, _) = patch_json(
+        &client,
+        &format!("{}/bot-groups", api),
+        &tok,
+        json!({
+            "orders": [
+                { "groupId": g1_id, "sortOrder": 2 },
+                { "groupId": g2_id, "sortOrder": 1 }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_fc_reorder, 500,
+        "bot-group reorder must fail closed while vault compensation is pending"
+    );
+    assert_eq!(
+        hub.inner.read().unwrap().event_log.config_seq,
+        seq_before_b2,
+        "blocked bot-group reorder must not advance global event_log.config_seq"
+    );
     assert_ws_barrier_clean(
         &mut ws_web,
-        "WS must stay silent on consecutive vault compensation failure",
+        "WS must stay silent on consecutive vault failure and blocked group reorder",
     )
     .await;
 
@@ -1645,6 +1700,15 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
         .is_err(),
         "restart must fail closed if split-brain vault reconciliation write fails"
     );
+
+    // Defense-in-depth proof: even if global `event_log.config_seq` on disk is higher than the
+    // uncommitted vault `config_version`, startup reconciliation compares per-Bot `dir_bot.config_version`
+    // and STILL restores Vault back to pre-change Directory metadata & version!
+    {
+        let mut disk_ev = backing_store.load_event_log().unwrap().unwrap();
+        disk_ev.config_seq += 10;
+        backing_store.save_event_log(&disk_ev).unwrap();
+    }
 
     // Storage has now recovered (0 failures remaining): restart reconciles disk Vault back to pre-change Directory
     {

@@ -125,7 +125,7 @@ it('a key replaced on another device is not replaced again without asking', asyn
   const theirs = (await read(there)).keyFingerprint
   expect(theirs).not.toBe(opened.keyFingerprint)
   const result = await save(here, opened, {}, { apiKey: 'synthetic-key-three' })
-  expect(result).toMatchObject({ status: 'conflict', sends: 1, conflict: { fields: [], key: 'rotated' } })
+  expect(result).toMatchObject({ status: 'conflict', sends: 1, conflict: { fields: [], keyRotated: true } })
   expect(JSON.stringify(result)).not.toContain('synthetic-key')
   expect((await read(there)).keyFingerprint).toBe(theirs)
 })

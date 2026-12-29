@@ -748,11 +748,13 @@ impl HubEngine {
         )?;
         // Fail-closed startup reconciliation (RHEA-791 P1-2):
         // 1. If a prior directory/vault double-write failed both `save_event_log` and
-        //    compensating `save_connectors_vault`, vault records hold `config_version > event_log.config_seq`.
-        //    Restore synced metadata from authoritative `event_log.bots` and persist before serving.
+        //    compensating `save_connectors_vault`, the connector record's `config_version` is
+        //    strictly ahead of its authoritative committed `dir_bot.config_version` in
+        //    `event_log.bots` (independent of global `event_log.config_seq`).
+        //    Restore synced metadata from `event_log.bots` and persist before serving.
         let mut vault_reconciled = false;
         for rec in vault.records.values_mut() {
-            if rec.revoked || rec.config_version <= event_log.config_seq {
+            if rec.revoked {
                 continue;
             }
             if let Some(dir_bot) = event_log.bots.iter().find(|b| {
@@ -762,12 +764,14 @@ impl HubEngine {
                     && b.route.account_id == rec.account_id
                     && b.route.bot_id == rec.bot_id
             }) {
-                rec.alias = dir_bot.display_name.clone();
-                rec.config.avatar = dir_bot.avatar.clone();
-                rec.config.role = dir_bot.role.clone();
-                rec.config.group_id = dir_bot.group_id.clone();
-                rec.config_version = dir_bot.config_version;
-                vault_reconciled = true;
+                if rec.config_version > dir_bot.config_version {
+                    rec.alias = dir_bot.display_name.clone();
+                    rec.config.avatar = dir_bot.avatar.clone();
+                    rec.config.role = dir_bot.role.clone();
+                    rec.config.group_id = dir_bot.group_id.clone();
+                    rec.config_version = dir_bot.config_version;
+                    vault_reconciled = true;
+                }
             }
         }
         if vault_reconciled {
@@ -898,7 +902,7 @@ impl HubEngine {
         self.storage.save_connectors_vault(&inner.vault.to_snapshot())
     }
 
-    fn reconcile_pending_compensation_locked(&self, inner: &mut HubInner) -> HubResult<()> {
+    pub(crate) fn reconcile_pending_compensation_locked(&self, inner: &mut HubInner) -> HubResult<()> {
         if inner.pending_compensation.vault_rollback_pending {
             self.persist_vault(inner).map_err(|e| {
                 HubError::internal(format!(
@@ -8200,6 +8204,7 @@ impl HubEngine {
     ) -> HubResult<HubConversation> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (_, caller) = Self::require_active_participant(
             &inner,
@@ -8344,6 +8349,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let (
@@ -8605,6 +8611,7 @@ impl HubEngine {
     ) -> HubResult<u64> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (conv_kind, conv_owner_account, caller_role, caller_muted) = {
             let (conv, caller) = Self::require_active_participant(
@@ -10428,6 +10435,7 @@ impl HubEngine {
         let now = now_ms();
         let next_rev = format!("rev_{}", generate_uuid_v7(now));
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
 
         let prev = Self::find_account_policy(&inner, tenant_id, target).cloned();
         let mut former_collaborators: Vec<String> = inner
@@ -11661,6 +11669,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
 
         // Fail-closed ownership check when binding to an existing executionNodeId
         if let Some(ref nid) = clean_node_id {
@@ -12611,6 +12620,7 @@ impl HubEngine {
             cfg_seq,
         ) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
             let pos = inner
@@ -12959,6 +12969,7 @@ impl HubEngine {
         let pair_key = Self::friend_pair_storage_key(&ctx.tenant_id, &caller_key, &target_key);
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         if isolated {
             if !inner
@@ -13069,6 +13080,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         // Atomic pre-validation of existence & account ownership
@@ -13509,6 +13521,7 @@ impl HubEngine {
         let now = now_ms();
         let (rec, removed_keys) = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
 
             // Server-authoritative per-bot opt-out gate (`RHEA-789` Round 1 P0):
             // Any registered bot in this tenant with `!enabled || !accepts_delegation` is stripped
@@ -15953,6 +15966,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         if let Some(fm) = fetched_models {
             let _ = inner.vault.save_models_cache(ctx, connector_id, fm);
@@ -21509,6 +21523,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let (conv_owner_account, validated_coord) = {
@@ -22043,6 +22058,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let existing_idx = requested_id.as_deref().and_then(|rid| {
@@ -22207,6 +22223,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let idx = inner
@@ -22324,6 +22341,7 @@ impl HubEngine {
         }
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let idx = inner

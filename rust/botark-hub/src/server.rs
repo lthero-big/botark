@@ -4511,6 +4511,7 @@ async fn handle_list_bot_groups(
     headers: HeaderMap,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:read")?;
+    state.hub.ensure_storage_consistent()?;
     let groups = state.hub.list_bot_groups(&ctx);
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "groups": groups })))
 }
@@ -4521,6 +4522,7 @@ async fn handle_create_bot_group(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4562,6 +4564,7 @@ async fn handle_patch_bot_group(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4601,6 +4604,7 @@ async fn handle_reorder_bot_groups(
     body: Option<Json<Value>>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
@@ -4638,6 +4642,7 @@ async fn handle_delete_bot_group(
     Path(group_id): Path<String>,
 ) -> HubResult<Response> {
     let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
+    state.hub.ensure_storage_consistent()?;
     state.hub.verify_http_replay(
         &ctx,
         &format!("dev:{}", ctx.device_id),
