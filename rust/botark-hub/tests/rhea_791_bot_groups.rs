@@ -614,6 +614,22 @@ async fn deleting_a_group_moves_all_its_bots() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["code"], "LAST_BOT_GROUP");
     assert_eq!(lab.stored().bot_groups.len(), 1);
+
+    // Only the deletion that happened is in the audit log, with who did it and from which device.
+    let (status, body) = lab
+        .send(Method::GET, "/audit", &lab.web.token, NEW, None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let deletions: Vec<_> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "bot_group.deleted")
+        .collect();
+    assert_eq!(deletions.len(), 1, "{deletions:?}");
+    assert_eq!(deletions[0]["resourceId"], second);
+    assert_eq!(deletions[0]["deviceId"], lab.web.id);
+    assert_eq!(deletions[0]["outcome"], "allow");
 }
 
 #[tokio::test]

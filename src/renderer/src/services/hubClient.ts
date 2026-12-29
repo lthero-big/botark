@@ -4158,6 +4158,8 @@ export interface HubBotGroupRecord {
   readonly name: string
   readonly sortOrder: number
   readonly configVersion?: number
+  /** Chosen by the client that created the group. */
+  readonly creationKey?: string
 }
 
 /** Strictly reuses existing Rust Hub `/api/hub/v1/bot-groups*` endpoints (`RHEA-768 P1-1`). */

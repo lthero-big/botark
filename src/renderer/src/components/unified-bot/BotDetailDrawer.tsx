@@ -1,11 +1,13 @@
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { ArrowLeft, ExternalLink, MessageSquare, Share2, Trash2 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import type { HubBotDirectoryItem, HubExecutionNodeStatus } from '@shared/hub/types'
+import { CAPABILITY_LABEL } from '@/components/hub/BotDirectoryPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
+import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
-import { providerDisplayLabel } from '@/lib/botRouteMapping'
+import { providerDisplayLabel, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
 import { getHubBotAppearance, useHubBotAppearanceVersion } from '@/lib/hubBotAppearance'
 import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
 import { directoryStatus } from '@/lib/workspaceDirectory'
@@ -15,6 +17,27 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot, BotAccount } from '@/types'
 import { HubBotSettingsEditor, saveErrorText, useCanRenameHubBots } from './HubBotSettingsEditor'
+
+/** These run on an API key or a gateway, so the model is not chosen in an official client. */
+const API_PLATFORMS: readonly string[] = ['gemini', 'qwen', 'doubao', 'hermes', 'ds-bot']
+
+function DetailRow({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-2">
+      <dt className="shrink-0 text-ink-muted">{label}</dt>
+      <dd className="min-w-0 break-words text-right text-ink">{children}</dd>
+    </div>
+  )
+}
+
+function TechnicalRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3 py-1.5">
+      <dt className="shrink-0 text-ink-muted">{label}</dt>
+      <dd className="min-w-0 break-all text-right font-mono text-[11px] text-ink-secondary">{value}</dd>
+    </div>
+  )
+}
 
 export interface BotDetailDrawerProps {
   readonly hubBot?: HubBotDirectoryItem
@@ -67,6 +90,15 @@ export function BotDetailDrawer({
   const officialUrl =
     ['hermes', 'gemini', 'qwen', 'doubao'].includes(platformId) ? null : getOfficialHttpsUrl(platformId)
   const diag = hubBot ? directoryStatus(hubBot, nodes, connected) : null
+  const summary = hubBot ? summarizeHubBotAvailability(hubBot, nodes, connected, 'directory') : null
+  const isCloud = hubBot?.locality === 'cloud_bot'
+  const abilities = (hubBot?.capabilities ?? []).flatMap((tag) => CAPABILITY_LABEL[tag] ?? [])
+  const actions = [summary?.canDirectDm && '可私聊', summary?.canAutoCollab && '可委派'].filter(Boolean).join('、')
+  // Only this account's own connectors are known here; for anyone else's Bot the model is left out.
+  const connector = isCloud ? scope?.connectors?.find((c) => !c.revoked && c.providerId === hubBot.providerId &&
+    c.accountId === hubBot.route.accountId && c.botId === hubBot.route.botId) : undefined
+  const model = isCloud ? connector && (connector.config?.model || '默认模型')
+    : API_PLATFORMS.includes(platformId) ? undefined : '由官方客户端决定'
   const activeWorkspace = scope?.workspaceList?.workspaces.find(
     (w) => w.isActive && w.workspaceId === scope.policy?.workspaceId
   )
@@ -270,55 +302,42 @@ export function BotDetailDrawer({
         )}
       </div>
 
-      {/* Diagnostic metadata (explicitly kept out of list rows) */}
-      <dl className="divide-y divide-line/70 rounded-xl border border-line bg-canvas/70 px-3 text-[12px]">
-        <div className="flex items-center justify-between gap-3 py-2">
-          <dt className="text-ink-muted">平台</dt>
-          <dd className="font-medium text-ink">{providerDisplayLabel(platformId)}</dd>
-        </div>
-        {diag && (
+      <dl data-testid="bot-detail-overview" className="divide-y divide-line/70 rounded-xl border border-line bg-canvas/70 px-3 text-[12px]">
+        <DetailRow label="平台">{providerDisplayLabel(platformId)}</DetailRow>
+        {model && <DetailRow label="模型">{model}</DetailRow>}
+        {abilities.length > 0 && <DetailRow label="擅长">{abilities.join('、')}</DetailRow>}
+        {diag && summary && (
           <>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-ink-muted">执行能力</dt>
-              <dd className="text-right font-medium text-ink">{diag.execution}</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-ink-muted">连接状态</dt>
-              <dd className="text-right text-ink">{diag.connector}</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-ink-muted">可见范围</dt>
-              <dd className="text-right text-ink">{diag.visibility}</dd>
-            </div>
-            {diag.node && (
-              <div className="flex items-center justify-between gap-3 py-2">
-                <dt className="text-ink-muted">执行节点</dt>
-                <dd className="text-right text-ink">{diag.node}</dd>
-              </div>
-            )}
+            <DetailRow label="执行能力">{actions || diag.execution}</DetailRow>
+            <DetailRow label="执行节点">
+              {isCloud ? diag.connector : [diag.nodeName, diag.health].filter(Boolean).join(' · ')}
+            </DetailRow>
+            <DetailRow label="连接状态">
+              {isCloud ? (summary.isHealthyNormal ? '正常' : summary.shortReason) : diag.connector}
+            </DetailRow>
+            <DetailRow label="可见范围">{diag.visibility}</DetailRow>
           </>
-        )}
-        {hubBot && (
-          <>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-ink-muted">账号标识</dt>
-              <dd className="truncate font-mono text-[11px] text-ink-secondary">{hubBot.route.accountId}</dd>
-            </div>
-            <div className="flex items-center justify-between gap-3 py-2">
-              <dt className="text-ink-muted">规范路由</dt>
-              <dd className="max-w-[220px] truncate font-mono text-[11px] text-ink-secondary" title={hubBot.routeKey}>
-                {hubBot.route.botId}
-              </dd>
-            </div>
-          </>
-        )}
-        {localBot && !hubBot && (
-          <div className="flex items-center justify-between gap-3 py-2">
-            <dt className="text-ink-muted">本地标识</dt>
-            <dd className="truncate font-mono text-[11px] text-ink-secondary">{localBot.id}</dd>
-          </div>
         )}
       </dl>
+
+      {(hubBot || localBot) && (
+        <CollapsibleSection
+          id="bot-detail-technical"
+          testId="bot-detail-technical"
+          headerTestId="bot-detail-technical-toggle"
+          title="技术信息"
+          variant="inline"
+          defaultOpen={false}
+          keepMounted={false}
+        >
+          <dl className="text-[12px]">
+            {hubBot && <TechnicalRow label="账号标识" value={hubBot.route.accountId} />}
+            {hubBot && <TechnicalRow label="规范路由" value={hubBot.routeKey} />}
+            {hubBot?.executionNodeId && <TechnicalRow label="节点标识" value={hubBot.executionNodeId} />}
+            {localBot && <TechnicalRow label="本地标识" value={localBot.id} />}
+          </dl>
+        </CollapsibleSection>
+      )}
 
       {/* Secondary governance & lifecycle actions */}
       {(isOwnerLocal || (localBot && (onEditLocalBot || onDeleteLocalBot))) && (

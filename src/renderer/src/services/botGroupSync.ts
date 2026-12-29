@@ -12,7 +12,8 @@ import { createId } from '@shared/id'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { resolveDmPrimaryBotRoute } from '@/lib/botDisplayName'
 import {
-  forgetAgreedGroupValues, getBotGroupLinks, setAgreedGroupOrder, setBotGroupLink, type BotGroupLink
+  forgetAgreedGroupValues, getBotGroupLinks, setAgreedGroupOrder, setBotGroupLink, type BotGroupLink,
+  type GroupEdits
 } from '@/lib/botGroupLinks'
 import { forgetAgreedBotGroups, getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { getLocalHubConversationGroupIds, setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
@@ -23,7 +24,7 @@ import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { findOwnLocalHubBot } from './botSettingsSync'
 import {
-  BOT_GROUP_SYNC_CAPABILITY, createHubBotGroup, deleteHubBotGroup, HubClientError, patchLocalBot,
+  BOT_GROUP_SYNC_CAPABILITY, createHubBotGroup, deleteHubBotGroup, fetchHubBotGroups, HubClientError, patchLocalBot,
   reorderHubBotGroups, updateHubBotGroup, type HubBotGroupRecord
 } from './hubClient'
 import { localGrant, localRoutes } from './localNodeAccess'
@@ -189,6 +190,60 @@ function setLocalGroups(update: (groups: BotGroup[]) => BotGroup[]) {
   flushWorkspacePersistence()
 }
 
+/** Moves, renames and a new order made here that the Hub does not have yet. They are dropped when the account changes. */
+export function findUnsentGroupEdits(scopeKey: string, routeKeyOf: (botId: string) => string | undefined): GroupEdits {
+  const { groups: links, order = [] } = getBotGroupLinks(scopeKey)
+  const { bots, groups } = useBotStore.getState()
+  const deleting = new Set(Object.values(links).filter((link) => link.deleting).map((link) => link.hubId))
+  const localOrder = groups.map((g) => links[g.id]?.hubId ?? '').filter((id) => order.includes(id))
+  return {
+    movedBots: bots.filter((bot) => {
+      const routeKey = routeKeyOf(bot.id)
+      const agreed = routeKey && !bot.groupFromHub ? getBotSettingsBaseline(scopeKey, routeKey)?.group : undefined
+      return agreed !== undefined && !deleting.has(agreed) && links[bot.groupId]?.hubId !== agreed
+    }).map((bot) => bot.id),
+    renamedGroups: groups.filter(({ id, name, fromHub }) => !fromHub && links[id]?.hubId &&
+      links[id].name !== undefined && links[id].name !== name).map((g) => g.id),
+    reordered: order.filter((id) => localOrder.includes(id)).some((id, i) => id !== localOrder[i])
+  }
+}
+
+/** New and deleted groups the Hub does not know yet. These survive a change of account. */
+export function hasUnsentGroups(scopeKey: string): boolean {
+  return Object.values(linksOf(scopeKey)).some((link) => link.deleting || (link.creationKey && !link.hubId))
+}
+
+/** For the user. Contains names from this device only. */
+export function describeGroupEdits({ movedBots, renamedGroups, reordered }: GroupEdits): string {
+  const { bots, groups } = useBotStore.getState()
+  const quote = (ids: readonly string[], items: readonly { id: string; name: string }[]) =>
+    items.filter((item) => ids.includes(item.id)).map((item) => `「${item.name}」`).join('')
+  const moved = quote(movedBots, bots)
+  const renamed = quote(renamedGroups, groups)
+  return [moved && `移动${moved}`, renamedGroups.length > 0 && `分组改名${renamed}`, reordered && '分组排序'].filter(Boolean).join('、')
+}
+
+/** Text for a notice that waits until the account is synced; earlier, the notice of the switch would replace it. */
+let lostNotice = ''
+
+/**
+ * Another account's names, order and Bot group assignments must not look like edits made for this one, nor may
+ * edits made here be compared with them later. So they go as soon as the account changes, even while offline.
+ */
+function leaveOtherAccounts(scopeKey: string) {
+  const lost = forgetAgreedGroupValues((key) => key !== scopeKey)
+  forgetAgreedBotGroups((key) => key !== scopeKey)
+  if (lost) lostNotice = describeGroupEdits(lost)
+}
+
+let lastScopeKey: string | null = null
+useHubConnectionStore.subscribe((state) => {
+  const scopeKey = state.getActiveScopeKey()
+  if (!scopeKey || scopeKey === lastScopeKey) return
+  lastScopeKey = scopeKey
+  leaveOtherAccounts(scopeKey)
+})
+
 let running = false
 let again = false
 
@@ -203,9 +258,9 @@ export async function syncBotGroups(deviceId: string): Promise<void> {
   running = true
   const { scopeKey } = target
   try {
-    // Another account's names, order and Bot group assignments must not look like edits made for this one.
-    forgetAgreedGroupValues((key) => key !== scopeKey)
-    forgetAgreedBotGroups((key) => key !== scopeKey)
+    leaveOtherAccounts(scopeKey)
+    if (lostNotice) notifyGroups(`切换账号前这些改动没有同步到原账号：${lostNotice}。切回后以云端为准。`)
+    lostNotice = ''
     for (let round = 0; round < 12; round += 1) {
       const hub = useHubConnectionStore.getState()
       if (!isOnline(scopeKey) || hub.botGroupsReadFor !== scopeKey) return
@@ -239,7 +294,13 @@ async function syncRound(scopeKey: string, mac: boolean, deviceId: string): Prom
     if (link.hubId || !link.creationKey) continue
     const group = localGroups().find((g) => g.id === localId)
     if (group ? link.deleting && !link.sent : !link.deleting || !link.sent) setBotGroupLink(scopeKey, localId, null)
-    else if (await upload(scopeKey, localId, group?.name ?? 'Deleted')) sent = true
+    else if (!group) {
+      // Deleted here before the Hub answered. The list read earlier may be older than that upload.
+      const { groups } = await requestGroups(scopeKey, fetchHubBotGroups, (_scope, read) => ({ botGroups: read.groups }))
+      const uploaded = groups.find((g) => g.creationKey === link.creationKey)
+      setBotGroupLink(scopeKey, localId, uploaded ? { hubId: uploaded.groupId } : null)
+      sent = true
+    } else if (await upload(scopeKey, localId, group.name)) sent = true
   }
   if (sent) return true
 

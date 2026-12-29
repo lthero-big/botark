@@ -92,11 +92,11 @@ export function LocalBotAccess() {
           </div>
           {!syncPref.crossDeviceSyncEnabled && existingSyncedLocalCount > 0 ? (
             <p className="mt-0.5 text-[11.5px] text-ink-muted">
-              当前账号已保留 {existingSyncedLocalCount} 个已同步 Bot；开启后将自动同步新增、名称与内置头像（凭据留在本地）。
+              当前账号已保留 {existingSyncedLocalCount} 个已同步 Bot；开启后将自动同步新增、名称、内置头像与分组（凭据留在本地）。
             </p>
           ) : (
             <p className="mt-0.5 text-[11.5px] text-ink-muted">
-              凭据和上传的图片留在本地设备，仅同步名称、内置头像、平台与受控直聊状态。
+              凭据和上传的图片留在本地设备，仅同步名称、内置头像、分组、平台与受控直聊状态。
             </p>
           )}
         </div>
