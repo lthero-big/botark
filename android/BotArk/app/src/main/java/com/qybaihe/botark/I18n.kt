@@ -32,6 +32,15 @@ object UiText {
         "打开服务器对话" to "サーバーの会話を開く",
         "查看电脑记录" to "パソコンの履歴を表示",
         "还没有和它的私聊，请先在网页或电脑上打开一次对话。" to "この Bot との個別チャットはまだありません。先に Web またはパソコンで会話を開いてください。",
+        "仅本机/官网" to "パソコン・公式 Web のみ",
+        "节点离线 · 可排队" to "ノードオフライン · 待機可",
+        "正在打开私聊…" to "個別チャットを開いています…",
+        "该本地 Bot 当前仅同步目录与在线状态，平台未提供已验证的隔离远程直聊通道，请在本机桌面端或官方网页中使用。" to "このローカル Bot は現在ディレクトリとオンライン状態の同期のみ対応しています。検証済みの隔離リモート個別チャット経路がないため、デスクトップ版または公式 Web でご利用ください。",
+        "打开官方网页" to "公式 Web を開く",
+        "知道了" to "了解",
+        "该 Bot 当前暂不可直聊，请检查桌面节点或授权状态。" to "この Bot とは現在直接チャットできません。デスクトップノードまたは認証状態を確認してください。",
+        "请先登录服务器账号。" to "先にサーバーアカウントにログインしてください。",
+        "当前服务器账号已切换，请刷新列表后重试。" to "現在のサーバーアカウントが切り替わりました。リストを更新してから再試行してください。",
         "服务器身份或协议版本不兼容，已停止收发。" to "サーバーの識別情報またはプロトコルのバージョンに互換性がないため、送受信を停止しました。",
         "欢迎使用 BotArk" to "BotArk へようこそ",
         "暂无本地 Bot" to "ローカル Bot はありません",
@@ -379,6 +388,8 @@ object UiText {
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "プロンプトテンプレートの取得に失敗（HTTP $1）",
         Regex("^读取失败，显示的是 (.+?) 的列表。$") to "$1 時点の一覧を表示しています。読み込みに失敗しました。 ",
         Regex("^导出对话失败（HTTP (.+?)）$") to "会話のエクスポートに失敗（HTTP $1）",
+        Regex("^该 Bot 当前暂不可直聊（(.+)），请检查桌面节点或授权状态。$") to "この Bot とは現在直接チャットできません（$1）。デスクトップノードまたは認証状態を確認してください。",
+        Regex("^(.+) 暂不支持手机直聊$") to "$1 はスマホからの直接チャットに未対応です",
     )
 
 
@@ -392,6 +403,15 @@ object UiText {
         "打开服务器对话" to "서버 대화 열기",
         "查看电脑记录" to "컴퓨터 기록 보기",
         "还没有和它的私聊，请先在网页或电脑上打开一次对话。" to "아직 이 Bot과의 개인 대화가 없습니다. 먼저 웹이나 컴퓨터에서 대화를 열어 주세요.",
+        "仅本机/官网" to "데스크톱/공식 웹 전용",
+        "节点离线 · 可排队" to "노드 오프라인 · 대기 가능",
+        "正在打开私聊…" to "개인 대화를 여는 중…",
+        "该本地 Bot 当前仅同步目录与在线状态，平台未提供已验证的隔离远程直聊通道，请在本机桌面端或官方网页中使用。" to "이 로컬 Bot은 현재 디렉터리와 온라인 상태만 동기화합니다. 검증된 격리 원격 개인 채팅 경로가 없으므로 데스크톱 앱이나 공식 웹에서 사용해 주세요.",
+        "打开官方网页" to "공식 웹 열기",
+        "知道了" to "확인",
+        "该 Bot 当前暂不可直聊，请检查桌面节点或授权状态。" to "현재 이 Bot과 바로 대화할 수 없습니다. 데스크톱 노드나 인증 상태를 확인해 주세요.",
+        "请先登录服务器账号。" to "먼저 서버 계정에 로그인해 주세요.",
+        "当前服务器账号已切换，请刷新列表后重试。" to "현재 서버 계정이 전환되었습니다. 목록을 새로 고친 후 다시 시도해 주세요.",
         "服务器身份或协议版本不兼容，已停止收发。" to "서버 신원 또는 프로토콜 버전이 호환되지 않아 송수신을 중지했습니다.",
         "欢迎使用 BotArk" to "BotArk에 오신 것을 환영합니다",
         "暂无本地 Bot" to "로컬 Bot이 없습니다",
@@ -736,6 +756,8 @@ object UiText {
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "프롬프트 템플릿을 불러오지 못했어요(HTTP $1)",
         Regex("^读取失败，显示的是 (.+?) 的列表。$") to "불러오지 못해 $1 기준 목록을 표시합니다. ",
         Regex("^导出对话失败（HTTP (.+?)）$") to "대화 보내기에 실패했어요(HTTP $1)",
+        Regex("^该 Bot 当前暂不可直聊（(.+)），请检查桌面节点或授权状态。$") to "현재 이 Bot과 바로 대화할 수 없습니다($1). 데스크톱 노드나 인증 상태를 확인해 주세요.",
+        Regex("^(.+) 暂不支持手机直聊$") to "$1은(는) 모바일 직접 채팅을 지원하지 않습니다",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
@@ -748,6 +770,15 @@ object UiText {
         "打开服务器对话" to "Open server chat",
         "查看电脑记录" to "View computer history",
         "还没有和它的私聊，请先在网页或电脑上打开一次对话。" to "No private chat with this bot yet. Open one on the web or your computer first.",
+        "仅本机/官网" to "Desktop / web only",
+        "节点离线 · 可排队" to "Node offline · Queueable",
+        "正在打开私聊…" to "Opening chat…",
+        "该本地 Bot 当前仅同步目录与在线状态，平台未提供已验证的隔离远程直聊通道，请在本机桌面端或官方网页中使用。" to "This local bot currently syncs directory and online status only. Its platform has no verified isolated remote direct-chat channel; use it on your desktop or the official web app.",
+        "打开官方网页" to "Open official web",
+        "知道了" to "Got it",
+        "该 Bot 当前暂不可直聊，请检查桌面节点或授权状态。" to "Direct chat isn't available for this bot right now. Check your desktop node or authorization.",
+        "请先登录服务器账号。" to "Sign in to your server account first.",
+        "当前服务器账号已切换，请刷新列表后重试。" to "The active server account has changed. Refresh the list and try again.",
         "服务器身份或协议版本不兼容，已停止收发。" to "The server's identity or protocol version is incompatible. Sync has stopped.",
         "欢迎使用 BotArk" to "Welcome to BotArk",
         "暂无本地 Bot" to "No local bots yet",
@@ -1091,6 +1122,8 @@ object UiText {
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "Couldn't load prompt templates (HTTP $1)",
         Regex("^读取失败，显示的是 (.+?) 的列表。$") to "Couldn't refresh. Showing the list from $1. ",
         Regex("^导出对话失败（HTTP (.+?)）$") to "Couldn't export transcript (HTTP $1)",
+        Regex("^该 Bot 当前暂不可直聊（(.+)），请检查桌面节点或授权状态。$") to "Direct chat isn't available for this bot ($1). Check your desktop node or authorization.",
+        Regex("^(.+) 暂不支持手机直聊$") to "$1 doesn't support mobile direct chat yet",
     )
 
     fun tr(zh: String): String = tr(zh, language)

@@ -29,6 +29,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.service.ClockSkew
+import com.qybaihe.botark.service.DirectDmUnsupported
 import com.qybaihe.botark.service.HubAuthErrorCode
 import com.qybaihe.botark.service.HubAuthMethods
 import com.qybaihe.botark.service.HubAuthRejected
@@ -86,17 +87,29 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         RevocationReason.FORCE_LOGOUT -> "管理员已强制下线此账号，已清退当前服务器本机凭据、缓存与待发队列，请重新登录。"
         RevocationReason.DEVICE_REVOKED -> describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary
     }
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "ISOLATED_ACCOUNT_DENIED" ->
+        "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "COLLAB_PERMISSION_REVOKED" ->
+        "该 Bot 已禁用或授权已撤销，无法发起私聊。"
+    error is HubRejected && error.errorCode?.trim()?.uppercase() in setOf(
+        "TARGET_NO_ISOLATED_SESSION",
+        "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
+    ) ->
+        "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。"
     error is HubAuthRejected -> describeHubAuthError(error.authCode, error.errorMessage, error.status).summary
     error is ClockSkew -> "设备时钟偏差过大，请校时。"
     error is InvalidPairing -> "配对码无效、已过期或已使用，请获取新码。"
+    error is DirectDmUnsupported -> "该本地 Bot 仅支持目录同步与本机/官网桥接，暂不支持手机远程直聊。"
     error is NodeOffline -> NODE_NOTICE + if (error.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
     error is Unauthorized -> describeHubAuthError(
         canonicalizeAuthErrorCode(error.errorCode, 401),
         error.errorMessage,
         401
     ).summary
+    error is HubRejected && error.status == 404 ->
+        "未找到目标 Bot 或任务，请刷新列表后重试。"
     error is HubRejected && error.status == 403 ->
-        "权限不足。读取图片需授权 attachment:read，或核对账号与邀请权限。"
+        "权限不足。读取图片需授权 attachment:read，或核对账号与写入权限。"
     error is HubRejected -> "服务器拒绝请求或协议不兼容（HTTP ${error.status}）。"
     error is javax.net.ssl.SSLException -> "安全连接失败，请核对服务器地址与证书。"
     error is java.io.IOException -> "网络不可达或连接中断，已保留待发队列。"

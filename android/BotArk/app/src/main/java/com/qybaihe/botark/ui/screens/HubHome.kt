@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
@@ -51,6 +52,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 /** [hub] is the signed-in account's saved state, or null when no server account is signed in. */
 internal data class HubHomeState(
@@ -66,11 +68,11 @@ internal data class HubHomeState(
  * Read-only: it never sends the outbox and never moves a read position.
  */
 @Composable
-internal fun rememberHubHome(visible: Boolean, active: Boolean): HubHomeState {
+internal fun rememberHubHome(visible: Boolean, active: Boolean, refreshSignal: Int = 0): HubHomeState {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var result by remember { mutableStateOf(HubHomeState()) }
-    LaunchedEffect(visible, active, lifecycle) {
+    LaunchedEffect(visible, active, lifecycle, refreshSignal) {
         // The account may be switched on another tab. Do not flash the previous one's Bots.
         if (!visible && result.hub != null) result = HubHomeState()
         if (!active) return@LaunchedEffect
@@ -94,7 +96,10 @@ internal fun rememberHubHome(visible: Boolean, active: Boolean): HubHomeState {
 }
 
 internal fun initialHubHomeState(client: HubClient?): HubHomeState? = when {
-    client == null || client.state.grant == null -> HubHomeState(loaded = true)
+    client == null || client.state.grant == null -> HubHomeState(
+        loaded = true,
+        notice = revocationBannerText(client?.lastRevokedReason)
+    )
     client.state.mustChangePassword -> HubHomeState(
         loaded = true,
         notice = describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
@@ -113,6 +118,9 @@ internal suspend fun followHubHome(
     while (isActive && client.state.grant != null && !client.state.mustChangePassword) {
         val signals = Channel<StreamSignal>(Channel.CONFLATED)
         var stream: AutoCloseable? = null
+        val authObserver = client.observeAuthInvalidation {
+            signals.trySend(StreamSignal.DISCONNECTED)
+        }
         try {
             withContext(Dispatchers.IO) {
                 client.refreshBots()
@@ -129,7 +137,11 @@ internal suspend fun followHubHome(
                 failures = 0
                 show(HubHomeState(true, client.state))
                 var signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
-                while (signal == StreamSignal.READY) signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
+                while (signal == StreamSignal.READY || signal == StreamSignal.RELAY_PROGRESS) {
+                    if (client.state.grant == null || client.state.mustChangePassword) break
+                    signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
+                }
+                if (client.state.grant == null || client.state.mustChangePassword) break
                 if (signal != null && signal != StreamSignal.CONFIG_CHANGED && signal != StreamSignal.EVENT) break
                 rounds++
                 withContext(Dispatchers.IO) {
@@ -148,6 +160,7 @@ internal suspend fun followHubHome(
             failures++
             show(HubHomeState(true, client.state, failureNotice(client, e), stale = true))
         } finally {
+            authObserver.close()
             stream?.close()
             signals.close()
         }
@@ -196,7 +209,13 @@ private class HomeRow(
 )
 
 @Composable
-private fun homeRow(item: HomeBot, all: List<HomeBot>, hub: HubHomeState, state: BotArkUiState): HomeRow {
+private fun homeRow(
+    item: HomeBot,
+    all: List<HomeBot>,
+    hub: HubHomeState,
+    state: BotArkUiState,
+    opening: Boolean = false
+): HomeRow {
     val local = item.local
     val message = local?.let { state.snapshot.messages[it.id]?.lastOrNull() }
     val preview = item.chat?.let { chat ->
@@ -214,14 +233,23 @@ private fun homeRow(item: HomeBot, all: List<HomeBot>, hub: HubHomeState, state:
         item.hub?.available == true -> ConnectionStatus.ONLINE
         else -> ConnectionStatus.OFFLINE
     }
-    val idle = item.hub?.takeIf { !it.available && !hub.stale }?.statusText
-        ?: item.platform?.displayName ?: item.provider
+    val hubBot = item.hub
+    val hubStatusText = hubBot?.statusText?.takeIf { it.isNotBlank() }
+    val idle: String = when {
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
+            hubStatusText ?: tr("仅本机/官网")
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE ->
+            hubStatusText ?: tr("节点离线 · 可排队")
+        hubBot != null && !hubBot.available && !hub.stale && hubStatusText != null ->
+            hubStatusText
+        else -> item.platform?.displayName ?: item.provider
+    }
     return HomeRow(
         item = item,
         title = homeTitle(item, all, state),
-        subtitle = cleanPreview(if (localNewer) message?.text else hubText) ?: idle,
+        subtitle = if (opening) tr("正在打开私聊…") else cleanPreview(if (localNewer) message?.text else hubText) ?: idle,
         at = if (localNewer) message!!.createdAt else if (hubText != null) hubAt else 0.0,
-        typing = local != null && state.typingByBotId[local.id] == true,
+        typing = opening || (local != null && state.typingByBotId[local.id] == true),
         unread = (preview?.get("unreadCount") as? JsonPrimitive)?.longOrNull ?: 0L,
         approvals = local?.let { bot ->
             state.snapshot.approvals[bot.activeAccountId].orEmpty().count { it.status == "pending" }
@@ -286,28 +314,75 @@ internal fun HubHomeList(
     onOpenHubRoom: (String) -> Unit,
     onNoChat: () -> Unit,
     onOpenRoom: (String) -> Unit,
-    onStopLiveRun: (String) -> Unit
+    onStopLiveRun: (String) -> Unit,
+    onCreateDirectDm: (suspend (HubBot) -> DirectDmResult)? = null,
+    onDirectDmNotice: (String) -> Unit = {},
+    onHubInvalidated: () -> Unit = {}
 ) {
+    val hostContext = LocalContext.current
+    val scope = rememberCoroutineScope()
     var platform by remember { mutableStateOf<PlatformId?>(null) }
     var askingKey by remember { mutableStateOf<String?>(null) }
+    var openingKey by remember { mutableStateOf<String?>(null) }
+    var manualBridgeBot by remember { mutableStateOf<HubBot?>(null) }
     val all = home.all
     val activePlatform = platform?.takeIf { selected -> all.any { it.platform == selected } }
     LaunchedEffect(activePlatform, platform) {
         if (platform != null && activePlatform == null) platform = null
     }
     val askingBot = askingKey?.let { key ->
-        all.firstOrNull { it.key == key && it.local != null && it.chat != null }
+        all.firstOrNull { it.key == key && it.local != null && (it.chat != null || it.hub?.canOpenDirectDm() == true) }
     }
     LaunchedEffect(askingKey, askingBot) {
         if (askingKey != null && askingBot == null) askingKey = null
     }
+    fun launchDirectDm(row: HomeBot) {
+        val hubBot = row.hub ?: return
+        if (openingKey != null) return
+        if (hubBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE) {
+            manualBridgeBot = hubBot
+            return
+        }
+        val opener = onCreateDirectDm
+        if (opener == null) {
+            onNoChat()
+            return
+        }
+        openingKey = row.key
+        scope.launch {
+            try {
+                val created = opener(hubBot)
+                onOpenHubRoom(created.conversationId)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DirectDmUnsupported) {
+                manualBridgeBot = hubBot.copy(officialWebUrl = e.officialWebUrl ?: hubBot.officialWebUrl)
+            } catch (e: Exception) {
+                if (e is Revoked || e is MustChangePassword) onHubInvalidated()
+                onDirectDmNotice(describeHubFailure(e))
+            } finally {
+                if (openingKey == row.key) openingKey = null
+            }
+        }
+    }
     fun List<HomeBot>.shown() = filter { activePlatform == null || it.platform == activePlatform }
     val open: (HomeBot) -> Unit = { bot ->
-        when (bot.target(canSend = bot.local?.let(state::canSend) == true)) {
-            HomeTarget.LOCAL -> onOpenBot(bot.local!!.id)
-            HomeTarget.HUB -> onOpenHubRoom(bot.chat!!.room)
-            HomeTarget.ASK -> askingKey = bot.key
-            HomeTarget.NONE -> onNoChat()
+        if (openingKey == null) {
+            when (bot.target(canSend = bot.local?.let(state::canSend) == true)) {
+                HomeTarget.LOCAL -> onOpenBot(bot.local!!.id)
+                HomeTarget.HUB -> onOpenHubRoom(bot.chat!!.room)
+                HomeTarget.OPEN_DM -> launchDirectDm(bot)
+                HomeTarget.MANUAL_BRIDGE -> manualBridgeBot = bot.hub
+                HomeTarget.ASK -> askingKey = bot.key
+                HomeTarget.NONE -> {
+                    val statusHint = bot.hub?.statusText?.takeIf { it.isNotBlank() }
+                    if (statusHint != null) {
+                        onDirectDmNotice(tr("该 Bot 当前暂不可直聊（$statusHint），请检查桌面节点或授权状态。"))
+                    } else {
+                        onNoChat()
+                    }
+                }
+            }
         }
     }
     askingBot?.let { bot ->
@@ -316,10 +391,41 @@ internal fun HubHomeList(
             title = { Text(tr("电脑未连接")) },
             text = { Text(tr("可以打开服务器上的对话，或查看手机里保存的电脑聊天记录。两边的记录是分开的。")) },
             confirmButton = {
-                TextButton(onClick = { askingKey = null; onOpenHubRoom(bot.chat!!.room) }) { Text(tr("打开服务器对话")) }
+                TextButton(onClick = {
+                    askingKey = null
+                    val existing = bot.chat
+                    if (existing != null) onOpenHubRoom(existing.room) else launchDirectDm(bot)
+                }) { Text(tr("打开服务器对话")) }
             },
             dismissButton = {
                 TextButton(onClick = { askingKey = null; onOpenBot(bot.local!!.id) }) { Text(tr("查看电脑记录")) }
+            }
+        )
+    }
+    manualBridgeBot?.let { bot ->
+        val safeOfficialUrl = bot.officialWebUrl?.toHttpUrlOrNull()?.takeIf { safeUrl(it) }?.toString()
+        AlertDialog(
+            onDismissRequest = { manualBridgeBot = null },
+            title = { Text(tr("${bot.name} 暂不支持手机直聊")) },
+            text = {
+                Text(
+                    tr("该本地 Bot 当前仅同步目录与在线状态，平台未提供已验证的隔离远程直聊通道，请在本机桌面端或官方网页中使用。")
+                )
+            },
+            confirmButton = {
+                if (safeOfficialUrl != null) {
+                    TextButton(onClick = {
+                        manualBridgeBot = null
+                        launchCustomTab(hostContext, safeOfficialUrl)
+                    }) { Text(tr("打开官方网页")) }
+                } else {
+                    TextButton(onClick = { manualBridgeBot = null }) { Text(tr("知道了")) }
+                }
+            },
+            dismissButton = if (safeOfficialUrl != null) {
+                { TextButton(onClick = { manualBridgeBot = null }) { Text(tr("关闭")) } }
+            } else {
+                null
             }
         )
     }
@@ -337,6 +443,9 @@ internal fun HubHomeList(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
+        if (openingKey != null) item(key = "opening_dm") {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp))
+        }
         if (state.liveRuns.isNotEmpty()) item(key = "live_runs") {
             LiveRunsSection(
                 state = state, onOpenBot = onOpenBot, onOpenRoom = onOpenRoom, onStopRun = onStopLiveRun,
@@ -354,7 +463,9 @@ internal fun HubHomeList(
                     contentPadding = PaddingValues(horizontal = 18.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(pinned, key = { it.key }) { bot -> PinnedCard(homeRow(bot, all, hub, state)) { open(bot) } }
+                    items(pinned, key = { it.key }) { bot ->
+                        PinnedCard(homeRow(bot, all, hub, state, opening = openingKey == bot.key)) { open(bot) }
+                    }
                 }
             }
         }
@@ -364,7 +475,7 @@ internal fun HubHomeList(
                     SectionTitle(section.name, Modifier.padding(horizontal = 2.dp))
                     Column(Modifier.card(18.dp)) {
                         section.bots.forEachIndexed { index, bot ->
-                            BotRow(homeRow(bot, all, hub, state)) { open(bot) }
+                            BotRow(homeRow(bot, all, hub, state, opening = openingKey == bot.key)) { open(bot) }
                             if (index < section.bots.lastIndex) HorizontalDivider(
                                 thickness = 0.6.dp,
                                 color = ArkColors.current.hairline,

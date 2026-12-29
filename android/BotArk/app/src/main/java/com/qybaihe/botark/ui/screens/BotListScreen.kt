@@ -59,6 +59,8 @@ import com.qybaihe.botark.R
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.service.DirectDmResult
+import com.qybaihe.botark.service.HubBot
 import com.qybaihe.botark.service.hubHome
 import com.qybaihe.botark.ui.components.BotAvatar
 import com.qybaihe.botark.ui.components.LiveRunsSection
@@ -88,7 +90,10 @@ internal fun BotListScreen(
     onStopLiveRun: (String) -> Unit = {},
     hub: HubHomeState = HubHomeState(loaded = true),
     onOpenHubRoom: (String) -> Unit = {},
-    onNoChat: () -> Unit = {}
+    onNoChat: () -> Unit = {},
+    onCreateDirectDm: (suspend (HubBot) -> DirectDmResult)? = null,
+    onDirectDmNotice: (String) -> Unit = {},
+    onHubInvalidated: () -> Unit = {}
 ) {
     val palette = ArkColors.current
     val home = remember(hub.hub, state.snapshot.bots) { hub.hub?.let { hubHome(it, state.snapshot.bots) } }
@@ -189,7 +194,19 @@ internal fun BotListScreen(
             if (!hub.loaded) return@Column
             hub.notice?.let { HubNotice(it) }
             if (home != null) {
-                HubHomeList(home, hub, state, onOpenBot, onOpenHubRoom, onNoChat, onOpenRoom, onStopLiveRun)
+                HubHomeList(
+                    home = home,
+                    hub = hub,
+                    state = state,
+                    onOpenBot = onOpenBot,
+                    onOpenHubRoom = onOpenHubRoom,
+                    onNoChat = onNoChat,
+                    onOpenRoom = onOpenRoom,
+                    onStopLiveRun = onStopLiveRun,
+                    onCreateDirectDm = onCreateDirectDm,
+                    onDirectDmNotice = onDirectDmNotice,
+                    onHubInvalidated = onHubInvalidated
+                )
             } else if (state.snapshot.bots.isEmpty()) {
                 if (hub.hub != null && hub.notice == null) {
                     HubNotice(tr("正在读取服务器上的 Bot…"))
