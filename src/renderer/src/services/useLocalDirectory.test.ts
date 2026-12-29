@@ -576,7 +576,7 @@ describe('RHEA-859 connection recovery', () => {
     ])
   })
 
-  it('reads only nodes at heartbeat expiry', async () => {
+  it('refreshes availability when the node disappears at heartbeat expiry', async () => {
     const hub = await createTestHub({ desktop: false })
     const scope = useHubConnectionStore.getState().getActiveScopedData()!
     useHubConnectionStore.setState({ scopedData: { [SCOPE]: { ...scope, nodes: [{
@@ -585,7 +585,9 @@ describe('RHEA-859 connection recovery', () => {
     }] } } })
     await mount()
     await advance(90_001)
-    expect(hub.requests.map(r => new URL(r.url).pathname)).toEqual(['/api/hub/v1/nodes/status'])
+    expect(hub.requests.map(r => new URL(r.url).pathname).sort()).toEqual([
+      '/api/hub/v1/accounts/policy', '/api/hub/v1/directory/bots/availability', '/api/hub/v1/nodes/status'
+    ])
   })
 
   it('ignores identical directory snapshots during reconcile', async () => {
@@ -598,5 +600,130 @@ describe('RHEA-859 connection recovery', () => {
     await act(async () => { hub.deliver(); await settle() })
     await advance(300)
     expect(spy).toHaveBeenCalledTimes(count)
+  })
+})
+
+describe('RHEA-859 node availability and uncertain sends', () => {
+  const store = useHubConnectionStore
+  const active = () => store.getState().getActiveScopedData()!
+  const emit = (configSeq: number, status: string, domain = 'node') =>
+    store.getState().applyLiveWsEventForTest(HUB, ACCOUNT, {
+      conversationId: '', opaqueCursor: '',
+      event: { eventId: String(configSeq), conversationId: '', visibleSeq: 0, type: 'config.changed',
+        actorId: 'hub', occurredAtMs: Date.now(), payload: { domain, configSeq, nodeId: 'mac', status } }
+    })
+
+  async function setup(online = true) {
+    const hub = await createTestHub({ desktop: false, directory: {
+      executionNodeId: 'mac', directDmCapability: 'remote_isolated_relay', connectorState: 'ready'
+    } })
+    const { item } = hub
+    const node = {
+      hubId: HUB, tenantId: item.tenantId, accountId: ACCOUNT, ownerId: 'owner', nodeId: 'mac',
+      platform: 'mac' as const, displayName: 'Mac', status: online ? 'online' as const : 'offline' as const,
+      exposedBotKeys: [], directDmBotKeys: [item.routeKey], lastHeartbeatAtMs: Date.now()
+    }
+    const server = { node, bots: [item], reads: 0, failure: '', posts: [] as RequestInit[] }
+    const original = globalThis.fetch
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url.endsWith('/nodes/status')) return Response.json({ nodes: [server.node] })
+      if (url.endsWith('/bots/availability')) {
+        server.reads++
+        return Response.json({ bots: server.bots.map(bot => ({ bot,
+          availability: { directDmAvailable: server.node.status === 'online' } })) })
+      }
+      if (url.endsWith('/messages') && init.method === 'POST') {
+        server.posts.push(init)
+        if (server.posts.length === 1 && server.failure) {
+          if (server.failure === 'timeout') throw new HubClientError(0, 'timeout', 'timeout')
+          return new Response('Gateway timeout', { status: 504 })
+        }
+        return Response.json({ data: { messageId: 'm', text: 'hello', seq: 1 } })
+      }
+      return original(url, init)
+    })
+    store.setState({ scopedData: { [SCOPE]: { ...active(), nodes: [node], conversationsById: {
+      dm: { conversationId: 'dm', kind: 'dm', title: 'Mac', tenantId: item.tenantId, accountId: ACCOUNT,
+        createdBy: 'owner', createdAtMs: 1, updatedAtMs: 1, latestSeq: 0, participants: [{
+          participantId: 'mac', kind: 'bot', role: 'member', displayName: 'Mac', route: item.route, joinedAtMs: 1
+        }] }
+    } } } })
+    return server
+  }
+
+  it('restores direct DM on node recovery, skips timestamp-only reads and detects changed grants', async () => {
+    const server = await setup(false)
+    emit(1, 'offline', 'bot')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(active().bots[0]?.availability?.directDmAvailable).toBe(false)
+    server.node = { ...server.node, status: 'online' }
+    emit(2, 'online')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(active().bots[0]?.availability?.directDmAvailable).toBe(true)
+    expect(await store.getState().sendMessage({ conversationId: 'dm', text: 'hello' })).toEqual({ ok: true })
+    expect(server.posts).toHaveLength(1)
+    server.node = { ...server.node, lastHeartbeatAtMs: Date.now() + 1 }
+    emit(3, 'online')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(server.reads).toBe(2)
+    server.node = { ...server.node, directDmBotKeys: [] }
+    emit(4, 'online')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(server.reads).toBe(3)
+  })
+
+  it.each(['full', 'bot'])('replays an interrupted %s read after a node goes offline', async kind => {
+    const server = await setup()
+    const old = server.bots[0]!
+    const added = { ...old, routeKey: old.routeKey + '2', route: { ...old.route, botId: old.route.botId + '2' } }
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const original = globalThis.fetch
+    let reads = 0
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const result = await original(url, init)
+      if (url.endsWith('/bots/availability') && ++reads === 1) await gate
+      return result
+    })
+    const pending = kind === 'full' ? store.getState().syncActiveHub() : emit(1, 'online', 'bot')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(reads).toBe(1)
+    server.bots.push(added)
+    server.node = { ...server.node, status: 'offline' }
+    emit(2, 'offline')
+    release()
+    await pending
+    await vi.advanceTimersByTimeAsync(300)
+    expect(active().bots.map(b => b.routeKey)).toEqual([old.routeKey, added.routeKey])
+    expect(active().nodes[0]?.status).toBe('offline')
+    if (kind === 'full') expect(active().lastSyncedAtMs).toBeTruthy()
+  })
+
+  it('only assigns a new key if the user changes the queued text', async () => {
+    const server = await setup()
+    server.failure = '504'
+    await store.getState().sendMessage({ conversationId: 'dm', text: 'hello' })
+    const key = active().offlineOutbox[0].idempotencyKey
+    store.getState().editOfflineOutboxItem(key, 'hello')
+    expect(active().offlineOutbox[0].idempotencyKey).toBe(key)
+    store.getState().editOfflineOutboxItem(key, 'changed')
+    expect(active().offlineOutbox[0].idempotencyKey).not.toBe(key)
+  })
+
+  it.each(['504', 'timeout'])('replays identical body and key after %s', async failure => {
+    const server = await setup()
+    server.failure = failure
+    const references = [{ sourceHubId: HUB, sourceConversationId: 'dm', sourceMessageId: 'parent' }]
+    expect(await store.getState().sendMessage({ conversationId: 'dm', text: 'hello', replyToMessageId: 'parent',
+      offlineQueuePolicy: 'queue_cancellable', offlineQueueTtlMs: 60000, attachmentIds: ['att'], references }))
+      .toEqual({ ok: true, queued: true })
+    expect(await store.getState().flushOfflineOutbox()).toEqual({ delivered: 1, failed: 0 })
+    expect(server.posts).toHaveLength(2)
+    const [first, retry] = server.posts
+    const body = JSON.parse(String(first.body))
+    expect(body).toMatchObject({ idempotencyKey: expect.stringMatching(/^msg_/), mentions: [server.bots[0].route],
+      replyToMessageId: 'parent', offlineQueuePolicy: 'queue_cancellable', offlineQueueTtlMs: 60000, attachmentIds: ['att'], references })
+    expect(retry.body).toBe(first.body)
+    for (const post of server.posts) expect(new Headers(post.headers).get('Idempotency-Key')).toBe(body.idempotencyKey)
   })
 })

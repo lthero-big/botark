@@ -16,7 +16,7 @@ import {
 } from '@shared/desktopServerBridge'
 
 // Node pools sockets by origin and TLS options. Keep the per-Hub limit across all callers.
-export const hubHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4 })
+export const hubHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4, maxCachedSessions: 0 })
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
 const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
