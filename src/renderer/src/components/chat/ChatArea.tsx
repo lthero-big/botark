@@ -22,6 +22,7 @@ import { DelegationTraceCard } from '@/components/hub/DelegationTraceCard'
 import type { BotContextInspection } from '@/components/hub/types'
 import { FriendDelegationBar } from '@/components/hub-client/FriendDelegationBar'
 import { toDelegationTraceView } from '@/lib/botFriendNetwork'
+import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
 import { platformDisplayName } from '@/lib/conversationExport'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
@@ -36,6 +37,10 @@ import { useOutboxStore } from '@/store/outboxStore'
 import { useRichActionStore } from '@/store/richActionStore'
 import type { Bot, BotAccount, ChatMessage } from '@/types'
 import { ChatHeader } from './ChatHeader'
+import {
+  buildChatAreaRouteMappingSignature,
+  resolveChatAreaHubBinding
+} from './chatAreaHubBinding'
 import { Composer } from './Composer'
 import { createComposerDraftStore, type ComposerDraftStore } from './composerDraftStore'
 import { TranscriptSearchBar } from './TranscriptSearchBar'
@@ -399,10 +404,82 @@ export function ChatArea() {
     }
   }, [contextInspectorOpen, bot, messages, activeAccount])
 
-  const hubDelegationSourceConvId = useMemo(() => {
-    if (!hubScoped) return null
-    return hubScoped.activeConversationId ?? hubScoped.previews[0]?.conversationId ?? null
-  }, [hubScoped])
+  const hubId = hubProfile?.hubId ?? null
+  const hubAccountId = hubSession?.accountId ?? null
+  const hubDeviceId = hubSession?.deviceId ?? null
+  const botPlatformId = bot?.platformId ?? null
+  const botActiveAccountId = bot?.activeAccountId ?? null
+  const routeMappingSignature = useMemo(
+    () =>
+      buildChatAreaRouteMappingSignature({
+        hubId,
+        hubAccountId,
+        hubDeviceId,
+        botId,
+        botPlatformId,
+        botActiveAccountId
+      }),
+    [hubId, hubAccountId, hubDeviceId, botId, botPlatformId, botActiveAccountId]
+  )
+  const botForRouteRef = useRef(bot)
+  botForRouteRef.current = bot
+  const activeAccountForRouteRef = useRef(activeAccount)
+  activeAccountForRouteRef.current = activeAccount
+  const [resolvedBotRoute, setResolvedBotRoute] = useState<{
+    readonly signature: string
+    readonly routeKey: string | null
+  } | null>(null)
+
+  useEffect(() => {
+    const currentBot = botForRouteRef.current
+    if (!routeMappingSignature || !currentBot || !hubId || !hubAccountId || !hubDeviceId) {
+      setResolvedBotRoute(null)
+      return
+    }
+    let cancelled = false
+    const currentAccount = activeAccountForRouteRef.current
+    const accountMap = currentAccount ? { [currentAccount.id]: currentAccount } : {}
+    void buildLocalRouteMapping(hubId, hubAccountId, hubDeviceId, [currentBot], accountMap)
+      .then((res) => {
+        if (cancelled) return
+        setResolvedBotRoute({
+          signature: routeMappingSignature,
+          routeKey: res.localBotIdToRouteKey.get(currentBot.id) ?? null
+        })
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setResolvedBotRoute({ signature: routeMappingSignature, routeKey: null })
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [routeMappingSignature, hubId, hubAccountId, hubDeviceId])
+
+  const mappedBotRouteKey =
+    routeMappingSignature && resolvedBotRoute?.signature === routeMappingSignature
+      ? resolvedBotRoute.routeKey
+      : null
+
+  const {
+    sourceConversationId: hubDelegationSourceConvId,
+    currentBotRouteKey
+  } = useMemo(
+    () =>
+      resolveChatAreaHubBinding({
+        bot,
+        hubId,
+        hubAccountId,
+        hubScoped,
+        mappedBotRouteKey
+      }),
+    [bot, hubId, hubAccountId, hubScoped, mappedBotRouteKey]
+  )
+
+  useEffect(() => {
+    setFollowUpFriendKey(null)
+  }, [botId, hubDelegationSourceConvId])
 
   const dmDelegations = useMemo(() => {
     if (!hubScoped || !hubSession || !hubDelegationSourceConvId) return []
@@ -418,11 +495,6 @@ export function ChatArea() {
         trace: toDelegationTraceView(d, initiator)
       }))
   }, [hubScoped, hubSession, hubDelegationSourceConvId])
-
-  const currentBotRouteKey = useMemo(() => {
-    if (!bot || !hubProfile?.hubId) return null
-    return `${hubProfile.hubId}::${bot.platformId}::${bot.activeAccountId || 'unbound'}::${bot.id}`
-  }, [bot, hubProfile?.hubId])
 
   if (!bot) {
     return (

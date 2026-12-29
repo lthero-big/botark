@@ -2,7 +2,16 @@ import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
+import {
+  useHubConnectionStore,
+  type HubServerProfile,
+  type PairedAccountSession,
+  type ScopedHubData
+} from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
+import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
+import type { BotRouteTuple } from '@shared/hub/types'
+import type { HubConversationPreview, HubDelegationView } from '@/services/hubClient'
 import type { Bot, BotAccount } from '@/types'
 import { ChatArea } from './ChatArea'
 
@@ -680,5 +689,471 @@ describe('ChatArea composer draft lifecycle', () => {
     } finally {
       win.electron = previousElectron
     }
+  })
+})
+
+function findByTestId(root: TestNode, testId: string): TestNode | undefined {
+  return allNodes(root).find((node) => node.attributes?.['data-testid'] === testId)
+}
+
+function parseRouteKeyTuple(routeKey: string): BotRouteTuple {
+  const [hubId, providerId, accountId, botId] = routeKey.split('::')
+  return {
+    hubId: hubId!,
+    providerId: providerId as BotRouteTuple['providerId'],
+    accountId: accountId!,
+    botId: botId!
+  }
+}
+
+describe('ChatArea Hub delegation conversation binding (RHEA-862)', () => {
+  const HUB_ID = 'hub-rhea-862'
+  const ACCOUNT_A = 'acct-a'
+  const ACCOUNT_B = 'acct-b'
+  const DEVICE_ID = 'dev-mac-862'
+  const SCOPE_KEY_A = `${HUB_ID}::${ACCOUNT_A}`
+
+  const originalLocale = usePrefsStore.getState().locale
+  const originalHubState = {
+    profiles: useHubConnectionStore.getState().profiles,
+    activeProfileId: useHubConnectionStore.getState().activeProfileId,
+    activeAccountId: useHubConnectionStore.getState().activeAccountId,
+    scopedData: useHubConnectionStore.getState().scopedData
+  }
+
+  let container: TestNode
+  let root: Root
+
+  beforeEach(() => {
+    usePrefsStore.setState({ locale: 'en' })
+    container = document.createElement('div') as unknown as TestNode
+    document.body.appendChild(container as unknown as Node)
+    root = createRoot(container as unknown as Element)
+  })
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount()
+    })
+    ;(container as unknown as Node).parentNode?.removeChild(container as unknown as Node)
+    flushWorkspacePersistence()
+    usePrefsStore.setState({ locale: originalLocale })
+    useHubConnectionStore.setState(originalHubState)
+  })
+
+  function makeGrokBot(overrides: Partial<Bot> = {}): Bot {
+    return {
+      id: 'bot_grok_primary',
+      name: 'Grok',
+      emoji: '',
+      description: '',
+      platformId: 'grok',
+      groupId: 'g1',
+      accountIds: ['acc_grok_1'],
+      activeAccountId: 'acc_grok_1',
+      memory: [],
+      notes: '',
+      createdAt: 1,
+      unread: 0,
+      ...overrides
+    }
+  }
+
+  function makeGrokAccount(id = 'acc_grok_1'): BotAccount {
+    return { id, platformId: 'grok', status: 'online', handle: '@grok', displayName: 'Grok User' }
+  }
+
+  function makeDelegation(sourceConversationId: string, instruction: string): HubDelegationView {
+    return {
+      delegationId: `del_${sourceConversationId}`,
+      hubId: HUB_ID,
+      sourceConversationId,
+      delegationConversationId: `conv_del_${sourceConversationId}`,
+      callerAccountId: ACCOUNT_A,
+      callerActorId: 'owner-a',
+      targetRoute: {
+        hubId: HUB_ID,
+        providerId: 'gemini',
+        accountId: ACCOUNT_A,
+        botId: 'cloud-gemini-1'
+      },
+      targetRouteKey: `${HUB_ID}::gemini::${ACCOUNT_A}::cloud-gemini-1`,
+      targetDisplayName: 'Gemini',
+      targetAccountAlias: 'acct-a',
+      targetProviderId: 'gemini',
+      locality: 'cloud_bot',
+      instruction,
+      status: 'completed',
+      replyText: 'Gemini marker reply',
+      createdAtMs: 1_700_000_000_000,
+      updatedAtMs: 1_700_000_001_000
+    }
+  }
+
+  function configureHubState(input: {
+    readonly activeConversationId: string | null
+    readonly previews: readonly HubConversationPreview[]
+    readonly delegations: readonly HubDelegationView[]
+  }) {
+    const session: PairedAccountSession = {
+      accountId: ACCOUNT_A,
+      tenantId: 'tenant-1',
+      ownerId: 'owner-a',
+      deviceId: DEVICE_ID,
+      deviceName: 'MacBook',
+      deviceKeyFingerprint: 'fp-1',
+      sessionId: 'sess-hub-1',
+      accessToken: 'tok-access',
+      refreshToken: 'tok-refresh',
+      accessExpiresAtMs: Date.now() + 3600_000,
+      refreshExpiresAtMs: Date.now() + 86400_000,
+      scopes: ['chat'],
+      pairedAtMs: 1_700_000_000_000
+    }
+    const profile: HubServerProfile = {
+      id: 'profile-1',
+      displayName: 'Test Hub',
+      endpointUrl: 'https://hub.example.test',
+      wsUrl: 'wss://hub.example.test/ws',
+      hubId: HUB_ID,
+      hubVersion: '1.0.0',
+      protocolVersion: '1',
+      minClientVersion: '0.1.0',
+      compatibility: null,
+      latencyMs: 10,
+      serverTimeMs: 1_700_000_000_000,
+      clockOffsetMs: 0,
+      tlsEnabled: true,
+      connectionState: 'connected',
+      lastError: null,
+      lastProbedAtMs: 1_700_000_000_000,
+      accounts: [session]
+    }
+    const scoped: ScopedHubData = {
+      hubId: HUB_ID,
+      accountId: ACCOUNT_A,
+      previews: input.previews,
+      conversationsById: {},
+      messagesByConversationId: {},
+      cursorsByConversationId: {},
+      bots: [],
+      nodes: [],
+      policy: {
+        hubId: HUB_ID,
+        tenantId: 'tenant-1',
+        accountId: ACCOUNT_A,
+        accountAlias: 'acct-a',
+        providerId: 'grok',
+        ownerId: 'owner-a',
+        collaborationMode: 'isolated_account',
+        workspaceMode: 'isolated_account',
+        revision: 'rev-1',
+        denied: [],
+        updatedAtMs: 1_700_000_000_000
+      },
+      workspaceContacts: [],
+      delegations: input.delegations,
+      offlineOutbox: [],
+      activeConversationId: input.activeConversationId,
+      lastCollaborationImpact: null,
+      offlineNodeAlert: null,
+      lastSyncedAtMs: 1_700_000_000_000
+    }
+    useHubConnectionStore.setState({
+      profiles: [profile],
+      activeProfileId: profile.id,
+      activeAccountId: ACCOUNT_A,
+      scopedData: { [SCOPE_KEY_A]: scoped }
+    })
+  }
+
+  async function renderAndFlushRouteMapping() {
+    await act(async () => {
+      root.render(createElement(ChatArea))
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+  }
+
+  async function updateHubStateAndFlush(input: {
+    readonly activeConversationId: string | null
+    readonly previews: readonly HubConversationPreview[]
+    readonly delegations: readonly HubDelegationView[]
+  }) {
+    await act(async () => {
+      configureHubState(input)
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+  }
+
+  it('does not fall back to previews[0] when activeConversationId is null (no FriendDelegationBar, no dmDelegations)', async () => {
+    const bot = makeGrokBot()
+    const account = makeGrokAccount()
+    const mapping = await buildLocalRouteMapping(HUB_ID, ACCOUNT_A, DEVICE_ID, [bot], {
+      [account.id]: account
+    })
+    const grokRoute = parseRouteKeyTuple(mapping.localBotIdToRouteKey.get(bot.id)!)
+
+    useBotStore.setState({
+      bots: [bot],
+      selectedBotId: bot.id,
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] },
+      typing: {},
+      replyingTo: {},
+      webSessionOpen: false,
+      webSessionByBot: {},
+      activeDocument: null
+    })
+    configureHubState({
+      activeConversationId: null,
+      previews: [
+        {
+          conversationId: 'conv-first-preview',
+          kind: 'dm',
+          surface: 'inbox',
+          title: 'Grok',
+          primaryBotRoute: grokRoute,
+          lastVisibleSeq: 1,
+          lastActivityAtMs: 1,
+          unreadCount: 0,
+          pinned: false
+        }
+      ],
+      delegations: [makeDelegation('conv-first-preview', 'Leaked previews[0] delegation')]
+    })
+
+    await renderAndFlushRouteMapping()
+
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+    expect(container.textContent).not.toContain('Leaked previews[0] delegation')
+  })
+
+  it('fails closed when activeConversationId points to a group chat or another bot DM', async () => {
+    const bot = makeGrokBot()
+    const account = makeGrokAccount()
+    const mapping = await buildLocalRouteMapping(HUB_ID, ACCOUNT_A, DEVICE_ID, [bot], {
+      [account.id]: account
+    })
+    const grokRoute = parseRouteKeyTuple(mapping.localBotIdToRouteKey.get(bot.id)!)
+
+    useBotStore.setState({
+      bots: [bot],
+      selectedBotId: bot.id,
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] },
+      typing: {},
+      replyingTo: {},
+      webSessionOpen: false,
+      webSessionByBot: {},
+      activeDocument: null
+    })
+
+    // Case 1: group conversation
+    configureHubState({
+      activeConversationId: 'conv-group-1',
+      previews: [
+        {
+          conversationId: 'conv-group-1',
+          kind: 'group',
+          surface: 'inbox',
+          title: 'Team Room',
+          primaryBotRoute: grokRoute,
+          lastVisibleSeq: 2,
+          lastActivityAtMs: 2,
+          unreadCount: 0,
+          pinned: false
+        }
+      ],
+      delegations: [makeDelegation('conv-group-1', 'Group delegation leak')]
+    })
+    await renderAndFlushRouteMapping()
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+
+    // Case 2: another bot's DM
+    await updateHubStateAndFlush({
+      activeConversationId: 'conv-other-bot-dm',
+      previews: [
+        {
+          conversationId: 'conv-other-bot-dm',
+          kind: 'dm',
+          surface: 'inbox',
+          title: 'Gemini',
+          primaryBotRoute: {
+            hubId: HUB_ID,
+            providerId: 'gemini',
+            accountId: ACCOUNT_A,
+            botId: 'cloud-gemini-1'
+          },
+          lastVisibleSeq: 2,
+          lastActivityAtMs: 2,
+          unreadCount: 0,
+          pinned: false
+        }
+      ],
+      delegations: [makeDelegation('conv-other-bot-dm', 'Other bot DM delegation leak')]
+    })
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+  })
+
+  it('fails closed when activeConversationId points to a cross-account or duplicate-name bot with a different route (no displayName fallback)', async () => {
+    const bot = makeGrokBot({ id: 'bot_grok_1', name: 'Grok', activeAccountId: 'acc_grok_1' })
+    const dupNameBot = makeGrokBot({ id: 'bot_grok_2', name: 'Grok', activeAccountId: 'acc_grok_2' })
+    const acc1 = makeGrokAccount('acc_grok_1')
+    const acc2 = makeGrokAccount('acc_grok_2')
+    const mappingA = await buildLocalRouteMapping(HUB_ID, ACCOUNT_A, DEVICE_ID, [bot, dupNameBot], {
+      [acc1.id]: acc1,
+      [acc2.id]: acc2
+    })
+    const mappingB = await buildLocalRouteMapping(HUB_ID, ACCOUNT_B, DEVICE_ID, [bot], {
+      [acc1.id]: acc1
+    })
+    const dupRouteA = parseRouteKeyTuple(mappingA.localBotIdToRouteKey.get(dupNameBot.id)!)
+    const crossAccountRouteB = parseRouteKeyTuple(mappingB.localBotIdToRouteKey.get(bot.id)!)
+
+    useBotStore.setState({
+      bots: [bot, dupNameBot],
+      selectedBotId: bot.id,
+      accounts: { [acc1.id]: acc1, [acc2.id]: acc2 },
+      messages: { [bot.id]: [] },
+      typing: {},
+      replyingTo: {},
+      webSessionOpen: false,
+      webSessionByBot: {},
+      activeDocument: null
+    })
+
+    // Duplicate displayName ("Grok") with different route
+    configureHubState({
+      activeConversationId: 'conv-dup-name',
+      previews: [
+        {
+          conversationId: 'conv-dup-name',
+          kind: 'dm',
+          surface: 'inbox',
+          title: 'Grok',
+          primaryBotRoute: dupRouteA,
+          lastVisibleSeq: 1,
+          lastActivityAtMs: 1,
+          unreadCount: 0,
+          pinned: false
+        }
+      ],
+      delegations: [makeDelegation('conv-dup-name', 'Duplicate name route leak')]
+    })
+    await renderAndFlushRouteMapping()
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+
+    // Cross-account DM with same displayName ("Grok")
+    await updateHubStateAndFlush({
+      activeConversationId: 'conv-cross-acct',
+      previews: [
+        {
+          conversationId: 'conv-cross-acct',
+          kind: 'dm',
+          surface: 'inbox',
+          title: 'Grok',
+          primaryBotRoute: crossAccountRouteB,
+          lastVisibleSeq: 1,
+          lastActivityAtMs: 1,
+          unreadCount: 0,
+          pinned: false
+        }
+      ],
+      delegations: [makeDelegation('conv-cross-acct', 'Cross account leak')]
+    })
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+  })
+
+  it('mounts FriendDelegationBar and shows dmDelegations when activeConversationId exactly matches current bot same-account 1:1 DM', async () => {
+    const bot = makeGrokBot()
+    const account = makeGrokAccount()
+    const mapping = await buildLocalRouteMapping(HUB_ID, ACCOUNT_A, DEVICE_ID, [bot], {
+      [account.id]: account
+    })
+    const grokRoute = parseRouteKeyTuple(mapping.localBotIdToRouteKey.get(bot.id)!)
+
+    useBotStore.setState({
+      bots: [bot],
+      selectedBotId: bot.id,
+      accounts: { [account.id]: account },
+      messages: { [bot.id]: [] },
+      typing: {},
+      replyingTo: {},
+      webSessionOpen: false,
+      webSessionByBot: {},
+      activeDocument: null
+    })
+    configureHubState({
+      activeConversationId: 'conv-grok-dm-exact',
+      previews: [
+        {
+          conversationId: 'conv-other-preview',
+          kind: 'dm',
+          surface: 'inbox',
+          title: 'Other Bot',
+          primaryBotRoute: {
+            hubId: HUB_ID,
+            providerId: 'gemini',
+            accountId: ACCOUNT_A,
+            botId: 'cloud-gemini-1'
+          },
+          lastVisibleSeq: 1,
+          lastActivityAtMs: 1,
+          unreadCount: 0,
+          pinned: false
+        },
+        {
+          conversationId: 'conv-grok-dm-exact',
+          kind: 'dm',
+          surface: 'inbox',
+          title: 'Grok',
+          primaryBotRoute: grokRoute,
+          lastVisibleSeq: 2,
+          lastActivityAtMs: 2,
+          unreadCount: 0,
+          pinned: false
+        }
+      ],
+      delegations: [
+        makeDelegation('conv-other-preview', 'Unrelated delegation'),
+        makeDelegation('conv-grok-dm-exact', 'Exact matched DM delegation')
+      ]
+    })
+
+    await renderAndFlushRouteMapping()
+
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeDefined()
+    const traces = findByTestId(container, 'dm-delegation-traces')
+    expect(traces).toBeDefined()
+    expect(traces?.textContent).toContain('Exact matched DM delegation')
+    expect(traces?.textContent).not.toContain('Unrelated delegation')
+
+    // Switching to another local bot whose route does NOT match activeConversationId immediately unmounts both
+    const secondBot = makeGrokBot({ id: 'bot_grok_other', name: 'Grok', activeAccountId: 'acc_grok_2' })
+    const secondAcc = makeGrokAccount('acc_grok_2')
+    await act(async () => {
+      useBotStore.setState((s) => ({
+        bots: [...s.bots, secondBot],
+        selectedBotId: secondBot.id,
+        accounts: { ...s.accounts, [secondAcc.id]: secondAcc },
+        messages: { ...s.messages, [secondBot.id]: [] }
+      }))
+    })
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+    expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
+    expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
   })
 })
