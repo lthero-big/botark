@@ -52,7 +52,8 @@ internal fun versionNumber(value: String): Long {
     val expanded: Map<String, Map<String, Boolean>> = emptyMap(),
     val user: HubAuthUser? = null,
     val mustChangePassword: Boolean = false,
-    val publicOrigin: String? = null
+    val publicOrigin: String? = null,
+    val botList: HubBotList? = null
 )
 
 internal open class HubRejected(val status: Int, val errorCode: String? = null, val errorMessage: String? = null) :
@@ -85,6 +86,8 @@ internal class HttpsHub(
         val builder = Request.Builder().url(url.build())
         bearer?.let { builder.header("Authorization", "Bearer $it") }
         id?.let { builder.header("Idempotency-Key", it) }
+        // Without these the Hub answers with the names and groups an old client reported.
+        if (path.startsWith("directory/bots")) builder.header("X-Hub-Capabilities", BOT_LIST_CAPABILITIES)
         body?.let {
             builder.header("X-Hub-Timestamp", timestamp.toString())
                 .header("X-Hub-Nonce", UUID.randomUUID().toString())
@@ -186,7 +189,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             anchors = state.anchors - room.orEmpty(), lastReadMessageId = state.lastReadMessageId - room.orEmpty(),
             expanded = state.expanded - room.orEmpty(),
             history = state.history.filterKeys { it != room },
-            queue = state.queue.filterNot { it.room == room })
+            queue = state.queue.filterNot { it.room == room },
+            botList = state.botList?.let { list -> list.copy(chats = list.chats.filterValues { it.room != room }) })
         persist(state)
     }
 
@@ -666,6 +670,23 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             lastReadMessageId = state.lastReadMessageId.filterKeys { it in ids }, previews = previews, history = history, cachedAt = now(),
             expanded = state.expanded.filterKeys { it in ids }))
         return ids
+    }
+
+    /** Reads Bots, groups and pins. The saved list stays untouched unless the whole read succeeds. */
+    @Synchronized fun refreshBots() {
+        refreshPreviews()
+        if (state.blocked) return
+        val bots = optional { call("directory/bots/availability", token()) } ?: call("directory/bots", token())
+        // Read after the Bots, so that a group created in between is known here.
+        val groups = optional { call("bot-groups", token()) }
+        save(state.copy(botList = readBotList(profile, bots, groups, state.previews, now())))
+    }
+
+    /** Null when an older Hub does not have this endpoint. */
+    private fun optional(read: () -> JsonObject): JsonObject? = try {
+        read()
+    } catch (e: HubRejected) {
+        if (e.status in setOf(404, 405, 501)) null else throw e
     }
 
     @Synchronized fun sync(room: String? = null) {

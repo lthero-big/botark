@@ -1,0 +1,424 @@
+package com.qybaihe.botark.ui.screens
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import com.qybaihe.botark.model.ConnectionStatus
+import com.qybaihe.botark.model.PlatformId
+import com.qybaihe.botark.service.*
+import com.qybaihe.botark.tr
+import com.qybaihe.botark.ui.components.BOT_SHAPES
+import com.qybaihe.botark.ui.components.BotMark
+import com.qybaihe.botark.ui.components.LiveRunsSection
+import com.qybaihe.botark.ui.components.PlatformBadgePill
+import com.qybaihe.botark.ui.components.PlatformIcon
+import com.qybaihe.botark.ui.components.decodeBase64Image
+import com.qybaihe.botark.ui.theme.ArkColors
+import com.qybaihe.botark.ui.theme.ArkMonoFamily
+import com.qybaihe.botark.ui.theme.dotColor
+import com.qybaihe.botark.viewmodel.BotArkUiState
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+/** [hub] is the signed-in account's saved state, or null when no server account is signed in. */
+internal data class HubHomeState(
+    val loaded: Boolean = false,
+    val hub: HubState? = null,
+    val notice: String? = null,
+    /** The last read failed, so online states are no longer known. */
+    val stale: Boolean = false
+)
+
+/**
+ * Follows the selected server account while the home screen is in front.
+ * Read-only: it never sends the outbox and never moves a read position.
+ */
+@Composable
+internal fun rememberHubHome(visible: Boolean, active: Boolean): HubHomeState {
+    val context = LocalContext.current.applicationContext
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var result by remember { mutableStateOf(HubHomeState()) }
+    LaunchedEffect(visible, active, lifecycle) {
+        // The account may be switched on another tab. Do not flash the previous one's Bots.
+        if (!visible && result.hub != null) result = HubHomeState()
+        if (!active) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            val client = withContext(Dispatchers.IO) {
+                runCatching {
+                    val vault = SecureVault(context)
+                    selectedHub(HubDirectory.load(vault), vault.prefs.getString(ACTIVE_HUB, null))
+                }.getOrNull()
+            }
+            if (client == null || client.state.grant == null) {
+                result = HubHomeState(loaded = true)
+                return@repeatOnLifecycle
+            }
+            if (result.hub?.profile?.key != client.state.profile.key) result = HubHomeState(true, client.state)
+            follow(client) { result = it }
+        }
+    }
+    return result
+}
+
+private suspend fun follow(client: HubClient, show: (HubHomeState) -> Unit) = coroutineScope {
+    var failures = 0
+    while (isActive && client.state.grant != null) {
+        val signals = Channel<StreamSignal>(Channel.CONFLATED)
+        var stream: HubStream? = null
+        try {
+            withContext(Dispatchers.IO) {
+                client.refreshBots()
+                // Another screen may own the stream by now. Opening one here would close it.
+                ensureActive()
+                if (!client.state.blocked) {
+                    stream = client.listen(null) {
+                        if (it != StreamSignal.PONG) signals.trySend(it)
+                    }
+                }
+            }
+            var rounds = 0
+            while (!client.state.blocked && client.state.grant != null) {
+                failures = 0
+                show(HubHomeState(true, client.state))
+                var signal = withTimeoutOrNull(15_000) { signals.receive() }
+                while (signal == StreamSignal.READY) signal = withTimeoutOrNull(15_000) { signals.receive() }
+                if (signal != null && signal != StreamSignal.CONFIG_CHANGED && signal != StreamSignal.EVENT) break
+                rounds++
+                withContext(Dispatchers.IO) {
+                    // Message previews have no account-wide event. Bot changes do, so read those less often.
+                    if (signal == null && rounds % 4 != 0) client.refreshPreviews() else client.refreshBots()
+                }
+            }
+            if (client.state.blocked) {
+                failures++
+                show(HubHomeState(true, client.state, tr("服务器身份或协议版本不兼容，已停止收发。"), stale = true))
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failures++
+            show(HubHomeState(true, client.state, failureNotice(client, e), stale = true))
+        } finally {
+            stream?.close()
+            signals.close()
+        }
+        delay(3_000L shl minOf(failures, 4))
+    }
+    if (isActive) show(HubHomeState(loaded = true, notice = revocationBannerText(client.lastRevokedReason)))
+}
+
+private fun failureNotice(client: HubClient, error: Exception): String {
+    val reason = describeHubFailure(error, client)
+    val saved = client.state.botList ?: return reason
+    return tr("读取失败，显示的是 ${formatShortTime(saved.readAt.toDouble())} 的列表。") + reason
+}
+
+@Composable
+internal fun HubNotice(text: String) {
+    val palette = ArkColors.current
+    Text(
+        text = text,
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+        color = palette.textSecondary,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 18.dp, end = 18.dp, bottom = 10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.amber.copy(alpha = 0.12f))
+            .padding(horizontal = 12.dp, vertical = 9.dp)
+    )
+}
+
+private val HomeBot.platform get() = local?.platformId ?: PlatformId.entries.firstOrNull { it.wireId == provider }
+
+/** What a row shows, worked out once from the Hub, the desktop snapshot or both. */
+private class HomeRow(
+    val item: HomeBot, val title: String, val subtitle: String, val at: Double, val typing: Boolean,
+    val unread: Long, val approvals: Int, val status: ConnectionStatus?
+)
+
+@Composable
+private fun homeRow(item: HomeBot, all: List<HomeBot>, hub: HubHomeState, state: BotArkUiState): HomeRow {
+    val local = item.local
+    val message = local?.let { state.snapshot.messages[it.id]?.lastOrNull() }
+    val preview = item.chat?.let { chat ->
+        hub.hub?.previews?.map { it.jsonObject }?.firstOrNull { it.string("conversationId") == chat.room }
+    }
+    val hubText = preview?.string("lastMessagePreview")?.takeUnless { text ->
+        buildJsonObject { put("text", text) }.protocolRow()
+    }
+    val hubAt = preview?.activityAt()?.toDouble() ?: 0.0
+    val localNewer = message != null && (hubText == null || message.createdAt > hubAt)
+    val status = when {
+        // The desktop link is live, so it knows better than the Hub.
+        local != null && (item.hub == null || state.connectionState.isDesktopReachable) -> state.status(local)
+        hub.stale -> null
+        item.hub?.available == true -> ConnectionStatus.ONLINE
+        else -> ConnectionStatus.OFFLINE
+    }
+    val idle = item.hub?.takeIf { !it.available && !hub.stale }?.statusText
+        ?: item.platform?.displayName ?: item.provider
+    return HomeRow(
+        item = item,
+        title = homeTitle(item, all, state),
+        subtitle = cleanPreview(if (localNewer) message?.text else hubText) ?: idle,
+        at = if (localNewer) message!!.createdAt else if (hubText != null) hubAt else 0.0,
+        typing = local != null && state.typingByBotId[local.id] == true,
+        unread = (preview?.get("unreadCount") as? JsonPrimitive)?.longOrNull ?: 0L,
+        approvals = local?.let { bot ->
+            state.snapshot.approvals[bot.activeAccountId].orEmpty().count { it.status == "pending" }
+        } ?: 0,
+        status = status
+    )
+}
+
+@Composable
+private fun homeTitle(item: HomeBot, all: List<HomeBot>, state: BotArkUiState): String {
+    val hub = item.hub ?: return botTitle(state, item.local!!)
+    // An alias set on this phone stays in charge on this phone.
+    item.local?.let { bot ->
+        readingPrefs().getString("alias:" + state.route(bot).key, null)?.takeIf { it.isNotBlank() }?.let { return it }
+    }
+    val twins = all.count { (it.hub?.name ?: it.local?.name) == hub.name && it.provider == item.provider }
+    val where = hub.nodeName?.takeIf { it.isNotBlank() } ?: hub.accountAlias
+    return if (twins < 2 || where.isBlank()) hub.name else "${hub.name} · $where"
+}
+
+@Composable
+internal fun HubHomeList(
+    home: HubHome,
+    hub: HubHomeState,
+    state: BotArkUiState,
+    onOpenBot: (String) -> Unit,
+    onOpenHubRoom: (String) -> Unit,
+    onNoChat: () -> Unit,
+    onOpenRoom: (String) -> Unit,
+    onStopLiveRun: (String) -> Unit
+) {
+    var platform by remember { mutableStateOf<PlatformId?>(null) }
+    var asking by remember { mutableStateOf<HomeBot?>(null) }
+    val all = home.all
+    fun List<HomeBot>.shown() = filter { platform == null || it.platform == platform }
+    val open: (HomeBot) -> Unit = { bot ->
+        when (bot.target(canSend = bot.local?.let(state::canSend) == true)) {
+            HomeTarget.LOCAL -> onOpenBot(bot.local!!.id)
+            HomeTarget.HUB -> onOpenHubRoom(bot.chat!!.room)
+            HomeTarget.ASK -> asking = bot
+            HomeTarget.NONE -> onNoChat()
+        }
+    }
+    asking?.let { bot ->
+        AlertDialog(
+            onDismissRequest = { asking = null },
+            title = { Text(tr("电脑未连接")) },
+            text = { Text(tr("可以打开服务器上的对话，或查看手机里保存的电脑聊天记录。两边的记录是分开的。")) },
+            confirmButton = {
+                TextButton(onClick = { asking = null; onOpenHubRoom(bot.chat!!.room) }) { Text(tr("打开服务器对话")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { asking = null; onOpenBot(bot.local!!.id) }) { Text(tr("查看电脑记录")) }
+            }
+        )
+    }
+    val sections = home.groups.map { Triple(it.id, it.name ?: tr("全部"), it.bots.shown()) } +
+        Triple("desktop-only", tr("仅在电脑上（未同步到服务器）"), home.desktopOnly.shown()) +
+        Triple("phone-only", tr("仅在本手机"), home.phoneOnly.shown())
+    val pinned = home.pinned.shown()
+
+    LazyColumn(
+        contentPadding = PaddingValues(top = 2.dp, bottom = 88.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        if (state.liveRuns.isNotEmpty()) item(key = "live_runs") {
+            LiveRunsSection(
+                state = state, onOpenBot = onOpenBot, onOpenRoom = onOpenRoom, onStopRun = onStopLiveRun,
+                modifier = Modifier.padding(horizontal = 18.dp)
+            )
+        }
+        if (all.isEmpty()) item(key = "empty") { HubNotice(tr("服务器上还没有 Bot。")) }
+        else item(key = "filter") {
+            PlatformFilterRow(all.mapNotNull { it.platform }, platform) { platform = it }
+        }
+        if (pinned.isNotEmpty()) item(key = "pinned") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SectionTitle(tr("置顶"), Modifier.padding(horizontal = 20.dp))
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    items(pinned, key = { it.key }) { bot -> PinnedCard(homeRow(bot, all, hub, state)) { open(bot) } }
+                }
+            }
+        }
+        sections.filter { it.third.isNotEmpty() }.forEach { (id, name, bots) ->
+            item(key = "section_$id") {
+                Column(Modifier.padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    SectionTitle(name, Modifier.padding(horizontal = 2.dp))
+                    Column(Modifier.card(18.dp)) {
+                        bots.forEachIndexed { index, bot ->
+                            BotRow(homeRow(bot, all, hub, state)) { open(bot) }
+                            if (index < bots.lastIndex) HorizontalDivider(
+                                thickness = 0.6.dp,
+                                color = ArkColors.current.hairline,
+                                modifier = Modifier.padding(start = 64.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionTitle(text: String, modifier: Modifier) = Text(
+    text = text, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold,
+    color = ArkColors.current.textSecondary, modifier = modifier
+)
+
+@Composable
+private fun Modifier.card(radius: Dp): Modifier {
+    val shape = RoundedCornerShape(radius)
+    return shadow(5.dp, shape, ambientColor = Color.Black.copy(alpha = 0.05f))
+        .clip(shape)
+        .background(ArkColors.current.surface)
+        .border(0.8.dp, ArkColors.current.hairline, shape)
+}
+
+@Composable
+private fun PinnedCard(row: HomeRow, onClick: () -> Unit) {
+    val palette = ArkColors.current
+    Column(Modifier.width(166.dp).height(122.dp).card(18.dp).clickable(onClick = onClick).padding(13.dp)) {
+        Row(verticalAlignment = Alignment.Top) {
+            HomeAvatar(row, 36.dp)
+            Spacer(Modifier.weight(1f))
+            if (row.approvals > 0 || row.unread > 0) Badges(row) else PlatformPill(row.item)
+        }
+        Spacer(Modifier.weight(1f))
+        Text(row.title, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(2.dp))
+        Text(if (row.typing) tr("正在生成...") else row.subtitle, fontSize = 11.5.sp, lineHeight = 15.sp,
+            color = if (row.typing) palette.accent else palette.textSecondary,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun BotRow(row: HomeRow, onClick: () -> Unit) {
+    val palette = ArkColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 13.dp, vertical = 11.dp)
+    ) {
+        HomeAvatar(row, 40.dp)
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(row.title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = palette.textPrimary,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                    PlatformPill(row.item)
+                }
+                if (row.at > 0) Text(formatShortTime(row.at), fontSize = 10.5.sp, fontFamily = ArkMonoFamily,
+                    color = palette.textTertiary)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(if (row.typing) tr("正在生成...") else row.subtitle, fontSize = 12.5.sp,
+                    color = if (row.typing) palette.accent else palette.textSecondary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Badges(row)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Badges(row: HomeRow) {
+    val palette = ArkColors.current
+    if (row.approvals > 0) Badge(tr("${row.approvals} 审批"), palette.amber, Color.White)
+    else if (row.unread > 0) Badge(if (row.unread > 99) "99+" else row.unread.toString(), palette.ink, palette.onInk)
+}
+
+@Composable
+private fun Badge(text: String, background: Color, color: Color) = Text(
+    text = text, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = color,
+    modifier = Modifier.clip(CircleShape).background(background).padding(horizontal = 6.5.dp, vertical = 2.dp)
+)
+
+@Composable
+private fun PlatformPill(item: HomeBot) {
+    val platform = item.platform
+    if (platform != null) PlatformBadgePill(platform)
+    else Text(item.provider, fontSize = 10.sp, maxLines = 1, color = ArkColors.current.textSecondary)
+}
+
+/** A picture synced from the desktop covers the built-in avatar, as it does on the web. */
+@Composable
+private fun HomeAvatar(row: HomeRow, size: Dp) {
+    val palette = ArkColors.current
+    val hub = row.item.hub
+    val local = row.item.local
+    val picture = remember(local?.avatar) { decodeBase64Image(local?.avatar) }
+    val shapeId = if (hub?.shape != null) hub.shape else local?.avatarShape
+    val color = if (hub?.shape != null) hub.color else local?.avatarColor
+    val shape = shapeId?.let { BOT_SHAPES[it] }
+    val emoji = hub?.emoji ?: local?.emoji
+    val platform = row.item.platform
+    Box(contentAlignment = Alignment.Center, modifier = Modifier.size(size)) {
+        when {
+            picture != null -> Image(
+                bitmap = picture, contentDescription = null, contentScale = ContentScale.Crop,
+                modifier = Modifier.size(size).clip(RoundedCornerShape(size * 0.32f))
+            )
+            shape != null -> BotMark(shape, color ?: if (shapeId == "pumpkin") "orange" else null, size)
+            !emoji.isNullOrBlank() -> Text(emoji, fontSize = (size.value * 0.55f).sp)
+            platform != null -> PlatformIcon(platform, size * 0.72f)
+            else -> Text(row.title.take(1), fontSize = (size.value * 0.45f).sp, color = palette.textPrimary)
+        }
+        row.status?.let { status ->
+            Box(
+                Modifier.align(Alignment.BottomEnd).offset(1.5.dp, 1.5.dp).size(9.dp).clip(CircleShape)
+                    .background(status.dotColor()).border(1.8.dp, palette.surface, CircleShape)
+            )
+        }
+    }
+}
