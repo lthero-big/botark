@@ -1,17 +1,22 @@
 package com.qybaihe.botark.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,6 +68,9 @@ internal data class HubHomeState(
     val stale: Boolean = false
 )
 
+internal fun hubHomeVisibilityTransition(current: HubHomeState, visible: Boolean): HubHomeState =
+    if (!visible && current.hub != null) HubHomeState() else current
+
 /**
  * Follows the selected server account while the home screen is in front.
  * Read-only: it never sends the outbox and never moves a read position.
@@ -74,7 +82,7 @@ internal fun rememberHubHome(visible: Boolean, active: Boolean, refreshSignal: I
     var result by remember { mutableStateOf(HubHomeState()) }
     LaunchedEffect(visible, active, lifecycle, refreshSignal) {
         // The account may be switched on another tab. Do not flash the previous one's Bots.
-        if (!visible && result.hub != null) result = HubHomeState()
+        result = hubHomeVisibilityTransition(result, visible)
         if (!active) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val client = withContext(Dispatchers.IO) {
@@ -121,6 +129,11 @@ internal suspend fun followHubHome(
         val authObserver = client.observeAuthInvalidation {
             signals.trySend(StreamSignal.DISCONNECTED)
         }
+        val stateObserver = client.observeStateChange {
+            if (client.state.grant != null && !client.state.mustChangePassword && !client.state.blocked) {
+                show(HubHomeState(true, client.state))
+            }
+        }
         try {
             withContext(Dispatchers.IO) {
                 client.refreshBots()
@@ -160,6 +173,7 @@ internal suspend fun followHubHome(
             failures++
             show(HubHomeState(true, client.state, failureNotice(client, e), stale = true))
         } finally {
+            stateObserver.close()
             authObserver.close()
             stream?.close()
             signals.close()
@@ -317,7 +331,8 @@ internal fun HubHomeList(
     onStopLiveRun: (String) -> Unit,
     onCreateDirectDm: (suspend (HubBot) -> DirectDmResult)? = null,
     onDirectDmNotice: (String) -> Unit = {},
-    onHubInvalidated: () -> Unit = {}
+    onHubInvalidated: () -> Unit = {},
+    managementActions: HubManagementActions? = null
 ) {
     val hostContext = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -325,7 +340,56 @@ internal fun HubHomeList(
     var askingKey by remember { mutableStateOf<String?>(null) }
     var openingKey by remember { mutableStateOf<String?>(null) }
     var manualBridgeBot by remember { mutableStateOf<HubBot?>(null) }
+    var detailBotKey by remember { mutableStateOf<String?>(null) }
+    var showGroupManager by remember { mutableStateOf(false) }
+    var sheetProfileKey by remember { mutableStateOf<String?>(null) }
     val all = home.all
+    val overview = remember(hub.hub, state.snapshot.bots, state.snapshot.accounts) {
+        computeUnifiedBotOverview(hub.hub, state.snapshot.bots) { bot -> state.status(bot).isLive }
+    }
+    val canManageGroups = canManageHubGroups(hub.hub) && managementActions != null
+    LaunchedEffect(
+        hub.hub?.profile?.key,
+        hub.hub?.grant?.deviceId,
+        hub.hub?.mustChangePassword,
+        hub.hub?.blocked,
+        hub.hub?.grant?.syncWrite
+    ) {
+        val currentHub = hub.hub
+        val sessionBroken = currentHub == null ||
+            currentHub.grant == null ||
+            currentHub.blocked ||
+            currentHub.mustChangePassword ||
+            (sheetProfileKey != null && currentHub.profile.key != sheetProfileKey)
+        if (sessionBroken) {
+            detailBotKey = null
+            showGroupManager = false
+            askingKey = null
+            manualBridgeBot = null
+            sheetProfileKey = null
+        } else if (showGroupManager && !shouldKeepWriteSheetOpen(currentHub, sheetProfileKey)) {
+            showGroupManager = false
+        }
+    }
+    val detailBot = detailBotKey?.let { key ->
+        hub.hub?.botList?.bots?.firstOrNull { it.route.key == key }
+    }
+    LaunchedEffect(detailBotKey, detailBot) {
+        if (detailBotKey != null && detailBot == null) detailBotKey = null
+    }
+    fun openDetailSheet(bot: HomeBot) {
+        val hubBot = bot.hub ?: return
+        val currentHub = hub.hub ?: return
+        if (currentHub.grant == null || currentHub.blocked || currentHub.mustChangePassword) return
+        sheetProfileKey = currentHub.profile.key
+        detailBotKey = hubBot.route.key
+    }
+    fun openGroupManagerSheet() {
+        val currentHub = hub.hub ?: return
+        if (!canManageHubGroups(currentHub) || managementActions == null) return
+        sheetProfileKey = currentHub.profile.key
+        showGroupManager = true
+    }
     val activePlatform = platform?.takeIf { selected -> all.any { it.platform == selected } }
     LaunchedEffect(activePlatform, platform) {
         if (platform != null && activePlatform == null) platform = null
@@ -438,6 +502,49 @@ internal fun HubHomeList(
     )
     val pinned = home.pinned.shown()
 
+    detailBot?.let { activeBot ->
+        val activeHub = hub.hub
+        if (activeHub != null && activeHub.grant != null && !activeHub.blocked && !activeHub.mustChangePassword) {
+            HubBotDetailSheet(
+                bot = activeBot,
+                hubState = activeHub,
+                groups = activeHub.botList?.groups.orEmpty(),
+                actions = managementActions,
+                onDismiss = { detailBotKey = null },
+                onNotice = onDirectDmNotice,
+                onHubInvalidated = {
+                    detailBotKey = null
+                    showGroupManager = false
+                    onHubInvalidated()
+                }
+            )
+        }
+    }
+    if (showGroupManager && managementActions != null) {
+        val activeHub = hub.hub
+        if (activeHub != null && shouldKeepWriteSheetOpen(activeHub, sheetProfileKey)) {
+            val botCounts = remember(activeHub.botList?.bots, activeHub.profile.accountId) {
+                activeHub.botList?.bots.orEmpty()
+                    .filter { it.enabled && it.isOwnedBy(activeHub.profile.accountId) }
+                    .groupingBy { it.groupId.orEmpty() }
+                    .eachCount()
+            }
+            HubGroupManageSheet(
+                hubState = activeHub,
+                groups = activeHub.botList?.groups.orEmpty(),
+                botCountsByGroupId = botCounts,
+                actions = managementActions,
+                onDismiss = { showGroupManager = false },
+                onNotice = onDirectDmNotice,
+                onHubInvalidated = {
+                    detailBotKey = null
+                    showGroupManager = false
+                    onHubInvalidated()
+                }
+            )
+        }
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(top = 2.dp, bottom = 88.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -452,6 +559,29 @@ internal fun HubHomeList(
                 modifier = Modifier.padding(horizontal = 18.dp)
             )
         }
+        if (overview.hasHubLoaded) item(key = "overview_bar") {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)
+            ) {
+                Text(
+                    text = tr("共 ${overview.totalBots} 个 Bot · ${overview.availableBots} 个可用"),
+                    fontSize = 11.5.sp,
+                    color = ArkColors.current.textSecondary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (canManageGroups) {
+                    TextButton(
+                        onClick = { openGroupManagerSheet() },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Text(tr("分组管理"), fontSize = 12.sp)
+                    }
+                }
+            }
+        }
         if (all.isEmpty()) item(key = "empty") { HubNotice(tr("服务器上还没有 Bot。")) }
         else item(key = "filter") {
             PlatformFilterRow(all.mapNotNull { it.platform }, activePlatform, totalCount = all.size) { platform = it }
@@ -464,7 +594,11 @@ internal fun HubHomeList(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     items(pinned, key = { it.key }) { bot ->
-                        PinnedCard(homeRow(bot, all, hub, state, opening = openingKey == bot.key)) { open(bot) }
+                        PinnedCard(
+                            row = homeRow(bot, all, hub, state, opening = openingKey == bot.key),
+                            onClick = { open(bot) },
+                            onLongClick = bot.hub?.let { { openDetailSheet(bot) } }
+                        )
                     }
                 }
             }
@@ -475,7 +609,11 @@ internal fun HubHomeList(
                     SectionTitle(section.name, Modifier.padding(horizontal = 2.dp))
                     Column(Modifier.card(18.dp)) {
                         section.bots.forEachIndexed { index, bot ->
-                            BotRow(homeRow(bot, all, hub, state, opening = openingKey == bot.key)) { open(bot) }
+                            BotRow(
+                                row = homeRow(bot, all, hub, state, opening = openingKey == bot.key),
+                                onClick = { open(bot) },
+                                onOpenDetail = bot.hub?.let { { openDetailSheet(bot) } }
+                            )
                             if (index < section.bots.lastIndex) HorizontalDivider(
                                 thickness = 0.6.dp,
                                 color = ArkColors.current.hairline,
@@ -504,10 +642,18 @@ private fun Modifier.card(radius: Dp): Modifier {
         .border(0.8.dp, ArkColors.current.hairline, shape)
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PinnedCard(row: HomeRow, onClick: () -> Unit) {
+private fun PinnedCard(row: HomeRow, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
     val palette = ArkColors.current
-    Column(Modifier.width(166.dp).height(122.dp).card(18.dp).clickable(onClick = onClick).padding(13.dp)) {
+    Column(
+        Modifier
+            .width(166.dp)
+            .height(122.dp)
+            .card(18.dp)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(13.dp)
+    ) {
         Row(verticalAlignment = Alignment.Top) {
             HomeAvatar(row, 36.dp)
             Spacer(Modifier.weight(1f))
@@ -523,12 +669,16 @@ private fun PinnedCard(row: HomeRow, onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BotRow(row: HomeRow, onClick: () -> Unit) {
+private fun BotRow(row: HomeRow, onClick: () -> Unit, onOpenDetail: (() -> Unit)? = null) {
     val palette = ArkColors.current
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 13.dp, vertical = 11.dp)
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onOpenDetail)
+            .padding(start = 13.dp, end = if (onOpenDetail != null) 4.dp else 13.dp, top = 11.dp, bottom = 11.dp)
     ) {
         HomeAvatar(row, 40.dp)
         Spacer(Modifier.width(11.dp))
@@ -551,6 +701,22 @@ private fun BotRow(row: HomeRow, onClick: () -> Unit) {
                     color = if (row.typing) palette.accent else palette.textSecondary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 Badges(row)
+            }
+        }
+        if (onOpenDetail != null) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenDetail)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreHoriz,
+                    contentDescription = tr("Bot 详情"),
+                    tint = palette.textTertiary,
+                    modifier = Modifier.size(20.dp)
+                )
             }
         }
     }

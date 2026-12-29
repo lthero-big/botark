@@ -254,4 +254,60 @@ class UiTextTest {
         assertEquals("会話のエクスポートに失敗（HTTP 500）", ja("导出对话失败（HTTP 500）"))
         assertEquals("대화 보내기에 실패했어요(HTTP 500)", ko("导出对话失败（HTTP 500）"))
     }
+
+    @Test
+    fun pr110AndM2StringsTranslateToEnglishJapaneseAndKorean() {
+        val plainSamples = listOf(
+            "Bot 概览",
+            "Bot 详情",
+            "分组管理",
+            "新建分组",
+            "修改名称",
+            "保存名称",
+            "所属分组",
+            "删除分组",
+            "确认删除",
+            "至少保留一个分组，无法删除最后一个分组。",
+            "该分组已被删除，请刷新分组列表。",
+            "服务器配置已在其他设备更新，已刷新最新状态，请确认后再保存。",
+            "执行失败，请检查桌面节点与平台登录状态。",
+            "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。",
+            "该 Bot 属于其他账号，仅支持只读查看。",
+            "当前设备缺少写入权限（sync:write）",
+            "取消排队",
+            "停止回复",
+            "加入离线队列（15 分钟）",
+            "桌面本地执行节点离线，云端 Bot 可继续使用。消息仍在本机待发。",
+            "桌面本地执行节点离线，云端 Bot 可继续使用。已加入离线等待队列（最长 15 分钟），节点上线后将自动执行，可随时取消。",
+            "桌面本地执行节点离线，云端 Bot 可继续使用。消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。",
+            "消息已提交，但该 Bot 已禁用或授权已撤销，本地执行未启动。",
+            "消息已提交，但本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。",
+            "消息已提交，但本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。",
+            "会话已不可用，已移除该会话的待发消息并暂停协作。",
+            "引用的原文选区已变更或不可用，待发消息已取消发送，请重新引用后再试。",
+            "已同步",
+            "需升级，保留待发"
+        )
+        for (zh in plainSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
+        assertEquals("3 bots", en("3 个 Bot"))
+        assertEquals("3 件の Bot", ja("3 个 Bot"))
+        assertEquals("Bot 3개", ko("3 个 Bot"))
+        assertEquals("5 bots total · 4 available", en("共 5 个 Bot · 4 个可用"))
+        assertEquals("合計 5 件の Bot · 4 件利用可能", ja("共 5 个 Bot · 4 个可用"))
+        assertEquals("전체 Bot 5개 · 사용 가능 4개", ko("共 5 个 Bot · 4 个可用"))
+        assertEquals("2 saved on this device only", en("其中 2 个仅在本设备保存"))
+        assertEquals("うち 2 件はこの端末のみに保存", ja("其中 2 个仅在本设备保存"))
+        assertEquals("그중 2개는 이 기기에만 저장됨", ko("其中 2 个仅在本设备保存"))
+        assertTrue(en("服务器配置已在其他设备更新（当前为「Grok Pro」），已刷新最新状态，请确认后再保存。").contains("Grok Pro"))
+        assertTrue(ja("服务器配置已在其他设备更新（当前为「Grok Pro」），已刷新最新状态，请确认后再保存。").contains("Grok Pro"))
+        assertTrue(ko("服务器配置已在其他设备更新（当前为「Grok Pro」），已刷新最新状态，请确认后再保存。").contains("Grok Pro"))
+    }
 }

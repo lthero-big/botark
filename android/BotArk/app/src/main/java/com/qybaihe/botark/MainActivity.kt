@@ -81,6 +81,7 @@ import com.qybaihe.botark.ui.screens.StandaloneWebScreen
 import com.qybaihe.botark.ui.screens.SyncSettingsScreen
 import com.qybaihe.botark.ui.screens.ACTIVE_HUB
 import com.qybaihe.botark.ui.screens.HubDirectory
+import com.qybaihe.botark.ui.screens.HubManagementActions
 import com.qybaihe.botark.ui.screens.selectedHub
 import com.qybaihe.botark.ui.screens.rememberHubHome
 import kotlinx.coroutines.Dispatchers
@@ -420,6 +421,42 @@ private fun BotArkRoot(
     )
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val snackbarScope = androidx.compose.runtime.rememberCoroutineScope()
+    suspend fun <T> withSelectedHubClient(block: (com.qybaihe.botark.service.HubClient) -> T): T {
+        val expectedProfileKey = hubHome.hub?.profile?.key
+        return withContext(Dispatchers.IO) {
+            val vault = com.qybaihe.botark.service.SecureVault(appContext)
+            val client = selectedHub(
+                HubDirectory.load(vault),
+                vault.prefs.getString(ACTIVE_HUB, null)
+            ) ?: throw IllegalArgumentException(tr("请先登录服务器账号。"))
+            if (expectedProfileKey == null || client.state.profile.key != expectedProfileKey) {
+                throw IllegalArgumentException(tr("当前服务器账号已切换，请刷新列表后重试。"))
+            }
+            block(client)
+        }
+    }
+    val hubManagementActions = remember(appContext, hubHome.hub?.profile?.key) {
+        HubManagementActions(
+            onRenameBot = { route, name, expectedVersion ->
+                withSelectedHubClient { it.renameBot(route, name, expectedVersion) }
+            },
+            onMoveBotToGroup = { route, groupId, expectedVersion ->
+                withSelectedHubClient { it.moveBotToGroup(route, groupId, expectedVersion) }
+            },
+            onCreateBotGroup = { name, creationKey ->
+                withSelectedHubClient { it.createBotGroup(name, creationKey) }
+            },
+            onRenameBotGroup = { groupId, name, expectedVersion ->
+                withSelectedHubClient { it.renameBotGroup(groupId, name, expectedVersion) }
+            },
+            onDeleteBotGroup = { groupId ->
+                withSelectedHubClient { it.deleteBotGroup(groupId) }
+            },
+            onReorderBotGroups = { orders ->
+                withSelectedHubClient { it.reorderBotGroups(orders) }
+            }
+        )
+    }
     var showCreateRoom by remember { mutableStateOf(false) }
     var showAddHermes by remember { mutableStateOf(false) }
     var showAddPicker by remember { mutableStateOf(false) }
@@ -538,25 +575,15 @@ private fun BotArkRoot(
                         }
                     },
                     onCreateDirectDm = { bot ->
-                        val expectedProfileKey = hubHome.hub?.profile?.key
-                        withContext(Dispatchers.IO) {
-                            val vault = com.qybaihe.botark.service.SecureVault(appContext)
-                            val client = selectedHub(
-                                HubDirectory.load(vault),
-                                vault.prefs.getString(ACTIVE_HUB, null)
-                            ) ?: throw IllegalStateException(tr("请先登录服务器账号。"))
-                            if (expectedProfileKey == null || client.state.profile.key != expectedProfileKey) {
-                                throw IllegalArgumentException(tr("当前服务器账号已切换，请刷新列表后重试。"))
-                            }
-                            client.openDirectDm(bot.route, title = bot.name)
-                        }
+                        withSelectedHubClient { it.openDirectDm(bot.route, title = bot.name) }
                     },
                     onDirectDmNotice = { msg ->
                         snackbarScope.launch {
                             commandSnackbar.showSnackbar(msg)
                         }
                     },
-                    onHubInvalidated = { hubHomeRefreshTick++ }
+                    onHubInvalidated = { hubHomeRefreshTick++ },
+                    hubManagementActions = hubManagementActions
                 )
                 MainTab.ROOMS -> RoomsScreen(
                     state = state,

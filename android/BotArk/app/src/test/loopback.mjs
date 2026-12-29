@@ -74,13 +74,52 @@ class AndroidLoopbackHubInstance {
       pairings: {},
       devices: {},
       bots: {},
+      botGroups: {},
+      deletedBotGroups: [],
       nodes: {},
       memberships: {},
       grants: {},
       conversations: {},
       relayJobs: {},
       idempotency: {},
-      seqCounter: 0
+      seqCounter: 0,
+      configSeq: 0
+    }
+  }
+
+  verifyAntiReplay(req) {
+    const ts = String(req.headers['x-hub-timestamp'] ?? '').trim()
+    const nonce = String(req.headers['x-hub-nonce'] ?? '').trim()
+    return ts.length > 0 && /^\d+$/.test(ts) && nonce.length > 0
+  }
+
+  hasGroupSyncCapability(req) {
+    const raw = String(req.headers['x-hub-capabilities'] ?? '')
+    return raw.split(',').map((s) => s.trim()).includes('bot-group-sync-v1')
+  }
+
+  broadcastAccountConfigEvent(accountId, type, payload = {}) {
+    for (const client of this.wsClients) {
+      const dev = this.state.devices[client.deviceId]
+      if (!dev || dev.revoked || dev.accountId !== accountId) continue
+      client.conn.sendJson({
+        type: 'event',
+        kind: 'event',
+        hubId: this.hubId,
+        accountId: dev.accountId,
+        conversationId: '__hub__',
+        opaqueCursor: '',
+        event: {
+          eventId: `ev_${randomUUID().slice(0, 12)}`,
+          conversationId: '__hub__',
+          accountId: dev.accountId,
+          visibleSeq: ++this.state.seqCounter,
+          type,
+          actorId: dev.ownerId,
+          occurredAtMs: Date.now(),
+          payload
+        }
+      })
     }
   }
 
@@ -372,11 +411,15 @@ class AndroidLoopbackHubInstance {
         botId: String(body.botId ?? '')
       }
       const key = routeKeyOf(route)
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
       const bot = {
         route,
+        routeKey: key,
         displayName: String(body.displayName ?? route.botId),
         locality: body.locality === 'desktop_local_node' ? 'desktop_local_node' : 'cloud_bot',
         executionNodeId: typeof body.executionNodeId === 'string' ? body.executionNodeId : undefined,
+        groupId: typeof body.groupId === 'string' ? body.groupId : undefined,
+        configVersion: this.state.configSeq,
         acceptsDelegation: Boolean(body.acceptsDelegation),
         enabled: body.enabled !== false,
         onlineStatus: body.onlineStatus === 'offline' ? 'offline' : 'online',
@@ -384,7 +427,225 @@ class AndroidLoopbackHubInstance {
       }
       this.state.bots[key] = bot
       this.saveState()
-      return writeJson(res, 200, { ok: true, bot })
+      return writeJson(res, 200, { ok: true, bot, configSeq: this.state.configSeq })
+    }
+
+    const patchBotMatch = /^\/api\/hub\/v1\/directory\/bots\/([^/]+)$/.exec(pathname)
+    if (method === 'PATCH' && patchBotMatch) {
+      if (!this.verifyAntiReplay(req)) {
+        return writeJson(res, 400, { ok: false, code: 'REPLAY_HEADERS_REQUIRED', message: 'Missing anti-replay headers' })
+      }
+      const routeKey = decodeURIComponent(patchBotMatch[1])
+      const bot = this.state.bots[routeKey]
+      if (!bot) {
+        return writeJson(res, 404, { ok: false, code: 'NOT_FOUND', message: 'Bot not found' })
+      }
+      if (bot.route.accountId !== dev.accountId) {
+        return writeJson(res, 403, { ok: false, code: 'FORBIDDEN', message: `Cannot modify another account bot ${routeKey}` })
+      }
+      const body = await readJsonBody(req)
+      const expectedCv = typeof body.expectedConfigVersion === 'number' ? body.expectedConfigVersion : null
+      const currentCv = bot.configVersion ?? 0
+      if (expectedCv !== null && currentCv > expectedCv) {
+        return writeJson(res, 409, {
+          ok: false,
+          code: 'CONFIG_VERSION_CONFLICT',
+          message: `Stale configVersion ${expectedCv} for ${routeKey}`,
+          details: { routeKey, expectedConfigVersion: expectedCv, currentConfigVersion: currentCv }
+        })
+      }
+      if (typeof body.displayName === 'string') {
+        const clean = body.displayName.trim()
+        if (!clean || Buffer.byteLength(clean, 'utf8') > 120) {
+          return writeJson(res, 400, { ok: false, code: 'INVALID_INPUT', message: 'displayName must be 1-120 bytes' })
+        }
+        bot.displayName = clean
+        if (body.userEdit === true) bot.nameProtected = true
+      }
+      if ('groupId' in body && this.hasGroupSyncCapability(req)) {
+        this.state.botGroups ??= {}
+        if (body.groupId === null || body.groupId === '') {
+          bot.groupId = undefined
+        } else if (typeof body.groupId === 'string') {
+          const target = this.state.botGroups[body.groupId]
+          if (target && target.accountId === dev.accountId) {
+            bot.groupId = target.groupId
+          }
+        }
+      }
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
+      bot.configVersion = this.state.configSeq
+      this.saveState()
+      this.broadcastAccountConfigEvent(dev.accountId, 'bot.updated', { routeKey, configVersion: bot.configVersion })
+      return writeJson(res, 200, {
+        ok: true,
+        bot,
+        configSeq: this.state.configSeq,
+        nameProtected: Boolean(bot.nameProtected)
+      })
+    }
+
+    if (method === 'GET' && pathname === '/api/hub/v1/bot-groups') {
+      this.state.botGroups ??= {}
+      const groups = Object.values(this.state.botGroups)
+        .filter((g) => g.accountId === dev.accountId)
+        .sort((a, b) => (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.groupId.localeCompare(b.groupId))
+      return writeJson(res, 200, { ok: true, groups })
+    }
+
+    if (method === 'POST' && pathname === '/api/hub/v1/bot-groups') {
+      if (!this.verifyAntiReplay(req)) {
+        return writeJson(res, 400, { ok: false, code: 'REPLAY_HEADERS_REQUIRED', message: 'Missing anti-replay headers' })
+      }
+      const body = await readJsonBody(req)
+      const clean = String(body.name ?? '').trim()
+      if (!clean || Buffer.byteLength(clean, 'utf8') > 80) {
+        return writeJson(res, 400, { ok: false, code: 'INVALID_INPUT', message: 'Bot group name must be 1-80 bytes' })
+      }
+      const creationKey = typeof body.creationKey === 'string' ? body.creationKey.trim() : null
+      this.state.botGroups ??= {}
+      this.state.deletedBotGroups ??= []
+      if (creationKey) {
+        const existing = Object.values(this.state.botGroups).find(
+          (g) => g.accountId === dev.accountId && g.creationKey === creationKey
+        )
+        if (existing) {
+          return writeJson(res, 200, { ok: true, group: existing, created: false, configSeq: existing.configVersion })
+        }
+        const gone = this.state.deletedBotGroups.find(
+          (d) => d.accountId === dev.accountId && d.creationKey === creationKey
+        )
+        if (gone) {
+          return writeJson(res, 410, {
+            ok: false,
+            code: 'BOT_GROUP_DELETED',
+            message: 'The bot group created with this key was deleted',
+            details: { groupId: gone.groupId, creationKey }
+          })
+        }
+      }
+      const ownGroups = Object.values(this.state.botGroups).filter((g) => g.accountId === dev.accountId)
+      const nextSort = typeof body.sortOrder === 'number'
+        ? body.sortOrder
+        : ownGroups.reduce((m, g) => Math.max(m, g.sortOrder), -1) + 1
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
+      const group = {
+        groupId: `bgrp_${randomBytes(6).toString('hex')}`,
+        accountId: dev.accountId,
+        name: clean,
+        sortOrder: nextSort,
+        creationKey: creationKey ?? undefined,
+        configVersion: this.state.configSeq
+      }
+      this.state.botGroups[group.groupId] = group
+      this.saveState()
+      this.broadcastAccountConfigEvent(dev.accountId, 'config.changed', { groupId: group.groupId })
+      return writeJson(res, 201, { ok: true, group, created: true, configSeq: this.state.configSeq })
+    }
+
+    if ((method === 'PUT' || method === 'POST') && pathname === '/api/hub/v1/bot-groups/reorder') {
+      if (!this.verifyAntiReplay(req)) {
+        return writeJson(res, 400, { ok: false, code: 'REPLAY_HEADERS_REQUIRED', message: 'Missing anti-replay headers' })
+      }
+      const body = await readJsonBody(req)
+      const orders = Array.isArray(body.orders) ? body.orders : []
+      if (orders.length === 0) {
+        return writeJson(res, 400, { ok: false, code: 'INVALID_INPUT', message: 'orders required' })
+      }
+      this.state.botGroups ??= {}
+      for (const item of orders) {
+        const g = this.state.botGroups[item.groupId]
+        if (!g) return writeJson(res, 404, { ok: false, code: 'NOT_FOUND', message: 'Bot group not found' })
+        if (g.accountId !== dev.accountId) return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      }
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
+      for (const item of orders) {
+        const g = this.state.botGroups[item.groupId]
+        g.sortOrder = Number(item.sortOrder)
+        g.configVersion = this.state.configSeq
+      }
+      const groups = Object.values(this.state.botGroups)
+        .filter((g) => g.accountId === dev.accountId)
+        .sort((a, b) => (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.groupId.localeCompare(b.groupId))
+      this.saveState()
+      this.broadcastAccountConfigEvent(dev.accountId, 'config.changed', { reordered: true })
+      return writeJson(res, 200, { ok: true, groups, configSeq: this.state.configSeq })
+    }
+
+    const groupIdMatch = /^\/api\/hub\/v1\/bot-groups\/([^/]+)$/.exec(pathname)
+    if (groupIdMatch && method === 'PATCH') {
+      if (!this.verifyAntiReplay(req)) {
+        return writeJson(res, 400, { ok: false, code: 'REPLAY_HEADERS_REQUIRED', message: 'Missing anti-replay headers' })
+      }
+      const groupId = decodeURIComponent(groupIdMatch[1])
+      this.state.botGroups ??= {}
+      const group = this.state.botGroups[groupId]
+      if (!group) return writeJson(res, 404, { ok: false, code: 'NOT_FOUND' })
+      if (group.accountId !== dev.accountId) return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      const body = await readJsonBody(req)
+      const expectedCv = typeof body.expectedConfigVersion === 'number' ? body.expectedConfigVersion : null
+      if (expectedCv !== null && (group.configVersion ?? 0) > expectedCv) {
+        return writeJson(res, 409, {
+          ok: false,
+          code: 'CONFIG_VERSION_CONFLICT',
+          message: 'Stale group configVersion',
+          details: { groupId, expectedConfigVersion: expectedCv, currentConfigVersion: group.configVersion }
+        })
+      }
+      if (typeof body.name === 'string') {
+        const clean = body.name.trim()
+        if (!clean || Buffer.byteLength(clean, 'utf8') > 80) {
+          return writeJson(res, 400, { ok: false, code: 'INVALID_INPUT' })
+        }
+        group.name = clean
+      }
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
+      group.configVersion = this.state.configSeq
+      this.saveState()
+      this.broadcastAccountConfigEvent(dev.accountId, 'config.changed', { groupId })
+      return writeJson(res, 200, { ok: true, group, configSeq: this.state.configSeq })
+    }
+
+    if (groupIdMatch && method === 'DELETE') {
+      if (!this.verifyAntiReplay(req)) {
+        return writeJson(res, 400, { ok: false, code: 'REPLAY_HEADERS_REQUIRED', message: 'Missing anti-replay headers on DELETE' })
+      }
+      const groupId = decodeURIComponent(groupIdMatch[1])
+      this.state.botGroups ??= {}
+      this.state.deletedBotGroups ??= []
+      const group = this.state.botGroups[groupId]
+      if (!group) return writeJson(res, 404, { ok: false, code: 'NOT_FOUND' })
+      if (group.accountId !== dev.accountId) return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      const remaining = Object.values(this.state.botGroups)
+        .filter((g) => g.accountId === dev.accountId && g.groupId !== groupId)
+        .sort((a, b) => (a.sortOrder - b.sortOrder) || a.name.localeCompare(b.name) || a.groupId.localeCompare(b.groupId))
+      if (remaining.length === 0) {
+        return writeJson(res, 409, { ok: false, code: 'LAST_BOT_GROUP', message: 'The last bot group cannot be deleted' })
+      }
+      const movedToGroupId = remaining[0].groupId
+      delete this.state.botGroups[groupId]
+      if (group.creationKey) {
+        this.state.deletedBotGroups.push({ accountId: dev.accountId, groupId, creationKey: group.creationKey })
+      }
+      const movedBotRouteKeys = []
+      for (const bot of Object.values(this.state.bots)) {
+        if (bot.route.accountId === dev.accountId && bot.groupId === groupId) {
+          bot.groupId = movedToGroupId
+          this.state.configSeq = (this.state.configSeq ?? 0) + 1
+          bot.configVersion = this.state.configSeq
+          movedBotRouteKeys.push(routeKeyOf(bot.route))
+        }
+      }
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
+      this.saveState()
+      this.broadcastAccountConfigEvent(dev.accountId, 'config.changed', { groupId, deleted: true, movedToGroupId })
+      return writeJson(res, 200, {
+        ok: true,
+        deleted: true,
+        configSeq: this.state.configSeq,
+        movedToGroupId,
+        movedBotRouteKeys
+      })
     }
 
     if (method === 'GET' && (pathname === '/api/hub/v1/directory/bots' || pathname === '/api/hub/v1/directory/bots/availability')) {

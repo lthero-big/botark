@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.BuildConfig
 import com.qybaihe.botark.service.*
+import com.qybaihe.botark.tr
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -135,6 +136,25 @@ internal object HubDirectory {
     }
 }
 
+internal fun hubPanelOverviewState(
+    loaded: Boolean,
+    client: HubClient?,
+    stale: Boolean = false
+): HubHomeState {
+    if (!loaded) return HubHomeState(loaded = false)
+    if (client == null) return HubHomeState(loaded = true)
+    val state = client.state
+    if (state.grant == null || state.mustChangePassword) {
+        return initialHubHomeState(client) ?: HubHomeState(loaded = true)
+    }
+    return HubHomeState(
+        loaded = true,
+        hub = state,
+        notice = if (state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。") else null,
+        stale = stale || state.blocked
+    )
+}
+
 @Composable
 internal fun HubPanel(
     initiallyExpanded: Boolean,
@@ -143,7 +163,8 @@ internal fun HubPanel(
     pendingOAuthCallbackUri: String? = null,
     onConsumeOAuthCallback: () -> Unit = {},
     openRoom: String? = null,
-    onRoomOpened: () -> Unit = {}
+    onRoomOpened: () -> Unit = {},
+    onActiveHubStateChanged: (HubHomeState) -> Unit = {}
 ) {
     val hostContext = LocalContext.current
     val context = hostContext.applicationContext
@@ -171,14 +192,43 @@ internal fun HubPanel(
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
     var online by remember { mutableStateOf(false) }
+    var syncFailed by remember { mutableStateOf(false) }
     var revision by remember { mutableIntStateOf(0) }
     var confirm by remember { mutableStateOf<(() -> Unit)?>(null) }
     val scope = rememberCoroutineScope()
+    val latestOnActiveHubStateChanged by rememberUpdatedState(onActiveHubStateChanged)
     fun select(next: HubClient?) {
         online = false
+        syncFailed = false
         vault.prefs.edit().putString(ACTIVE_HUB, next?.state?.profile?.key).apply()
         selected = next
         notice = ""
+    }
+    // Keep SyncSettingsScreen's unified overview synchronized even when HubPanel is collapsed.
+    DisposableEffect(loaded, selected) {
+        val currentClient = selected
+        latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
+        if (currentClient == null) {
+            onDispose { }
+        } else {
+            val stateObserver = currentClient.observeStateChange {
+                scope.launch {
+                    latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
+                }
+            }
+            val authObserver = currentClient.observeAuthInvalidation {
+                scope.launch {
+                    latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
+                }
+            }
+            onDispose {
+                stateObserver.close()
+                authObserver.close()
+            }
+        }
+    }
+    LaunchedEffect(loaded, selected, revision, online, syncFailed) {
+        latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, selected, syncFailed))
     }
     var pending by remember { mutableStateOf<MessageLink?>(null) }
     var pendingSelection by remember { mutableStateOf<MessageTextQuoteSelector?>(null) }
@@ -252,9 +302,13 @@ internal fun HubPanel(
                 notice = withContext(Dispatchers.IO) { work() }
                 online = (!probeOnly || online) && client.state.grant != null &&
                     !client.state.blocked && !client.state.mustChangePassword
+                syncFailed = false
             } catch (e: Exception) {
                 notice = describeHubFailure(e, client)
-                if (e !is NodeOffline) online = false
+                if (e !is NodeOffline) {
+                    online = false
+                    syncFailed = client.state.grant != null && !client.state.mustChangePassword
+                }
             } finally {
                 revision++
                 busy = false
@@ -698,7 +752,7 @@ internal fun HubPanel(
                 val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
                 var streaming by remember(room) { mutableStateOf(false) }
                 if (online) Text(if (streaming) "实时推送" else "正在连接推送 · HTTP 同步可用")
-                current.nodeNotice?.let { Text(it) }
+                current.nodeNotice?.let { Text(tr(it)) }
                 LaunchedEffect(current, lifecycle, room, state.grant.deviceId, state.mustChangePassword) {
                     lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
                         // Subscription lifetime follows the selected grant. A failed
@@ -716,6 +770,11 @@ internal fun HubPanel(
                                 try {
                                     withContext(Dispatchers.IO) {
                                         current.sync(target)
+                                        if (!current.state.blocked && current.state.grant != null &&
+                                            !current.state.mustChangePassword && current.state.botList == null
+                                        ) {
+                                            runNonFatalHubRefresh { current.refreshBots() }
+                                        }
                                         if (target != null && !current.state.blocked && current.state.grant != null) {
                                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                         }
@@ -728,6 +787,7 @@ internal fun HubPanel(
                                         }
                                     }
                                     online = !current.state.blocked && !current.state.mustChangePassword && current.state.grant != null
+                                    syncFailed = false
                                     notice = if (current.state.grant == null) {
                                         revocationBannerText(current.lastRevokedReason) ?: "账号或设备授权已撤销。"
                                     } else if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
@@ -775,8 +835,8 @@ internal fun HubPanel(
                                             } else run(current) {
                                                 runNonFatalHubRefresh { current.refreshBots() }
                                                 reconcile(target)
-                                                if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
-                                                else "已刷新会话与 Bot 状态"
+                                                if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
+                                                else tr("已刷新会话与 Bot 状态")
                                             }
                                         }
                                     }
@@ -784,6 +844,7 @@ internal fun HubPanel(
                             } catch (e: Exception) {
                                 notice = describeHubFailure(e, current)
                                 online = false
+                                syncFailed = current.state.grant != null && !current.state.mustChangePassword
                             } finally {
                                 streaming = false
                                 handle?.close()
@@ -874,7 +935,7 @@ internal fun HubPanel(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "${job.targetDisplayName ?: "本机 Bot"} · ${describeRelayJobStatus(job)}",
+                                        text = "${job.targetDisplayName ?: tr("本机 Bot")} · ${describeRelayJobStatus(job)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -890,7 +951,7 @@ internal fun HubPanel(
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                         ) {
-                                            Text(if (job.state == "queued_offline") "取消排队" else "停止回复")
+                                            Text(if (job.state == "queued_offline") tr("取消排队") else tr("停止回复"))
                                         }
                                     } else {
                                         TextButton(
@@ -901,7 +962,7 @@ internal fun HubPanel(
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                         ) {
-                                            Text("收起")
+                                            Text(tr("收起"))
                                         }
                                     }
                                 }
@@ -930,7 +991,7 @@ internal fun HubPanel(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "桌面本地执行节点离线，消息未自动排队。确认后可加入可取消离线队列（最长 15 分钟）：",
+                                    text = tr("桌面本地执行节点离线，消息未自动排队。确认后可加入可取消离线队列（最长 15 分钟）："),
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -951,17 +1012,17 @@ internal fun HubPanel(
                                                 current.sync(target)
                                                 runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                                 reconcile(target)
-                                                current.nodeNotice ?: "已提交可取消离线队列任务"
+                                                current.nodeNotice?.let(::tr) ?: tr("已提交可取消离线队列任务")
                                             }
                                         }
-                                    ) { Text("加入离线队列（15 分钟）") }
+                                    ) { Text(tr("加入离线队列（15 分钟）")) }
                                     TextButton(
                                         enabled = !busy,
                                         onClick = {
                                             current.clearOfflineQueuePrompt(target)
                                             revision++
                                         }
-                                    ) { Text("暂不排队") }
+                                    ) { Text(tr("暂不排队")) }
                                 }
                             }
                         }
@@ -1043,7 +1104,7 @@ internal fun HubPanel(
                     if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(allowOfflineQueue, { allowOfflineQueue = it }, enabled = !busy)
-                            Text("节点离线时允许加入可取消队列（最长 15 分钟）", style = MaterialTheme.typography.bodySmall)
+                            Text(tr("节点离线时允许加入可取消队列（最长 15 分钟）"), style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
@@ -1089,7 +1150,7 @@ internal fun HubPanel(
                             current.sync(target)
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
-                            if (current.state.blocked) "需升级，保留待发" else current.nodeNotice ?: "已同步"
+                            if (current.state.blocked) tr("需升级，保留待发") else current.nodeNotice?.let(::tr) ?: tr("已同步")
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
                 }
