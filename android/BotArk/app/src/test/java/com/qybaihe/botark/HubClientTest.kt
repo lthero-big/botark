@@ -63,6 +63,7 @@ class HubClientTest {
                             put("createdAtMs", now)
                             put("lastSeenAtMs", now)
                             put("accessExpiresAtMs", now + 900000)
+                            putJsonArray("scopes") { add("sync:read"); add("sync:write") }
                         }
                     }
                     "conversations/previews" -> putJsonArray("previews") {
