@@ -93,6 +93,7 @@ import {
   fetchHubPromptTemplates,
   fetchWorkspaceContacts,
   AUTH_COOKIE_REFRESH_CAPABILITY,
+  desktopAuthFailure,
   HubClientError,
   isCrossOriginWebEndpoint,
   isOrdinaryWebBrowser,
@@ -2092,11 +2093,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
                 session.authMode === 'user_password' || Boolean(profile.userAuthEnabled)
             })
             if (!refreshed.ok) {
-              throw new HubClientError(
-                refreshed.statusCode ?? 401,
-                refreshed.errorCode,
-                refreshed.errorMessage
-              )
+              throw desktopAuthFailure(refreshed)
             }
             const nextSession: PairedAccountSession = {
               ...session,
