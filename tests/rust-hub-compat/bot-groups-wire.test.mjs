@@ -12,6 +12,11 @@ import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import '../../src/renderer/src/components/chat/_stage4aTestDom'
 
+// The fake DOM replaces `Event`, but Node's own WebSocket only accepts events of the real class. Runs before
+// the imports; reading `WebSocket` loads its event classes while the real one is still in place.
+const NativeEvent = vi.hoisted(() => { void globalThis.WebSocket; return globalThis.Event })
+globalThis.Event = NativeEvent
+
 vi.mock('../../src/renderer/src/components/ui/GrokBotMark', async (load) => ({ ...(await load()), GrokBotMark: () => null }))
 
 const CAPABILITY = 'bot-group-sync-v1'
