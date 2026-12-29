@@ -18,6 +18,8 @@ import {
 // Node pools sockets by origin and TLS options. Keep the per-Hub limit across all callers.
 export const hubHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4, maxCachedSessions: 0 })
 
+export const claimHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 1, maxCachedSessions: 0 })
+
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
 const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
 const MAX_BINARY_RESPONSE_BYTES = 20 * 1024 * 1024
@@ -43,6 +45,7 @@ export interface SecureHubRequestOptions {
   readonly headers?: Record<string, string>
   readonly jsonBody?: Record<string, unknown>
   readonly responseType?: 'json' | 'binary'
+  readonly longPollClaim?: boolean
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
 }
@@ -261,7 +264,7 @@ export async function sendSecureHubJsonRequest(
             method: options.method,
             headers,
             timeout: timeoutMs,
-            agent: hubHttpsAgent,
+            agent: options.longPollClaim ? claimHttpsAgent : hubHttpsAgent,
             // Strict TLS 1.3 and strict certificate validation (fail-closed; never bypassable).
             minVersion: 'TLSv1.3',
             rejectUnauthorized: true
@@ -635,9 +638,11 @@ export async function postCollabJob(
   params: PostExecutionNodeStatusParams,
   action: 'claim' | 'heartbeat' | 'complete',
   jsonBody: Record<string, unknown>,
-  leaseId?: string
+  leaseId?: string,
+  signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
   const nonce = randomBytes(16).toString('hex')
+  const waitMs = action === 'claim' ? Number(jsonBody.waitMs) || 0 : 0
   const suffix = leaseId ? encodeURIComponent(leaseId) + '/' + action : action
   const response = await sendSecureHubJsonRequest({
     endpointUrl: params.endpointUrl,
@@ -654,7 +659,9 @@ export async function postCollabJob(
       'Idempotency-Key': 'relay:' + nonce
     },
     jsonBody,
-    timeoutMs: 8000
+    signal,
+    longPollClaim: waitMs > 0,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS + waitMs
   })
   if (response.statusCode !== 200 || response.body.ok !== true) {
     throw new DesktopHubTransportError('relay_rejected', 'Relay request rejected', response.statusCode)
