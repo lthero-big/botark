@@ -872,6 +872,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         stream = null
         relayJobsByRoom.clear()
         offlinePromptsByRoom.clear()
+        // Signed out from here on, even if signing in again below fails.
+        forgetPromptTemplates()
         save(state.copy(grant = null, user = updatedUser, mustChangePassword = false))
         if (autoRelogin && loginId != null) {
             loginWithPassword(loginId, newPassword, attachments, deviceName)
@@ -1826,15 +1828,17 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val clean = draft.normalized()
         promptDraftProblem(clean)?.let { throw IllegalArgumentException(it) }
         val current = readPrompts(epoch)
+        val latest = current.templates.firstOrNull { it.id == id }
         // An edited starter does not exist on the Hub yet, so it is created like a new template.
-        if (base == null || current.untouched) {
+        if (latest == null && (base == null || current.untouched)) {
             acceptPrompts(epoch, callWithMethod("POST", "prompt-templates", token(), clean.toJson(id)))
             return@withPromptEpoch
         }
-        val latest = current.templates.firstOrNull { it.id == id } ?: throw PromptTemplateConflict(null)
+        if (latest == null) throw PromptTemplateConflict(null)
         // Already saved, for example by an earlier attempt whose response was lost.
         if (latest.toDraft() == clean) return@withPromptEpoch
-        if (latest.toDraft() != base.toDraft()) throw PromptTemplateConflict(latest)
+        // A new template can exist too: its first response was lost, and it may have been edited elsewhere since.
+        if (latest.toDraft() != base?.toDraft()) throw PromptTemplateConflict(latest)
         val saved = try {
             callWithMethod("PATCH", promptPath(id), token(), clean.toJson())
         } catch (e: HubRejected) {

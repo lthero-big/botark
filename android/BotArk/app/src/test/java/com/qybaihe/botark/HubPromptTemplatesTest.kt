@@ -61,7 +61,8 @@ class HubPromptTemplatesTest {
                         putJsonArray("events") {}
                     }
                     path == "conversations/previews" -> putJsonArray("previews") {}
-                    path == "auth/logout" -> Unit
+                    path == "auth/logout" || path == "auth/password/change" -> Unit
+                    path == "auth/login" -> throw IOException()
                     path.startsWith("prompt-templates") -> {
                         put("seeded", profile.accountId in seeded)
                         put("templates", JsonArray(mine.values.toList()))
@@ -212,6 +213,28 @@ class HubPromptTemplatesTest {
         assertEquals(listOf("Mine"), phone.promptLibrary!!.templates.map { it.title })
     }
 
+    @Test fun retryingANewTemplateDoesNotOverwriteAnEditMadeElsewhere() {
+        val phone = client()
+        phone.openPromptEditor(PromptEditor(draft = PromptDraft("Mine", "body")))
+        val editor = phone.promptEditor!!
+        hub.afterWrite = { throw IOException() }
+        assertThrows(IOException::class.java) { phone.savePromptTemplate(editor.id, editor.draft, editor.base) }
+        hub.afterWrite = {}
+        val web = client()
+        web.refreshPromptTemplates()
+        web.savePromptTemplate(editor.id, PromptDraft("Theirs", "body"), web.promptLibrary!!.templates.single())
+        hub.writes.clear()
+
+        val found = conflict { phone.savePromptTemplate(editor.id, editor.draft, editor.base) }
+        assertEquals("Theirs", found.latest!!.title)
+        assertEquals(emptyList<Any>(), hub.writes)
+        assertEquals("Theirs", hub.templates().values.single().string("title"))
+
+        val mine = editor.copy(conflict = found).keepMine()
+        phone.savePromptTemplate(mine.id, mine.draft, mine.base)
+        assertEquals(listOf("Mine"), phone.promptLibrary!!.templates.map { it.title })
+    }
+
     @Test fun aLostAnswerToAnEditIsNotReportedAsAConflict() {
         val phone = client()
         val made = phone.create("A")
@@ -250,6 +273,18 @@ class HubPromptTemplatesTest {
         hub.revoked = true
         assertThrows(Revoked::class.java) { revoked.refreshPromptTemplates() }
         revoked.assertCleared()
+    }
+
+    @Test fun changingThePasswordClearsTemplatesEvenIfSigningInAgainFails() {
+        val phone = client()
+        phone.create("A")
+        phone.openPromptEditor(PromptEditor(draft = PromptDraft("Unsaved", "input")))
+        assertThrows(IOException::class.java) {
+            phone.changePassword("Synthetic-old-1", "Synthetic-new-2", identifierFallback = "user@example.org")
+        }
+        assertNull(phone.state.grant)
+        assertNull(phone.promptLibrary)
+        assertNull(phone.promptEditor)
     }
 
     @Test fun anAnswerThatArrivesAfterASwitchIsDropped() {
