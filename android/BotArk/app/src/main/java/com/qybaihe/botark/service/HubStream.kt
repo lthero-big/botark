@@ -17,8 +17,14 @@ internal class HubStream(
     private val device: String,
     private val room: String?,
     private val notify: (StreamSignal) -> Unit,
-    private val onRelayJobUpdate: (RelayJobSnapshot) -> Unit = {}
+    private val onRelayJobUpdate: (RelayJobSnapshot) -> Unit
 ) : WebSocketListener(), AutoCloseable {
+    constructor(
+        profile: HubProfile,
+        device: String,
+        room: String?,
+        notify: (StreamSignal) -> Unit
+    ) : this(profile, device, room, notify, {})
     private val ended = AtomicBoolean()
     // A connection-local replay window. After reconnect the durable run ledger
     // remains authoritative and a fresh snapshot precedes the subscription.
