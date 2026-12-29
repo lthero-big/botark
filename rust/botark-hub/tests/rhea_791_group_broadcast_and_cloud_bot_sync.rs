@@ -3,30 +3,155 @@
 //!    immediately after durable persistence to unsubscribed active participants on the same
 //!    account, while preserving cross-account / cross-tenant / non-member / revoked-device
 //!    isolation, idempotency dedup, and `inbox` + `dm|group` surface scoping.
-//! 2. Group creation enforces fail-closed human participant account resolution (omitted or
-//!    spoofed `accountId`) and the same `authorize_bot_target_locked` + `owner_only` gate
-//!    as `add_participant`.
-//! 3. `cloud_bot` rename and avatar edits via `PATCH /api/hub/v1/directory/bots/{routeKey}`
-//!    sync back to the backing vault connector record so subsequent connector connectivity
-//!    tests and config saves never revert them, and stale config saves hit `409 VERSION_CONFLICT`.
+//! 2. Unified server-authoritative participant identity validation across both group creation
+//!    and `add_participant` (both orders): rejects `kind` conflicts against server identities,
+//!    blocks any cross-account or unproven member alongside an `owner_only` bot, enforces
+//!    `authorize_bot_target_locked`, and verifies unauthorized peers receive zero WS frames.
+//! 3. `cloud_bot` rename, avatar, role & group edits via `PATCH /api/hub/v1/directory/bots/{routeKey}`
+//!    sync back to the backing vault connector record so immediate stale config saves hit
+//!    `409 VERSION_CONFLICT` and subsequent connector tests / config saves never revert them.
+//! 4. Staged atomic double-write & compensating rollback on Vault and EventLog save failures
+//!    (zero memory drift, zero phantom WS broadcast, restart consistency, and clean retry).
+//! 5. Group creation persistence failure rollback (EventLog & SecurityState) so idempotent
+//!    retry succeeds cleanly and broadcasts `conversation.created` without missing frames.
 
 use axum::extract::Json;
 use axum::routing::get;
 use axum::Router;
 use botark_hub::crypto::{generate_master_key_base64url, now_ms, random_hex};
 use botark_hub::delegation::DelegationEngine;
+use botark_hub::error::{HubError, HubResult};
 use botark_hub::hub_state::{HubConfig, HubEngine};
+use botark_hub::models::{
+    ContentSlotsSnapshot, EventLogSnapshot, SecurityStateSnapshot, UserAuthStateSnapshot,
+    VaultSnapshotFile,
+};
 use botark_hub::server::{build_router, AppState};
-use botark_hub::storage::{EncryptedFileStorageBackend, InMemoryStorageBackend};
+use botark_hub::storage::{EncryptedFileStorageBackend, InMemoryStorageBackend, StorageBackend};
 use futures_util::{SinkExt, StreamExt};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+
+struct FaultyStorageBackend {
+    inner: InMemoryStorageBackend,
+    fail_next_vault_save: AtomicBool,
+    fail_next_event_log_save: AtomicBool,
+    fail_next_security_save: AtomicBool,
+    arm_security_fail_after_event_log_save: AtomicBool,
+    vault_save_count: AtomicUsize,
+    event_log_save_count: AtomicUsize,
+}
+
+impl FaultyStorageBackend {
+    fn new() -> Self {
+        Self {
+            inner: InMemoryStorageBackend::new(),
+            fail_next_vault_save: AtomicBool::new(false),
+            fail_next_event_log_save: AtomicBool::new(false),
+            fail_next_security_save: AtomicBool::new(false),
+            arm_security_fail_after_event_log_save: AtomicBool::new(false),
+            vault_save_count: AtomicUsize::new(0),
+            event_log_save_count: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl StorageBackend for FaultyStorageBackend {
+    fn backend_name(&self) -> &'static str {
+        "faulty-in-memory"
+    }
+
+    fn load_event_log(&self) -> HubResult<Option<EventLogSnapshot>> {
+        self.inner.load_event_log()
+    }
+
+    fn save_event_log(&self, snapshot: &EventLogSnapshot) -> HubResult<()> {
+        if self.fail_next_event_log_save.swap(false, Ordering::SeqCst) {
+            return Err(HubError::internal("injected save_event_log failure"));
+        }
+        self.inner.save_event_log(snapshot)?;
+        self.event_log_save_count.fetch_add(1, Ordering::SeqCst);
+        if self
+            .arm_security_fail_after_event_log_save
+            .swap(false, Ordering::SeqCst)
+        {
+            self.fail_next_security_save.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn load_content_slots(&self) -> HubResult<Option<ContentSlotsSnapshot>> {
+        self.inner.load_content_slots()
+    }
+
+    fn save_content_slots(&self, snapshot: &ContentSlotsSnapshot) -> HubResult<()> {
+        self.inner.save_content_slots(snapshot)
+    }
+
+    fn load_security_state(&self) -> HubResult<Option<SecurityStateSnapshot>> {
+        self.inner.load_security_state()
+    }
+
+    fn save_security_state(&self, snapshot: &SecurityStateSnapshot) -> HubResult<()> {
+        if self.fail_next_security_save.swap(false, Ordering::SeqCst) {
+            return Err(HubError::internal("injected save_security_state failure"));
+        }
+        self.inner.save_security_state(snapshot)
+    }
+
+    fn load_users_state(&self) -> HubResult<Option<UserAuthStateSnapshot>> {
+        self.inner.load_users_state()
+    }
+
+    fn save_users_state(&self, snapshot: &UserAuthStateSnapshot) -> HubResult<()> {
+        self.inner.save_users_state(snapshot)
+    }
+
+    fn load_connectors_vault(&self) -> HubResult<Option<VaultSnapshotFile>> {
+        self.inner.load_connectors_vault()
+    }
+
+    fn save_connectors_vault(&self, snapshot: &VaultSnapshotFile) -> HubResult<()> {
+        if self.fail_next_vault_save.swap(false, Ordering::SeqCst) {
+            return Err(HubError::internal("injected save_connectors_vault failure"));
+        }
+        self.inner.save_connectors_vault(snapshot)?;
+        self.vault_save_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn put_attachment_blob(&self, attachment_id: &str, aad: &str, bytes: &[u8]) -> HubResult<()> {
+        self.inner.put_attachment_blob(attachment_id, aad, bytes)
+    }
+
+    fn get_attachment_blob(&self, attachment_id: &str, aad: &str) -> HubResult<Option<Vec<u8>>> {
+        self.inner.get_attachment_blob(attachment_id, aad)
+    }
+
+    fn delete_attachment_blob(&self, attachment_id: &str) -> HubResult<()> {
+        self.inner.delete_attachment_blob(attachment_id)
+    }
+
+    fn list_attachment_blob_ids(&self) -> HubResult<Vec<String>> {
+        self.inner.list_attachment_blob_ids()
+    }
+
+    fn export_attachment_envelope(&self, attachment_id: &str) -> HubResult<Option<String>> {
+        self.inner.export_attachment_envelope(attachment_id)
+    }
+
+    fn import_attachment_envelope(&self, attachment_id: &str, envelope_json: &str) -> HubResult<()> {
+        self.inner
+            .import_attachment_envelope(attachment_id, envelope_json)
+    }
+}
 
 fn replay_headers() -> Vec<(&'static str, String)> {
     vec![
@@ -71,20 +196,33 @@ async fn post_json(
     (status, json)
 }
 
-async fn patch_json(
+async fn patch_json_with_caps(
     client: &reqwest::Client,
     url: &str,
     token: &str,
+    caps: Option<&str>,
     body: Value,
 ) -> (u16, Value) {
     let mut req = client.patch(url).bearer_auth(token);
     for (k, v) in replay_headers() {
         req = req.header(k, v);
     }
+    if let Some(c) = caps {
+        req = req.header("X-Hub-Capabilities", c);
+    }
     let resp = req.json(&body).send().await.unwrap();
     let status = resp.status().as_u16();
     let json = resp.json::<Value>().await.unwrap_or(Value::Null);
     (status, json)
+}
+
+async fn patch_json(
+    client: &reqwest::Client,
+    url: &str,
+    token: &str,
+    body: Value,
+) -> (u16, Value) {
+    patch_json_with_caps(client, url, token, None, body).await
 }
 
 async fn delete_json(client: &reqwest::Client, url: &str, token: &str) -> (u16, Value) {
@@ -163,6 +301,26 @@ async fn open_ws(
     let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
     assert_eq!(next_json_frame(&mut ws).await["type"], "ws.ready");
     ws
+}
+
+async fn assert_ws_barrier_clean(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    context: &str,
+) {
+    ws.send(Message::Text(
+        json!({ "type": "config.sync", "afterConfigSeq": 999_999 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let barrier = next_json_frame(ws).await;
+    assert_eq!(
+        barrier["type"], "config.synced",
+        "{context}: unexpected extra WS frame before barrier: {barrier}"
+    );
 }
 
 async fn spawn_gemini_models_stub() -> (String, tokio::task::JoinHandle<()>) {
@@ -323,6 +481,17 @@ async fn group_creation_broadcasts_immediately_with_isolation_idempotency_and_su
     assert_eq!(rev_st, 200, "device revoke failed: {rev_body}");
     let rev_frame = next_json_frame(&mut ws_revoked).await;
     assert_eq!(rev_frame["type"], "session.revoked");
+    // Verify revoked socket actually closes (Close frame or stream end, never text)
+    let closed_signal = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        ws_revoked.next(),
+    )
+    .await
+    .expect("revoked socket did not close promptly");
+    match closed_signal {
+        None | Some(Ok(Message::Close(_))) | Some(Err(_)) => {}
+        Some(Ok(other)) => panic!("expected revoked WS close, got {:?}", other),
+    }
 
     // 1. Mac creates a group chat -> unsubscribed Web & Mac immediately receive `conversation.created`
     let group_payload = json!({
@@ -402,60 +571,15 @@ async fn group_creation_broadcasts_immediately_with_isolation_idempotency_and_su
     .await;
     assert_eq!(st_thread, 201, "thread create failed: {thread_res}");
 
-    // Barrier on Web WS: next frame MUST be `config.synced` (no dup group, no delegation, no thread!)
-    ws_web
-        .send(Message::Text(
-            json!({ "type": "config.sync", "afterConfigSeq": 999_999 })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    let web_barrier = next_json_frame(&mut ws_web).await;
-    assert_eq!(
-        web_barrier["type"], "config.synced",
-        "unexpected extra WS frame on web: {web_barrier}"
-    );
-
-    // 4. Cross-account (non-member) & cross-tenant isolation: ZERO frames received
-    ws_peer
-        .send(Message::Text(
-            json!({ "type": "config.sync", "afterConfigSeq": 999_999 })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(next_json_frame(&mut ws_peer).await["type"], "config.synced");
-
-    ws_tenant
-        .send(Message::Text(
-            json!({ "type": "config.sync", "afterConfigSeq": 999_999 })
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(
-        next_json_frame(&mut ws_tenant).await["type"],
-        "config.synced"
-    );
-
-    // Revoked device socket must be closed / never deliver `conversation.created`
-    let revoked_next = tokio::time::timeout(
-        std::time::Duration::from_millis(300),
-        ws_revoked.next(),
-    )
-    .await;
-    if let Ok(Some(Ok(Message::Text(txt)))) = revoked_next {
-        panic!("revoked device must never receive conversation.created: {txt}");
-    }
+    assert_ws_barrier_clean(&mut ws_web, "web after dup/delegation/thread").await;
+    assert_ws_barrier_clean(&mut ws_peer, "peer cross-account isolation").await;
+    assert_ws_barrier_clean(&mut ws_tenant, "other-tenant isolation").await;
 
     server_handle.abort();
 }
 
 #[tokio::test]
-async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
+async fn group_creation_and_add_participant_enforce_server_identity_and_owner_only_acl() {
     let hub_id = "hub-rhea791-acl";
     let (stub_url, stub_handle) = spawn_gemini_models_stub().await;
     let storage = Arc::new(InMemoryStorageBackend::new());
@@ -475,6 +599,17 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
         Some("acct_acl_owner"),
         Some("usr_acl_owner"),
         Some("admin"),
+    )
+    .unwrap();
+    // Second human user belonging to the SAME account (`acct_acl_owner`)
+    hub.create_user(
+        "acl_owner_co",
+        "SynthPass!791AclCo",
+        Some("ACL Owner Co"),
+        Some("default"),
+        Some("acct_acl_owner"),
+        Some("usr_acl_owner_co"),
+        Some("user"),
     )
     .unwrap();
     hub.create_user(
@@ -506,6 +641,7 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{}", addr);
+    let ws_base = format!("ws://{}", addr);
     let api = format!("{}/api/hub/v1", base);
     let server_handle = tokio::spawn(async move {
         let _ = axum::serve(
@@ -628,7 +764,6 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     let disabled_rk = disabled_bot["routeKey"].as_str().unwrap().to_string();
     let disabled_route = disabled_bot["route"].clone();
 
-    // Disable/revoke second bot
     let (st_rev, rev_bot_res) = delete_json(
         &client,
         &format!("{}/directory/bots/{}", api, encode_route_key(&disabled_rk)),
@@ -637,7 +772,7 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     .await;
     assert_eq!(st_rev, 200, "{rev_bot_res}");
 
-    // Isolated account enrolls a cloud bot (visibilityScope = None, belongs to acct_acl_iso)
+    // Isolated account enrolls a cloud bot
     let (st_iso, iso_conn) = post_json(
         &client,
         &format!("{}/connectors", api),
@@ -660,7 +795,11 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     });
     let iso_rk = format!("{}::gemini::acct_acl_iso::iso-cloud-gem-791", hub_id);
 
-    // Neg 1: Cross-account human OMITTING `accountId` + owner_only bot -> MUST fail closed 403 ISOLATED_ACCOUNT_DENIED
+    // Open peer's unsubscribed WS BEFORE all negative attempts to assert zero unauthorized WS frames
+    let mut ws_peer = open_ws(&client, &base, &ws_base, &peer_tok).await;
+
+    // --- Order A: At group creation (`POST /conversations`) ---
+    // Neg 1: Cross-account human OMITTING `accountId` + owner_only bot -> 403 ISOLATED_ACCOUNT_DENIED
     let (st1, err1) = post_json(
         &client,
         &format!("{}/conversations", api),
@@ -678,7 +817,7 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     assert_eq!(st1, 403, "missing accountId must be blocked: {err1}");
     assert_eq!(err1["code"], "ISOLATED_ACCOUNT_DENIED");
 
-    // Neg 2: Cross-account human with SPOOFED caller `accountId` + owner_only bot -> MUST fail closed 403 ISOLATED_ACCOUNT_DENIED
+    // Neg 2: Cross-account human with SPOOFED caller `accountId` + owner_only bot -> 403 ISOLATED_ACCOUNT_DENIED
     let (st2, err2) = post_json(
         &client,
         &format!("{}/conversations", api),
@@ -696,7 +835,60 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     assert_eq!(st2, 403, "spoofed accountId must be blocked: {err2}");
     assert_eq!(err2["code"], "ISOLATED_ACCOUNT_DENIED");
 
-    // Neg 3: Unknown external human omitting `accountId` + owner_only bot -> MUST fail closed 403 ISOLATED_ACCOUNT_DENIED
+    // Neg 3: Kind conflict — real human user disguised as `kind: "bot"` -> 400 INVALID_INPUT
+    let (st_kc1, err_kc1) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Disguised Human As Bot",
+            "participants": [
+                { "participantId": "usr_acl_peer", "kind": "bot", "role": "member", "displayName": "Peer Disguised" },
+                { "participantId": owner_only_rk, "kind": "bot", "role": "bot", "displayName": "Private Local Bot", "route": owner_only_route }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_kc1, 400, "human disguised as bot must be rejected: {err_kc1}");
+    assert_eq!(err_kc1["code"], "INVALID_INPUT");
+
+    // Neg 4: Arbitrary `kind` ("guest") -> 400 INVALID_INPUT
+    let (st_kc2, err_kc2) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Arbitrary Kind Guest",
+            "participants": [
+                { "participantId": "usr_acl_peer", "kind": "guest", "role": "member", "displayName": "Peer Guest" },
+                { "participantId": owner_only_rk, "kind": "bot", "role": "bot", "displayName": "Private Local Bot", "route": owner_only_route }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_kc2, 400, "arbitrary participant kind must be rejected: {err_kc2}");
+    assert_eq!(err_kc2["code"], "INVALID_INPUT");
+
+    // Neg 5: Real bot disguised as `kind: "human"` -> 400 INVALID_INPUT
+    let (st_kc3, err_kc3) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Disguised Bot As Human",
+            "participants": [
+                { "participantId": owner_only_rk, "kind": "human", "role": "member", "displayName": "Bot Disguised" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_kc3, 400, "bot disguised as human must be rejected: {err_kc3}");
+    assert_eq!(err_kc3["code"], "INVALID_INPUT");
+
+    // Neg 6: Unknown stranger omitting `accountId` + owner_only bot -> 403 ISOLATED_ACCOUNT_DENIED
     let (st3, err3) = post_json(
         &client,
         &format!("{}/conversations", api),
@@ -714,7 +906,25 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     assert_eq!(st3, 403, "unknown human must fail closed: {err3}");
     assert_eq!(err3["code"], "ISOLATED_ACCOUNT_DENIED");
 
-    // Neg 4: Disabled/revoked bot -> MUST fail closed 403 COLLAB_PERMISSION_REVOKED
+    // Neg 7: Unregistered synthetic `kind: "bot"` (unproven identity) + owner_only bot -> 403 ISOLATED_ACCOUNT_DENIED
+    let (st_unreg, err_unreg) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Unproven Bot With OwnerOnly",
+            "participants": [
+                { "participantId": "unregistered_bot_999", "kind": "bot", "role": "bot", "displayName": "Unproven" },
+                { "participantId": owner_only_rk, "kind": "bot", "role": "bot", "displayName": "Private Local Bot", "route": owner_only_route }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_unreg, 403, "unproven bot with owner_only must fail closed: {err_unreg}");
+    assert_eq!(err_unreg["code"], "ISOLATED_ACCOUNT_DENIED");
+
+    // Neg 8: Disabled/revoked bot -> 403 COLLAB_PERMISSION_REVOKED
     let (st4, err4) = post_json(
         &client,
         &format!("{}/conversations", api),
@@ -731,7 +941,7 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     assert_eq!(st4, 403, "disabled bot must be blocked: {err4}");
     assert_eq!(err4["code"], "COLLAB_PERMISSION_REVOKED");
 
-    // Neg 5: Unauthorized cross-account cloud bot (isolated account) -> MUST fail closed 403 ISOLATED_ACCOUNT_DENIED
+    // Neg 9: Unauthorized cross-account cloud bot (isolated account) -> 403 ISOLATED_ACCOUNT_DENIED
     let (st5, err5) = post_json(
         &client,
         &format!("{}/conversations", api),
@@ -748,29 +958,114 @@ async fn group_creation_enforces_fail_closed_human_and_bot_participant_acl() {
     assert_eq!(st5, 403, "isolated account bot must be blocked: {err5}");
     assert_eq!(err5["code"], "ISOLATED_ACCOUNT_DENIED");
 
-    // Positive: Owner's own personal group (caller human omitting accountId + own owner_only bot) -> 201
+    // Positive 1: Owner + same-account second human (`usr_acl_owner_co`, omitting accountId) + owner_only bot -> 201
     let (st_ok, ok_res) = post_json(
         &client,
         &format!("{}/conversations", api),
         &owner_tok,
         json!({
             "kind": "group",
-            "title": "Owner Personal Group With OwnerOnly Bot",
+            "title": "Owner Account Personal Group",
             "participants": [
                 { "participantId": "usr_acl_owner", "kind": "human", "role": "owner", "displayName": "ACL Owner" },
+                { "participantId": "usr_acl_owner_co", "kind": "human", "role": "member", "displayName": "ACL Owner Co" },
                 { "participantId": owner_only_rk, "kind": "bot", "role": "bot", "displayName": "Private Local Bot", "route": owner_only_route }
             ]
         }),
     )
     .await;
-    assert_eq!(st_ok, 201, "owner personal group must succeed: {ok_res}");
+    assert_eq!(st_ok, 201, "same-account group with owner_only bot must succeed: {ok_res}");
+    let personal_grp_id = ok_res["data"]["conversationId"].as_str().unwrap().to_string();
+
+    // --- Order B1: Group with owner_only bot exists -> `add_participant` MUST reject cross-account / kind-conflict / unproven ---
+    let (st_add1, err_add1) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, personal_grp_id),
+        &owner_tok,
+        json!({ "participantId": "usr_acl_peer", "kind": "human", "role": "member", "displayName": "Peer" }),
+    )
+    .await;
+    assert_eq!(st_add1, 403, "add_participant omitting accountId must fail: {err_add1}");
+    assert_eq!(err_add1["code"], "ISOLATED_ACCOUNT_DENIED");
+
+    let (st_add2, err_add2) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, personal_grp_id),
+        &owner_tok,
+        json!({ "participantId": "usr_acl_peer", "kind": "human", "role": "member", "accountId": "acct_acl_owner", "displayName": "Peer Spoof" }),
+    )
+    .await;
+    assert_eq!(st_add2, 403, "add_participant spoofed accountId must fail: {err_add2}");
+    assert_eq!(err_add2["code"], "ISOLATED_ACCOUNT_DENIED");
+
+    let (st_add3, err_add3) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, personal_grp_id),
+        &owner_tok,
+        json!({ "participantId": "usr_acl_peer", "kind": "bot", "role": "bot", "displayName": "Peer As Bot" }),
+    )
+    .await;
+    assert_eq!(st_add3, 400, "add_participant kind conflict must fail 400: {err_add3}");
+    assert_eq!(err_add3["code"], "INVALID_INPUT");
+
+    let (st_add4, err_add4) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, personal_grp_id),
+        &owner_tok,
+        json!({ "participantId": "unregistered_bot_add", "kind": "bot", "role": "bot", "displayName": "Unproven Bot" }),
+    )
+    .await;
+    assert_eq!(st_add4, 403, "add_participant unproven bot into owner_only group must fail: {err_add4}");
+    assert_eq!(err_add4["code"], "ISOLATED_ACCOUNT_DENIED");
+
+    // Unauthorized peer WS MUST have received ZERO frames across all rejected creations, personal group, and rejected adds!
+    assert_ws_barrier_clean(&mut ws_peer, "peer WS after all owner_only ACL rejections").await;
+
+    // --- Order B2: Shared group with `usr_acl_peer` (omitting `accountId`) created first -> adding `owner_only` bot later MUST fail 403 ---
+    let (st_sh, sh_res) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Shared Group Without OwnerOnly",
+            "participants": [
+                { "participantId": "usr_acl_peer", "kind": "human", "role": "member", "displayName": "Peer" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_sh, 201, "shared group without owner_only bot must succeed: {sh_res}");
+    let shared_grp_id = sh_res["data"]["conversationId"].as_str().unwrap().to_string();
+    // Peer IS an active shared-workspace member here, so peer receives this legitimate `conversation.created`
+    let peer_legit = next_json_frame(&mut ws_peer).await;
+    assert_eq!(peer_legit["conversationId"], shared_grp_id);
+    assert_eq!(peer_legit["event"]["type"], "conversation.created");
+
+    let (st_add_bot, err_add_bot) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, shared_grp_id),
+        &owner_tok,
+        json!({
+            "participantId": owner_only_rk,
+            "kind": "bot",
+            "role": "bot",
+            "displayName": "Private Local Bot",
+            "route": owner_only_route
+        }),
+    )
+    .await;
+    assert_eq!(st_add_bot, 403, "adding owner_only bot to group with peer (omitted accountId) must fail: {err_add_bot}");
+    assert_eq!(err_add_bot["code"], "ISOLATED_ACCOUNT_DENIED");
+    // Peer MUST receive ZERO frames from the rejected add_participant
+    assert_ws_barrier_clean(&mut ws_peer, "peer WS after rejected owner_only add_participant").await;
 
     server_handle.abort();
     stub_handle.abort();
 }
 
 #[tokio::test]
-async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config_update() {
+async fn cloud_bot_directory_rename_avatar_role_group_survive_connector_test_and_config_update() {
     let dir = std::env::temp_dir().join(format!("botark-r791-cloud-sync-{}", random_hex(6)));
     fs::create_dir_all(&dir).unwrap();
     let master = generate_master_key_base64url();
@@ -829,7 +1124,18 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
         .unwrap()
         .to_string();
 
-    // 1. Enroll cloud Gemini connector with initial name + preset avatar
+    // Create a Hub bot group so we also verify `groupId` sync across directory & vault
+    let (st_grp, grp_res) = post_json(
+        &client,
+        &format!("{}/bot-groups", api),
+        &tok,
+        json!({ "name": "Cloud Squad" }),
+    )
+    .await;
+    assert_eq!(st_grp, 201, "create bot group failed: {grp_res}");
+    let target_group_id = grp_res["group"]["groupId"].as_str().unwrap().to_string();
+
+    // 1. Enroll cloud Gemini connector with initial name, avatar, and role
     let (st_enr, enrolled) = post_json(
         &client,
         &format!("{}/connectors", api),
@@ -842,6 +1148,7 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
             "config": {
                 "baseUrl": stub_url,
                 "model": "gemini-2.5-flash",
+                "role": "assistant",
                 "avatar": { "kind": "preset", "value": "hex", "color": "blue" }
             }
         }),
@@ -855,14 +1162,17 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     let initial_cv = enrolled["connector"]["configVersion"].as_u64().unwrap();
     let route_key = format!("{}::gemini::acct_cloud_791::cloud-gem-791", hub_id);
 
-    // 2. Rename & change avatar via `PATCH /directory/bots/{routeKey}` (same path Android M2 uses)
-    let (st_patch, patch_res) = patch_json(
+    // 2. Rename + change avatar + role + group via `PATCH /directory/bots/{routeKey}`
+    let (st_patch, patch_res) = patch_json_with_caps(
         &client,
         &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
         &tok,
+        Some("bot-group-sync-v1"),
         json!({
             "displayName": "Directory Renamed Cloud",
             "avatar": { "kind": "preset", "value": "star", "color": "mint" },
+            "role": "reviewer",
+            "groupId": target_group_id,
             "userEdit": true,
             "expectedConfigVersion": initial_cv
         }),
@@ -872,7 +1182,7 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     let renamed_cv = patch_res["bot"]["configVersion"].as_u64().unwrap();
     assert!(renamed_cv > initial_cv);
 
-    // Immediately verify BOTH `/directory/bots` and `/connectors` reflect the unified name, avatar & configVersion
+    // Immediately verify BOTH `/directory/bots` and `/connectors` reflect all 4 unified fields & configVersion
     let (st_conns1, conns1) = get_json(&client, &format!("{}/connectors", api), &tok).await;
     assert_eq!(st_conns1, 200);
     let c1 = conns1["connectors"]
@@ -884,9 +1194,28 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     assert_eq!(c1["alias"], "Directory Renamed Cloud");
     assert_eq!(c1["config"]["avatar"]["value"], "star");
     assert_eq!(c1["config"]["avatar"]["color"], "mint");
+    assert_eq!(c1["config"]["role"], "reviewer");
+    assert_eq!(c1["config"]["groupId"], target_group_id);
     assert_eq!(c1["configVersion"].as_u64().unwrap(), renamed_cv);
 
-    // 3. Run live connectivity test (`POST /connectors/{id}/test`) -> MUST NOT revert directory name or avatar
+    // 3. IMMEDIATELY AFTER directory rename (BEFORE any connector test), stale config save MUST hit 409 VERSION_CONFLICT
+    let (st_stale, stale_err) = patch_json(
+        &client,
+        &format!("{}/connectors/{}/config", api, conn_id),
+        &tok,
+        json!({
+            "expectedConfigVersion": initial_cv,
+            "config": { "model": "gemini-2.5-pro" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_stale, 409,
+        "stale connector config save right after directory rename must conflict: {stale_err}"
+    );
+    assert_eq!(stale_err["code"], "VERSION_CONFLICT");
+
+    // 4. Run live connectivity test (`POST /connectors/{id}/test`) -> MUST NOT revert any synced metadata
     let (st_test, test_res) = post_json(
         &client,
         &format!("{}/connectors/{}/test", api, conn_id),
@@ -908,6 +1237,8 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     assert_eq!(b_after_test["displayName"], "Directory Renamed Cloud");
     assert_eq!(b_after_test["avatar"]["value"], "star");
     assert_eq!(b_after_test["avatar"]["color"], "mint");
+    assert_eq!(b_after_test["role"], "reviewer");
+    assert_eq!(b_after_test["groupId"], target_group_id);
 
     let (_, conns_after_test) = get_json(&client, &format!("{}/connectors", api), &tok).await;
     let c_after_test = conns_after_test["connectors"]
@@ -919,23 +1250,11 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     assert_eq!(c_after_test["alias"], "Directory Renamed Cloud");
     assert_eq!(c_after_test["config"]["avatar"]["value"], "star");
     assert_eq!(c_after_test["config"]["avatar"]["color"], "mint");
+    assert_eq!(c_after_test["config"]["role"], "reviewer");
+    assert_eq!(c_after_test["config"]["groupId"], target_group_id);
     let after_test_cv = c_after_test["configVersion"].as_u64().unwrap();
 
-    // 4. Stale connector config save using pre-rename `initial_cv` MUST fail with 409 VERSION_CONFLICT
-    let (st_stale, stale_err) = patch_json(
-        &client,
-        &format!("{}/connectors/{}/config", api, conn_id),
-        &tok,
-        json!({
-            "expectedConfigVersion": initial_cv,
-            "config": { "model": "gemini-2.5-pro" }
-        }),
-    )
-    .await;
-    assert_eq!(st_stale, 409, "stale config save must conflict: {stale_err}");
-    assert_eq!(stale_err["code"], "VERSION_CONFLICT");
-
-    // 5. Up-to-date connector config save (model only, no alias/avatar) preserves directory rename & avatar
+    // 5. Up-to-date connector config save (model only) preserves name, avatar, role, and groupId
     let (st_cfg, cfg_res) = patch_json(
         &client,
         &format!("{}/connectors/{}/config", api, conn_id),
@@ -958,6 +1277,8 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     assert_eq!(b_after_cfg["displayName"], "Directory Renamed Cloud");
     assert_eq!(b_after_cfg["avatar"]["value"], "star");
     assert_eq!(b_after_cfg["avatar"]["color"], "mint");
+    assert_eq!(b_after_cfg["role"], "reviewer");
+    assert_eq!(b_after_cfg["groupId"], target_group_id);
 
     let (_, conns_after_cfg) = get_json(&client, &format!("{}/connectors", api), &tok).await;
     let c_after_cfg = conns_after_cfg["connectors"]
@@ -970,8 +1291,388 @@ async fn cloud_bot_directory_rename_and_avatar_survive_connector_test_and_config
     assert_eq!(c_after_cfg["config"]["model"], "gemini-2.5-pro");
     assert_eq!(c_after_cfg["config"]["avatar"]["value"], "star");
     assert_eq!(c_after_cfg["config"]["avatar"]["color"], "mint");
+    assert_eq!(c_after_cfg["config"]["role"], "reviewer");
+    assert_eq!(c_after_cfg["config"]["groupId"], target_group_id);
 
     server_handle.abort();
     stub_handle.abort();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_restart_and_retry() {
+    let (stub_url, stub_handle) = spawn_gemini_models_stub().await;
+    let master = generate_master_key_base64url();
+    let hub_id = "hub-rhea791-atomic-dw";
+    let backing_store = Arc::new(FaultyStorageBackend::new());
+    let base_cfg = HubConfig {
+        hub_id: hub_id.into(),
+        bootstrap_token: "bootstrap-r791-dw-123456".into(),
+        master_key_base64url: master,
+        allow_loopback_connectors: true,
+        ..HubConfig::default()
+    };
+    let hub = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store)).unwrap();
+    hub.create_user(
+        "dw_owner_791",
+        "SynthPass!791Dw",
+        Some("DW Owner"),
+        Some("default"),
+        Some("acct_dw_791"),
+        Some("usr_dw_791"),
+        Some("admin"),
+    )
+    .unwrap();
+
+    let state = AppState {
+        hub: Arc::clone(&hub),
+        delegation: DelegationEngine::new(),
+    };
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let ws_base = format!("ws://{}", addr);
+    let api = format!("{}/api/hub/v1", base);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let tok = login_device(
+        &client,
+        &base,
+        "dw_owner_791",
+        "SynthPass!791Dw",
+        None,
+        "DW Web",
+        "web",
+    )
+    .await["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Enroll cloud bot
+    let (st_enr, enrolled) = post_json(
+        &client,
+        &format!("{}/connectors", api),
+        &tok,
+        json!({
+            "providerId": "gemini",
+            "displayName": "Stable Original",
+            "botId": "cloud-dw-791",
+            "secret": { "apiKey": "AIzaSySynthAtomicDw791123456" },
+            "config": {
+                "baseUrl": stub_url,
+                "model": "gemini-2.5-flash",
+                "avatar": { "kind": "preset", "value": "hex", "color": "blue" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st_enr, 201, "enroll failed: {enrolled}");
+    let conn_id = enrolled["connector"]["connectorId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let initial_cv = enrolled["connector"]["configVersion"].as_u64().unwrap();
+    let route_key = format!("{}::gemini::acct_dw_791::cloud-dw-791", hub_id);
+
+    let mut ws_web = open_ws(&client, &base, &ws_base, &tok).await;
+
+    let patch_body = json!({
+        "displayName": "Should Rollback",
+        "avatar": { "kind": "preset", "value": "star", "color": "mint" },
+        "role": "auditor",
+        "userEdit": true,
+        "expectedConfigVersion": initial_cv
+    });
+
+    // Case A: First write (`save_connectors_vault`) fails -> 500, zero memory mutation, zero WS broadcast, restart clean
+    backing_store
+        .fail_next_vault_save
+        .store(true, Ordering::SeqCst);
+    let (st_fail1, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
+        &tok,
+        patch_body.clone(),
+    )
+    .await;
+    assert_eq!(st_fail1, 500, "vault write failure must return 500");
+    assert_ws_barrier_clean(&mut ws_web, "WS must stay silent on vault persist failure").await;
+
+    let (_, bots_a) = get_json(&client, &format!("{}/directory/bots", api), &tok).await;
+    let b_a = bots_a["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["routeKey"] == route_key)
+        .unwrap();
+    assert_eq!(b_a["displayName"], "Stable Original");
+    assert_eq!(b_a["avatar"]["value"], "hex");
+    assert_eq!(b_a["configVersion"].as_u64().unwrap(), initial_cv);
+
+    let (_, conns_a) = get_json(&client, &format!("{}/connectors", api), &tok).await;
+    let c_a = conns_a["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["connectorId"] == conn_id)
+        .unwrap();
+    assert_eq!(c_a["alias"], "Stable Original");
+    assert_eq!(c_a["configVersion"].as_u64().unwrap(), initial_cv);
+
+    // Case B: First write (`save_connectors_vault`) succeeds, SECOND write (`save_event_log`) fails ->
+    // 500, memory rolled back, compensating vault rollback on storage, zero WS broadcast, restart consistent!
+    let vault_saves_before_b = backing_store.vault_save_count.load(Ordering::SeqCst);
+    backing_store
+        .fail_next_event_log_save
+        .store(true, Ordering::SeqCst);
+    let (st_fail2, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
+        &tok,
+        patch_body.clone(),
+    )
+    .await;
+    assert_eq!(st_fail2, 500, "event_log write failure must return 500");
+    assert_eq!(
+        backing_store.vault_save_count.load(Ordering::SeqCst),
+        vault_saves_before_b + 2,
+        "expected 1 forward vault save + 1 compensating rollback vault save"
+    );
+    assert_ws_barrier_clean(
+        &mut ws_web,
+        "WS must stay silent on event_log persist failure",
+    )
+    .await;
+
+    let (_, bots_b) = get_json(&client, &format!("{}/directory/bots", api), &tok).await;
+    let b_b = bots_b["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["routeKey"] == route_key)
+        .unwrap();
+    assert_eq!(b_b["displayName"], "Stable Original");
+    assert_eq!(b_b["configVersion"].as_u64().unwrap(), initial_cv);
+
+    let (_, conns_b) = get_json(&client, &format!("{}/connectors", api), &tok).await;
+    let c_b = conns_b["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["connectorId"] == conn_id)
+        .unwrap();
+    assert_eq!(c_b["alias"], "Stable Original");
+    assert_eq!(c_b["configVersion"].as_u64().unwrap(), initial_cv);
+
+    // Restart simulation after Case B: reloaded Hub from backing_store MUST show pre-change state on BOTH vault & directory
+    {
+        let restarted = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store)).unwrap();
+        let inner = restarted.inner.read().unwrap();
+        let rec = inner.vault.records.get(&conn_id).unwrap();
+        assert_eq!(rec.alias, "Stable Original");
+        assert_eq!(rec.config.avatar.as_ref().unwrap().value, "hex");
+        assert_eq!(rec.config_version, initial_cv);
+        let dir_bot = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.route_key == route_key)
+            .unwrap();
+        assert_eq!(dir_bot.display_name, "Stable Original");
+        assert_eq!(dir_bot.config_version, initial_cv);
+    }
+
+    // Case C: Retry same request after storage recovers -> 200, broadcasts `bot.updated`, restart consistent!
+    let (st_retry, retry_res) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
+        &tok,
+        patch_body,
+    )
+    .await;
+    assert_eq!(st_retry, 200, "retry after recovery must succeed: {retry_res}");
+    let final_cv = retry_res["bot"]["configVersion"].as_u64().unwrap();
+    assert!(final_cv > initial_cv);
+
+    let ws_updated = next_json_frame(&mut ws_web).await;
+    assert_eq!(ws_updated["event"]["type"], "bot.updated");
+    assert_eq!(ws_updated["event"]["payload"]["displayName"], "Should Rollback");
+    assert_eq!(ws_updated["event"]["payload"]["avatar"]["value"], "star");
+
+    // Restart simulation after Case C: BOTH vault and directory match the committed edit
+    {
+        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store)).unwrap();
+        let inner = restarted.inner.read().unwrap();
+        let rec = inner.vault.records.get(&conn_id).unwrap();
+        assert_eq!(rec.alias, "Should Rollback");
+        assert_eq!(rec.config.avatar.as_ref().unwrap().value, "star");
+        assert_eq!(rec.config.role.as_deref(), Some("auditor"));
+        assert_eq!(rec.config_version, final_cv);
+        let dir_bot = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.route_key == route_key)
+            .unwrap();
+        assert_eq!(dir_bot.display_name, "Should Rollback");
+        assert_eq!(dir_bot.config_version, final_cv);
+    }
+
+    server_handle.abort();
+    stub_handle.abort();
+}
+
+#[tokio::test]
+async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcasts() {
+    let master = generate_master_key_base64url();
+    let hub_id = "hub-rhea791-grp-retry";
+    let backing_store = Arc::new(FaultyStorageBackend::new());
+    let base_cfg = HubConfig {
+        hub_id: hub_id.into(),
+        bootstrap_token: "bootstrap-r791-retry-123456".into(),
+        master_key_base64url: master,
+        ..HubConfig::default()
+    };
+    let hub = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store)).unwrap();
+    hub.create_user(
+        "retry_owner_791",
+        "SynthPass!791Retry",
+        Some("Retry Owner"),
+        Some("default"),
+        Some("acct_retry_791"),
+        Some("usr_retry_791"),
+        Some("admin"),
+    )
+    .unwrap();
+
+    let state = AppState {
+        hub: Arc::clone(&hub),
+        delegation: DelegationEngine::new(),
+    };
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let ws_base = format!("ws://{}", addr);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let tok_mac = login_device(
+        &client,
+        &base,
+        "retry_owner_791",
+        "SynthPass!791Retry",
+        None,
+        "Retry Mac",
+        "mac",
+    )
+    .await["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_web = login_device(
+        &client,
+        &base,
+        "retry_owner_791",
+        "SynthPass!791Retry",
+        None,
+        "Retry Web",
+        "web",
+    )
+    .await["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ws_web = open_ws(&client, &base, &ws_base, &tok_web).await;
+
+    let payload = json!({
+        "kind": "group",
+        "title": "Retry Resilient Group",
+        "idempotencyKey": "idem_retry_persist_791",
+        "participants": []
+    });
+
+    // 1. Fail on `save_event_log` -> 500, zero WS frame, zero uncommitted conversation
+    backing_store
+        .fail_next_event_log_save
+        .store(true, Ordering::SeqCst);
+    let (st1, _) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations", base),
+        &tok_mac,
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(st1, 500);
+    assert_ws_barrier_clean(&mut ws_web, "no WS on create event_log failure").await;
+
+    // 2. Fail on `save_security_state` AFTER `save_event_log` succeeds (bypassing replay check's earlier save_security_state) ->
+    // 500, compensating event_log rollback, zero WS frame
+    let ev_saves_before_step2 = backing_store.event_log_save_count.load(Ordering::SeqCst);
+    backing_store
+        .arm_security_fail_after_event_log_save
+        .store(true, Ordering::SeqCst);
+    let (st2, _) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations", base),
+        &tok_mac,
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(st2, 500);
+    assert_eq!(
+        backing_store.event_log_save_count.load(Ordering::SeqCst),
+        ev_saves_before_step2 + 2,
+        "expected 1 forward event_log save + 1 compensating rollback event_log save"
+    );
+    assert_ws_barrier_clean(&mut ws_web, "no WS on create security_state failure").await;
+
+    // Restart check: backing_store has ZERO phantom group after compensating rollback
+    {
+        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store)).unwrap();
+        let inner = restarted.inner.read().unwrap();
+        assert!(
+            inner
+                .event_log
+                .conversations
+                .iter()
+                .all(|c| c.title != "Retry Resilient Group"),
+            "failed group creation must not survive on storage"
+        );
+    }
+
+    // 3. Retry with the SAME `idempotencyKey` -> MUST NOT hit uncommitted ledger entry; returns 201 & broadcasts `conversation.created`!
+    let (st3, ok_res) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations", base),
+        &tok_mac,
+        payload,
+    )
+    .await;
+    assert_eq!(st3, 201, "retry after persist rollback must create fresh: {ok_res}");
+    assert_eq!(ok_res["deduplicated"], false);
+    let grp_id = ok_res["data"]["conversationId"].as_str().unwrap();
+
+    let ws_created = next_json_frame(&mut ws_web).await;
+    assert_eq!(ws_created["conversationId"], grp_id);
+    assert_eq!(ws_created["event"]["type"], "conversation.created");
+    assert_eq!(ws_created["event"]["payload"]["title"], "Retry Resilient Group");
+
+    server_handle.abort();
 }
