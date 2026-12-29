@@ -155,6 +155,36 @@ internal fun hubPanelOverviewState(
     )
 }
 
+/**
+ * Binds [HubClient] state/auth observers for `HubPanel` with a sub-frame switch/dispose guard
+ * (`RHEA-810` P2): an in-flight callback from a previously selected client cannot overwrite the
+ * active SYNC overview after switching accounts, disconnecting, or disposing the effect.
+ */
+internal fun bindActiveHubOverviewObservers(
+    loaded: Boolean,
+    currentClient: HubClient,
+    isCurrentSelected: () -> Boolean,
+    isSyncFailed: () -> Boolean,
+    dispatch: (() -> Unit) -> Unit,
+    onStateChanged: (HubHomeState) -> Unit
+): AutoCloseable {
+    val active = AtomicBoolean(true)
+    fun emitIfCurrent() {
+        dispatch {
+            if (active.get() && isCurrentSelected()) {
+                onStateChanged(hubPanelOverviewState(loaded, currentClient, isSyncFailed()))
+            }
+        }
+    }
+    val stateObserver = currentClient.observeStateChange(::emitIfCurrent)
+    val authObserver = currentClient.observeAuthInvalidation(::emitIfCurrent)
+    return AutoCloseable {
+        active.set(false)
+        stateObserver.close()
+        authObserver.close()
+    }
+}
+
 @Composable
 internal fun HubPanel(
     initiallyExpanded: Boolean,
@@ -211,19 +241,16 @@ internal fun HubPanel(
         if (currentClient == null) {
             onDispose { }
         } else {
-            val stateObserver = currentClient.observeStateChange {
-                scope.launch {
-                    latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
-                }
-            }
-            val authObserver = currentClient.observeAuthInvalidation {
-                scope.launch {
-                    latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
-                }
-            }
+            val binding = bindActiveHubOverviewObservers(
+                loaded = loaded,
+                currentClient = currentClient,
+                isCurrentSelected = { selected === currentClient },
+                isSyncFailed = { syncFailed },
+                dispatch = { block -> scope.launch { block() } },
+                onStateChanged = { latestOnActiveHubStateChanged(it) }
+            )
             onDispose {
-                stateObserver.close()
-                authObserver.close()
+                binding.close()
             }
         }
     }

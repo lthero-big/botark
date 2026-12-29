@@ -137,6 +137,49 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
     else -> "操作失败（${error.javaClass.simpleName}），请检查本机存储与授权状态。"
 }
 
+/**
+ * Strict whitelist user-facing copy for Bot pin/unpin failures.
+ * Never leaks internal routes (`::`), account/device/conversation IDs, or raw exception/server messages.
+ */
+internal fun describeBotPinFailure(
+    error: Exception,
+    pinned: Boolean,
+    client: HubClient? = null
+): String = when {
+    error is CancellationException -> throw error
+    error is MustChangePassword ||
+        error is Revoked ||
+        error is Unauthorized ||
+        error is HubAuthRejected ||
+        error is ClockSkew -> describeHubFailure(error, client)
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "ISOLATED_ACCOUNT_DENIED" ->
+        tr("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() in setOf(
+        "COLLAB_PERMISSION_REVOKED",
+        "BOT_REVOKED",
+        "BOT_DISABLED"
+    ) -> tr("未同步：该 Bot 已禁用或授权已撤销。")
+    error is HubRejected && error.status == 403 ->
+        tr("未同步：权限不足，请核对账号与写入权限。")
+    error is HubRejected && error.status == 404 ->
+        tr("未同步：未找到目标 Bot 或会话，请刷新列表后重试。")
+    error is HubRejected ->
+        if (pinned) tr("未同步：置顶未能生效，请稍后重试。")
+        else tr("未同步：取消置顶未能生效，请稍后重试。")
+    error is javax.net.ssl.SSLException ->
+        tr("未同步：安全连接失败，请核对服务器地址与证书。")
+    error is java.io.IOException ->
+        tr("未同步：请检查连接后重试。")
+    client?.state?.blocked == true ->
+        tr("服务器身份或协议版本不兼容，已停止收发。")
+    error is IllegalArgumentException && error.message in setOf(
+        tr("请先登录服务器账号。"),
+        tr("当前服务器账号已切换，请刷新列表后重试。")
+    ) -> error.message!!
+    else ->
+        tr("未同步：请检查连接后重试。")
+}
+
 internal fun revocationBannerText(reason: RevocationReason?): String? = when (reason) {
     RevocationReason.USER_DISABLED -> describeHubAuthError(HubAuthErrorCode.USER_DISABLED).summary
     RevocationReason.FORCE_LOGOUT -> "管理员已强制重置登录会话，已清退当前账号本机数据，请重新登录。"

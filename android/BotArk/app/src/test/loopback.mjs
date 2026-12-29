@@ -840,6 +840,48 @@ class AndroidLoopbackHubInstance {
       })
     }
 
+    const pinMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/pin$/.exec(pathname)
+    if (method === 'POST' && pinMatch) {
+      if (!this.verifyAntiReplay(req)) {
+        return writeJson(res, 400, { ok: false, code: 'REPLAY_HEADERS_REQUIRED', message: 'Missing anti-replay headers' })
+      }
+      if (!Array.isArray(dev.scopes) || !dev.scopes.includes('sync:write')) {
+        return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      }
+      const convId = decodeURIComponent(pinMatch[1])
+      const conv = this.state.conversations[convId]
+      if (!conv) {
+        return writeJson(res, 404, { ok: false, code: 'NOT_FOUND' })
+      }
+      if (!this.canAccessConversation(conv, dev.accountId)) {
+        return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      }
+      const body = await readJsonBody(req)
+      const pinned = typeof body.pinned === 'boolean' ? body.pinned : true
+      conv.pinned = pinned
+      conv.updatedAtMs = Date.now()
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
+      this.saveState()
+      this.broadcastAccountConfigEvent(conv.accountId, 'conversation.updated', {
+        conversationId: conv.conversationId,
+        pinned,
+        primaryBotRoute: conv.primaryBotRoute
+      })
+      return writeJson(res, 200, {
+        ok: true,
+        conversation: {
+          conversationId: conv.conversationId,
+          hubId: this.hubId,
+          accountId: conv.accountId,
+          kind: conv.kind,
+          title: conv.title,
+          primaryBotRoute: conv.primaryBotRoute,
+          pinned: Boolean(conv.pinned),
+          updatedAtMs: conv.updatedAtMs
+        }
+      })
+    }
+
     const relayListMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/relay-jobs$/.exec(pathname)
     if (method === 'GET' && relayListMatch) {
       const convId = decodeURIComponent(relayListMatch[1])

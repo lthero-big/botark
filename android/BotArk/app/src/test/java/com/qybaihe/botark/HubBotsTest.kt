@@ -7,9 +7,11 @@ import com.qybaihe.botark.service.*
 import com.qybaihe.botark.ui.components.BOT_SHAPES
 import com.qybaihe.botark.ui.screens.HubHomeState
 import com.qybaihe.botark.ui.screens.StreamSyncAction
+import com.qybaihe.botark.ui.screens.bindActiveHubOverviewObservers
 import com.qybaihe.botark.ui.screens.consumeStreamSyncAction
 import com.qybaihe.botark.ui.screens.describeBotCapabilityStatus
 import com.qybaihe.botark.ui.screens.describeBotDeviceLabel
+import com.qybaihe.botark.ui.screens.describeBotPinFailure
 import com.qybaihe.botark.ui.screens.describeHubFailure
 import com.qybaihe.botark.ui.screens.disambiguateHubTitle
 import com.qybaihe.botark.ui.screens.followHubHome
@@ -47,6 +49,8 @@ class HubBotsTest {
     private val availabilityOverrides = mutableMapOf<String, JsonObject>()
     private val directConversations = mutableMapOf<String, String>()
     private val directBodies = mutableListOf<Pair<String?, JsonObject>>()
+    private val pinCalls = mutableListOf<Triple<String, String?, JsonObject>>()
+    private var pinOverride: ((String, JsonObject) -> JsonObject)? = null
     private val sentMessageBodies = mutableListOf<JsonObject>()
     private val cancelledJobs = mutableListOf<Pair<String, String>>()
     private val methodCalls = mutableListOf<Triple<String, String, JsonObject?>>()
@@ -261,14 +265,16 @@ class HubBotsTest {
                             directConversations[routeKey] = it
                         }
                         val created = existing == null
+                        val currentPinned = chats.firstOrNull { it.string("conversationId") == convId }
+                            ?.get("pinned")?.jsonPrimitive?.booleanOrNull == true
                         val conv = buildJsonObject {
                             put("conversationId", convId)
-                            put("hubId", "h")
-                            put("accountId", "u")
+                            put("hubId", profile.hubId)
+                            put("accountId", profile.accountId)
                             put("kind", "dm")
                             put("title", reqBody.string("title") ?: targetRoute.id("botId"))
                             put("primaryBotRoute", targetRoute)
-                            put("pinned", false)
+                            put("pinned", currentPinned)
                             put("updatedAtMs", 1000L)
                         }
                         if (created) {
@@ -283,7 +289,39 @@ class HubBotsTest {
                         put("deduplicated", !created)
                         put("conversation", conv)
                         put("data", conv)
-                        put("directDmCapability", if (targetRoute.id("providerId") == "grok") "remote_isolated_relay" else "cloud_direct")
+                        val providerId = targetRoute.id("providerId").lowercase()
+                        val cap = when (providerId) {
+                            "grok", "meta-muse", "gemini-web" -> "remote_isolated_relay"
+                            in MANUAL_BRIDGE_LOCAL_PROVIDERS -> "catalog_only_manual_bridge"
+                            else -> "cloud_direct"
+                        }
+                        put("directDmCapability", cap)
+                    }
+                    method == "POST" && path.startsWith("conversations/") && path.endsWith("/pin") -> {
+                        val convId = path.removePrefix("conversations/").removeSuffix("/pin")
+                        val reqBody = requireNotNull(body)
+                        pinCalls += Triple(convId, id, reqBody)
+                        pinOverride?.let { override ->
+                            val custom = override(convId, reqBody)
+                            custom.forEach { (k, v) -> put(k, v) }
+                            return@buildJsonObject
+                        }
+                        val pinnedVal = reqBody["pinned"]?.jsonPrimitive?.booleanOrNull ?: true
+                        val chatIdx = chats.indexOfFirst { it.string("conversationId") == convId }
+                        if (chatIdx < 0) throw HubRejected(404, "NOT_FOUND", "Conversation not found: $convId")
+                        val existingChat = chats[chatIdx]
+                        val updatedChat = JsonObject(existingChat + ("pinned" to JsonPrimitive(pinnedVal)))
+                        chats[chatIdx] = updatedChat
+                        put("conversation", buildJsonObject {
+                            put("conversationId", convId)
+                            put("hubId", profile.hubId)
+                            put("accountId", profile.accountId)
+                            put("kind", "dm")
+                            put("title", existingChat.string("title") ?: convId)
+                            existingChat["primaryBotRoute"]?.let { put("primaryBotRoute", it) }
+                            put("pinned", pinnedVal)
+                            put("updatedAtMs", 2000L)
+                        })
                     }
                     path.startsWith("conversations/") && path.endsWith("/messages") -> {
                         val reqBody = requireNotNull(body)
@@ -1831,5 +1869,514 @@ class HubBotsTest {
         // Immediate rename before any WS bot.updated frame arrives succeeds with ZERO 409 conflict.
         val renamed = client.renameBot(own, "Grok 删组后立即改名", movedBot.configVersion)
         assertEquals("Grok 删组后立即改名", renamed.name)
+    }
+
+    // --- Android M3 Test Matrix (RHEA-811) ---
+
+    // Matrix 1: Existing canonical DM pin & unpin + exact overwrite (zero `|| existingPinned` stickiness) + wire headers.
+    @Test fun m3ExistingDmPinAndUnpinOverwriteWithoutStickyTrueAndCarryReplayHeaders() {
+        val grok = route("grok-1", provider = "grok")
+        bots += bot(grok, "Grok", group = "g1", node = "node-1")
+        chats += chat("dm_existing", grok, pinned = false)
+        val client = client()
+        client.refreshBots()
+        directBodies.clear()
+        pinCalls.clear()
+
+        // Pin existing DM: calls POST conversations/dm_existing/pin directly (zero conversations/direct).
+        val pinned = client.setBotPinned(grok, true)
+        assertEquals(BotPinResult("dm_existing", pinned = true, noOp = false), pinned)
+        assertTrue("Existing DM must not re-call conversations/direct", directBodies.isEmpty())
+        assertEquals(1, pinCalls.size)
+        assertEquals("dm_existing", pinCalls.last().first)
+        assertFalse(pinCalls.last().second.isNullOrBlank())
+        assertEquals(JsonPrimitive(true), pinCalls.last().third["pinned"])
+        assertTrue(client.state.botList!!.chats[grok.key]!!.pinned)
+        assertTrue(
+            client.state.previews.single { it.jsonObject.string("conversationId") == "dm_existing" }
+                .jsonObject.getValue("pinned").jsonPrimitive.boolean
+        )
+        assertEquals(listOf("Grok"), client.home().pinned.names())
+
+        // Unpin existing DM: both HubChat.pinned and preview pinned must flip true -> false (no sticky OR).
+        val unpinned = client.setBotPinned(grok, false)
+        assertEquals(BotPinResult("dm_existing", pinned = false, noOp = false), unpinned)
+        assertEquals(2, pinCalls.size)
+        assertEquals("dm_existing", pinCalls.last().first)
+        assertEquals(JsonPrimitive(false), pinCalls.last().third["pinned"])
+        assertFalse("HubChat.pinned must not stick at true", client.state.botList!!.chats[grok.key]!!.pinned)
+        assertFalse(
+            "Preview pinned must not stick at true",
+            client.state.previews.single { it.jsonObject.string("conversationId") == "dm_existing" }
+                .jsonObject.getValue("pinned").jsonPrimitive.boolean
+        )
+        assertTrue(client.home().pinned.isEmpty())
+        assertEquals(listOf("Grok"), client.home().groups.single().bots.names())
+
+        // Direct unit check on HubBotList.upsertDirectChat / withChatPinned: true -> false overwrites cleanly.
+        val pinnedList = client.state.botList!!.withChatPinned(grok, "dm_existing", pinned = true)
+        assertTrue(pinnedList.chats[grok.key]!!.pinned)
+        val unpinnedList = pinnedList.upsertDirectChat(grok, "dm_existing", pinned = false)
+        assertFalse(unpinnedList.chats[grok.key]!!.pinned)
+
+        // Verify real OkHttp wire headers on HttpsHub for POST /conversations/{id}/pin.
+        val captured = mutableListOf<okhttp3.Request>()
+        val wireHttp = secureClient().addInterceptor { chain ->
+            val req = chain.request()
+            captured += req
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body("""{"ok":true,"conversation":{"conversationId":"dm_existing","hubId":"h","accountId":"u","kind":"dm","title":"Grok","pinned":false}}""".toResponseBody())
+                .build()
+        }.build()
+        HttpsHub(wireHttp).requestWithMethod(
+            HubProfile("h", "u", "User", "https://hub.example.com"),
+            "POST",
+            "conversations/dm_existing/pin",
+            "tok",
+            buildJsonObject { put("pinned", false) },
+            "idem-pin-1",
+            2000L
+        )
+        val wireReq = captured.single()
+        assertEquals("POST", wireReq.method)
+        assertEquals("/api/hub/v1/conversations/dm_existing/pin", wireReq.url.encodedPath)
+        assertEquals("Bearer tok", wireReq.header("Authorization"))
+        assertEquals("idem-pin-1", wireReq.header("Idempotency-Key"))
+        assertFalse(wireReq.header("X-Hub-Timestamp").isNullOrBlank())
+        assertFalse(wireReq.header("X-Hub-Nonce").isNullOrBlank())
+    }
+
+    // Matrix 2: Pin without existing DM creates canonical DM omitting `title`, then pins; repeat click is idempotent.
+    @Test fun m3PinWithoutDmOmitsTitleThenPinsAndSecondClickDoesNotDuplicateDm() {
+        val gemini = route("gem-1", provider = "gemini")
+        bots += bot(gemini, "Gemini Pro", group = "g1", online = true)
+        val client = client()
+        client.refreshBots()
+        assertTrue(client.state.botList!!.chats.isEmpty())
+        directBodies.clear()
+        pinCalls.clear()
+
+        val first = client.setBotPinned(gemini, true)
+        assertFalse(first.noOp)
+        assertTrue(first.pinned)
+        assertNotNull(first.conversationId)
+        assertEquals(1, directBodies.size)
+        val directPayload = directBodies.single().second
+        assertEquals(gemini.wireKey, directPayload.id("targetRouteKey"))
+        assertFalse("conversations/direct for pin MUST omit title so DM follows Bot renames", "title" in directPayload)
+        assertEquals(1, pinCalls.size)
+        assertEquals(first.conversationId, pinCalls.single().first)
+        assertEquals(JsonPrimitive(true), pinCalls.single().third["pinned"])
+        assertEquals(listOf("Gemini Pro"), client.home().pinned.names())
+
+        // Second pin click reuses the cached canonical DM without creating a duplicate DM.
+        val second = client.setBotPinned(gemini, true)
+        assertEquals(first.conversationId, second.conversationId)
+        assertTrue(second.pinned)
+        assertEquals("Second pin click must not call conversations/direct again", 1, directBodies.size)
+        assertEquals(2, pinCalls.size)
+        assertEquals(first.conversationId, pinCalls.last().first)
+    }
+
+    // Matrix 3: Unpin without existing DM is a strict no-op (zero /direct, zero /pin, zero network calls).
+    @Test fun m3UnpinWithoutDmIsStrictNoOpWithZeroNetworkCalls() {
+        val gemini = route("gem-no-dm", provider = "gemini")
+        bots += bot(gemini, "Gemini Fresh", group = "g1", online = true)
+        val client = client()
+        client.refreshBots()
+        assertTrue(client.state.botList!!.chats.isEmpty())
+        paths.clear()
+        directBodies.clear()
+        pinCalls.clear()
+
+        val result = client.setBotPinned(gemini, false)
+        assertEquals(BotPinResult(conversationId = null, pinned = false, noOp = true), result)
+        assertTrue("Unpin without DM must make ZERO network calls", paths.isEmpty())
+        assertTrue(directBodies.isEmpty())
+        assertTrue(pinCalls.isEmpty())
+        assertTrue(client.state.botList!!.chats.isEmpty())
+        assertTrue(client.home().pinned.isEmpty())
+    }
+
+    // Matrix 4: Manual-bridge Bot (Dot / catalog_only_manual_bridge) can be pinned/unpinned without opening DM or altering status.
+    @Test fun m3ManualBridgeDotPinSyncsWithoutOpeningDirectDmOrFakingDirectChatCapability() {
+        val dot = route("dot-mac", provider = "dot")
+        bots += bot(dot, "Dot", group = "g1", node = "node-mac", online = true)
+        availabilityOverrides[dot.key] = buildJsonObject {
+            put("directDmAvailable", false)
+            put("directDmExecutionCapability", "catalog_only_manual_bridge")
+            put("directDmState", "catalog_only_manual_bridge")
+            put("officialWebUrl", "https://chatgpt.com/dots")
+        }
+        val client = client()
+        client.refreshBots()
+        assertTrue(canPinHubBot(client.state, client.state.botList!!.bots.single()))
+        directBodies.clear()
+        pinCalls.clear()
+
+        // Pin Dot succeeds via /conversations/direct (omitting title) + /pin without triggering DirectDmUnsupported.
+        val pinned = client.setBotPinned(dot, true)
+        assertTrue(pinned.pinned)
+        assertNotNull(pinned.conversationId)
+        assertEquals(1, directBodies.size)
+        assertFalse("title" in directBodies.single().second)
+        assertEquals(1, pinCalls.size)
+
+        val pinnedHome = client.home()
+        assertEquals(listOf("Dot"), pinnedHome.pinned.names())
+        val dotRow = pinnedHome.pinned.single()
+        assertEquals(DirectDmStatus.MANUAL_BRIDGE, dotRow.hub!!.directDmStatus())
+        assertFalse(dotRow.hub!!.canOpenDirectDm())
+        // Even with a canonical DM cached for pinning, tapping Dot MUST still route to MANUAL_BRIDGE (never HUB/ASK).
+        assertEquals(HomeTarget.MANUAL_BRIDGE, dotRow.target(canSend = false))
+        val dotWithLocal = dotRow.copy(local = local("local-dot"))
+        assertEquals(HomeTarget.LOCAL, dotWithLocal.target(canSend = false))
+        // Direct DM opening remains fail-closed.
+        assertThrows(DirectDmUnsupported::class.java) { client.openDirectDm(dot) }
+
+        // Unpin Dot cleanly flips back to false without recreating a DM.
+        val unpinned = client.setBotPinned(dot, false)
+        assertFalse(unpinned.pinned)
+        assertEquals(1, directBodies.size)
+        assertTrue(client.home().pinned.isEmpty())
+        assertEquals(listOf("Dot"), client.home().groups.single().bots.names())
+    }
+
+    // Matrix 5: Offline, 403, 401, revoked & mustChangePassword failures never fake pinned=true or leak internal IDs.
+    @Test fun m3Offline401403RevokedPinFailuresNeverFakeSuccessOrLeakRoutes() {
+        val grok = route("grok-err", provider = "grok")
+        bots += bot(grok, "Grok", group = "g1", online = true)
+        val client = client()
+        client.refreshBots()
+
+        // (a) Offline during /pin after /direct succeeded: local pinned MUST stay false (never faked true).
+        pinOverride = { _, _ -> throw IOException("connect ECONNREFUSED hub::grok::acct_secret::bot_1") }
+        val ioErr = assertThrows(IOException::class.java) { client.setBotPinned(grok, true) }
+        val convId = client.state.botList!!.chats[grok.key]!!.room
+        assertFalse("Must not fake pinned=true when /pin fails offline", client.state.botList!!.chats[grok.key]!!.pinned)
+        assertFalse(
+            client.state.previews.single { it.jsonObject.string("conversationId") == convId }
+                .jsonObject.getValue("pinned").jsonPrimitive.boolean
+        )
+        assertTrue(client.home().pinned.isEmpty())
+        val ioCopy = describeBotPinFailure(ioErr, pinned = true)
+        assertEquals(tr("未同步：请检查连接后重试。"), ioCopy)
+        assertFalse(ioCopy.contains("::"))
+        assertFalse(ioCopy.contains("acct_secret"))
+        assertFalse(ioCopy.contains("ECONNREFUSED"))
+
+        // (b) 403 Forbidden & read-only syncWrite == false.
+        pinOverride = { _, _ -> throw HubRejected(403, "FORBIDDEN", "denied for h::grok::u::grok-err conv=$convId") }
+        val forbiddenErr = assertThrows(HubRejected::class.java) { client.setBotPinned(grok, true) }
+        assertFalse(client.state.botList!!.chats[grok.key]!!.pinned)
+        val forbiddenCopy = describeBotPinFailure(forbiddenErr, pinned = true)
+        assertEquals(tr("未同步：权限不足，请核对账号与写入权限。"), forbiddenCopy)
+        assertFalse(forbiddenCopy.contains("::"))
+        assertFalse(forbiddenCopy.contains(convId))
+
+        val readOnlyClient = client(client.state.copy(grant = client.state.grant!!.copy(syncWrite = false)))
+        assertFalse(canPinHubBot(readOnlyClient.state, readOnlyClient.state.botList!!.bots.single()))
+        pinCalls.clear()
+        val roErr = assertThrows(HubRejected::class.java) { readOnlyClient.setBotPinned(grok, true) }
+        assertEquals(403, roErr.status)
+        assertTrue("Read-only device must fail closed with zero /pin calls", pinCalls.isEmpty())
+
+        // (c) 401 -> refresh 401 -> Revoked triggers auth invalidation boundary and wipes session.
+        var authInvalidated = 0
+        val authFailClient = HubClient(
+            initial = client.state,
+            port = object : HubPort {
+                override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject =
+                    requestWithMethod(profile, if (body == null) "GET" else "POST", path, bearer, body, id, 1000L)
+
+                override fun requestWithMethod(
+                    profile: HubProfile,
+                    method: String,
+                    path: String,
+                    bearer: String?,
+                    body: JsonObject?,
+                    id: String?,
+                    timestamp: Long
+                ): JsonObject {
+                    if (path == "health") {
+                        return buildJsonObject {
+                            put("ok", true); put("protocolVersion", PROTOCOL); put("hubId", "h")
+                            put("minClientVersion", "0.1.0"); put("serverTimeMs", 1000)
+                        }
+                    }
+                    throw Unauthorized("SESSION_EXPIRED", "token invalid for h::grok::u::grok-err")
+                }
+            },
+            version = "0.27.0",
+            now = { 1000L }
+        ) {}
+        authFailClient.observeAuthInvalidation { authInvalidated++ }.use {
+            val revokedErr = assertThrows(Revoked::class.java) { authFailClient.setBotPinned(grok, true) }
+            val revokedCopy = describeBotPinFailure(revokedErr, pinned = true)
+            assertFalse(revokedCopy.contains("::"))
+            assertFalse(revokedCopy.contains("grok-err"))
+        }
+        assertEquals(1, authInvalidated)
+        assertNull(authFailClient.state.grant)
+        assertNull(authFailClient.state.botList)
+
+        // (d) Direct Revoked & MustChangePassword fail cleanly without leaking routes.
+        pinOverride = null
+        revoked = true
+        val revClient = client(client.state)
+        assertThrows(Revoked::class.java) { revClient.setBotPinned(grok, true) }
+        assertNull(revClient.state.grant)
+        revoked = false
+
+        val pwdClient = client(client.state.copy(mustChangePassword = true))
+        pinCalls.clear()
+        assertThrows(MustChangePassword::class.java) { pwdClient.setBotPinned(grok, true) }
+        assertTrue(pinCalls.isEmpty())
+    }
+
+    // Matrix 6: Account switch & cross-account isolation (Account A pin writeback never pollutes Account B).
+    @Test fun m3AccountSwitchAndCrossAccountIsolationNeverPollutesAccountB() {
+        val routeA = route("bot-a", account = "acct-a", provider = "grok")
+        val routeB = route("bot-b", account = "acct-b", provider = "gemini")
+
+        fun scopedPort(ownerAccount: String, convId: String): HubPort = object : HubPort {
+            override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject =
+                requestWithMethod(profile, if (body == null) "GET" else "POST", path, bearer, body, id, 1000L)
+
+            override fun requestWithMethod(
+                profile: HubProfile,
+                method: String,
+                path: String,
+                bearer: String?,
+                body: JsonObject?,
+                id: String?,
+                timestamp: Long
+            ): JsonObject = buildJsonObject {
+                put("ok", true)
+                when {
+                    path == "health" -> {
+                        put("protocolVersion", PROTOCOL); put("hubId", "h")
+                        put("minClientVersion", "0.1.0"); put("serverTimeMs", 1000)
+                    }
+                    path == "conversations/$convId/pin" -> {
+                        val p = body!!.getValue("pinned").jsonPrimitive.boolean
+                        put("conversation", buildJsonObject {
+                            put("conversationId", convId)
+                            put("hubId", "h")
+                            put("accountId", ownerAccount)
+                            put("kind", "dm")
+                            put("title", "Bot $ownerAccount")
+                            put("primaryBotRoute", Json.encodeToJsonElement(if (ownerAccount == "acct-a") routeA else routeB))
+                            put("pinned", p)
+                            put("updatedAtMs", 2000L)
+                        })
+                    }
+                    else -> error("$method $path")
+                }
+            }
+        }
+
+        val stateA = HubState(
+            profile = HubProfile("h", "acct-a", "Account A", "https://example.org"),
+            grant = Grant("dev-a", "fp-a", "tok-a", "ref-a", 900_000),
+            previews = JsonArray(listOf(chat("dm-a", routeA, pinned = false))),
+            botList = HubBotList(
+                bots = listOf(HubBot(routeA, "Bot A", groupId = "ga1", available = true)),
+                groups = listOf(SyncedGroup("ga1", "A组")),
+                chats = mapOf(routeA.key to HubChat("dm-a", pinned = false)),
+                readAt = 1000L
+            )
+        )
+        val stateB = HubState(
+            profile = HubProfile("h", "acct-b", "Account B", "https://example.org"),
+            grant = Grant("dev-b", "fp-b", "tok-b", "ref-b", 900_000),
+            previews = JsonArray(listOf(chat("dm-b", routeB, pinned = false))),
+            botList = HubBotList(
+                bots = listOf(HubBot(routeB, "Bot B", groupId = "gb1", available = true)),
+                groups = listOf(SyncedGroup("gb1", "B组")),
+                chats = mapOf(routeB.key to HubChat("dm-b", pinned = false)),
+                readAt = 1000L
+            )
+        )
+
+        var savedA: HubState? = null
+        var savedB: HubState? = null
+        val clientA = HubClient(stateA, scopedPort("acct-a", "dm-a"), "0.27.0", { 1000L }) { savedA = it }
+        val clientB = HubClient(stateB, scopedPort("acct-b", "dm-b"), "0.27.0", { 1000L }) { savedB = it }
+
+        // Simulate late/in-flight pin write completing on Account A after user switched active account to B.
+        val resA = clientA.setBotPinned(routeA, true)
+        assertTrue(resA.pinned)
+        assertEquals(listOf("Bot A"), clientA.home().pinned.names())
+        assertEquals("acct-a", savedA!!.profile.accountId)
+
+        // Account B's directory, previews, and pinned section remain completely unpolluted.
+        assertNull(savedB)
+        assertTrue(clientB.home().pinned.isEmpty())
+        assertEquals(listOf("Bot B"), clientB.home().groups.single().bots.names())
+        assertFalse(routeA.key in clientB.state.botList!!.chats)
+
+        // Cross-account forged server response (Account A's conversation returned to Account B) is rejected fail-closed.
+        val spoofedClientB = HubClient(stateB, scopedPort("acct-a", "dm-b"), "0.27.0", { 1000L }) { savedB = it }
+        assertThrows(IllegalArgumentException::class.java) { spoofedClientB.setBotPinned(routeB, true) }
+        assertTrue(spoofedClientB.home().pinned.isEmpty())
+
+        // Cross-hub route is rejected with zero network calls.
+        assertThrows(IllegalArgumentException::class.java) {
+            clientB.setBotPinned(BotRoute("other-hub", "gemini", "acct-b", "bot-b"), true)
+        }
+    }
+
+    // Matrix 7: Cross-device remote pin/unpin refresh updates HubHome pinned vs original group without polluting phone-only pins.
+    @Test fun m3RemotePinAndUnpinRefreshPromotesAndDemotesWithoutPollutingPhoneOnlyPins() {
+        val alpha = route("alpha", provider = "grok")
+        val beta = route("beta", provider = "gemini")
+        bots += listOf(bot(alpha, "Alpha", group = "g1"), bot(beta, "Beta", group = "g2"))
+        chats += listOf(chat("dm-alpha", alpha, pinned = false), chat("dm-beta", beta, pinned = false))
+        val phonePinned = local("bot_and_phone_1", name = "Phone Pinned", pinned = true)
+        val phoneUnpinned = local("bot_and_phone_2", name = "Phone Normal", pinned = false)
+        val client = client()
+        client.refreshBots()
+
+        val initial = client.home(phonePinned, phoneUnpinned)
+        assertTrue(initial.pinned.isEmpty())
+        assertEquals(listOf("工作" to listOf("Alpha"), "生活" to listOf("Beta")), initial.groups.map { it.name to it.bots.names() })
+        assertEquals(listOf("bot_and_phone_1", "bot_and_phone_2"), initial.phoneOnly.names())
+
+        // Another device pins Beta remotely; followHubHome receives CONFIG_CHANGED and refreshes.
+        chats[1] = chat("dm-beta", beta, pinned = true)
+        client.refreshBots()
+        val afterRemotePin = client.home(phonePinned, phoneUnpinned)
+        assertEquals(listOf("Beta"), afterRemotePin.pinned.names())
+        assertEquals(listOf("工作" to listOf("Alpha")), afterRemotePin.groups.map { it.name to it.bots.names() })
+        assertEquals(listOf("bot_and_phone_1", "bot_and_phone_2"), afterRemotePin.phoneOnly.names())
+
+        // Another device unpins Beta remotely; refreshPreviews drops Beta back into its original group "生活".
+        chats[1] = chat("dm-beta", beta, pinned = false)
+        client.refreshPreviews()
+        val afterRemoteUnpin = client.home(phonePinned, phoneUnpinned)
+        assertTrue(afterRemoteUnpin.pinned.isEmpty())
+        assertEquals(listOf("工作" to listOf("Alpha"), "生活" to listOf("Beta")), afterRemoteUnpin.groups.map { it.name to it.bots.names() })
+        assertEquals(listOf("bot_and_phone_1", "bot_and_phone_2"), afterRemoteUnpin.phoneOnly.names())
+    }
+
+    // Matrix 8: RHEA-810 P2 sub-frame switch/dispose guard on HubPanel observers.
+    @Test fun m3HubPanelSubFrameSwitchAndDisposeGuardDropsStaleClientCallbacks() {
+        val routeA = route("bot-a", account = "acct-a", provider = "grok")
+        val routeB1 = route("bot-b1", account = "acct-b", provider = "gemini")
+        val routeB2 = route("bot-b2", account = "acct-b", provider = "grok")
+        val clientA = client(
+            HubState(
+                profile = HubProfile("h", "acct-a", "Account A", "https://example.org"),
+                grant = Grant("dev-a", "fp-a", "tok-a", "ref-a", 900_000),
+                botList = HubBotList(
+                    bots = listOf(HubBot(routeA, "Bot A", available = true)),
+                    groups = listOf(SyncedGroup("ga1", "A组")),
+                    chats = emptyMap(),
+                    readAt = 1000L
+                )
+            )
+        )
+        val clientB = client(
+            HubState(
+                profile = HubProfile("h", "acct-b", "Account B", "https://example.org"),
+                grant = Grant("dev-b", "fp-b", "tok-b", "ref-b", 900_000),
+                botList = HubBotList(
+                    bots = listOf(
+                        HubBot(routeB1, "Bot B1", available = true),
+                        HubBot(routeB2, "Bot B2", available = true)
+                    ),
+                    groups = listOf(SyncedGroup("gb1", "B组")),
+                    chats = emptyMap(),
+                    readAt = 1000L
+                )
+            )
+        )
+
+        var selected: HubClient? = clientA
+        val pendingUiCallbacks = mutableListOf<() -> Unit>()
+        val delivered = mutableListOf<HubHomeState>()
+
+        val bindingA = bindActiveHubOverviewObservers(
+            loaded = true,
+            currentClient = clientA,
+            isCurrentSelected = { selected === clientA },
+            isSyncFailed = { false },
+            dispatch = { pendingUiCallbacks += it },
+            onStateChanged = { delivered += it }
+        )
+
+        // (1) Sub-frame window: `selected` switches from A -> B BEFORE `onDispose` (`bindingA.close()`) runs,
+        // and clientA emits both a state change and an auth invalidation while still subscribed.
+        selected = clientB
+        delivered += hubPanelOverviewState(loaded = true, client = clientB)
+        clientA.handleStreamSignal(null, StreamSignal.DEVICE_REVOKED) // fires authObserver on clientA
+        assertTrue("Expected queued stale observer callback before dispose", pendingUiCallbacks.isNotEmpty())
+        pendingUiCallbacks.forEach { it() }
+        pendingUiCallbacks.clear()
+
+        // Active SYNC overview must still be Account B (2 bots), NOT overwritten by Account A's stale callback.
+        assertEquals(1, delivered.size)
+        assertEquals("acct-b", delivered.last().hub?.profile?.accountId)
+        assertEquals(2, computeUnifiedBotOverview(delivered.last().hub, emptyList()) { false }.totalBots)
+        bindingA.close()
+
+        // (2) In-flight callback queued BEFORE `onDispose`, then `onDispose` runs, then callback executes on Main.
+        val bindingB = bindActiveHubOverviewObservers(
+            loaded = true,
+            currentClient = clientB,
+            isCurrentSelected = { selected === clientB },
+            isSyncFailed = { false },
+            dispatch = { pendingUiCallbacks += it },
+            onStateChanged = { delivered += it }
+        )
+        // Trigger a legitimate state change on B while B is active -> enqueues callback.
+        clientB.handleStreamSignal(null, StreamSignal.DEVICE_REVOKED)
+        assertEquals(1, pendingUiCallbacks.size)
+        // Dispose runs before the queued coroutine executes (even if `selected` still momentarily points to clientB).
+        bindingB.close()
+        pendingUiCallbacks.forEach { it() }
+        pendingUiCallbacks.clear()
+        // Disposing set `active = false`, so the in-flight callback MUST be dropped.
+        assertEquals(1, delivered.size)
+        assertEquals("acct-b", delivered.last().hub?.profile?.accountId)
+
+        // (3) Steady state: while binding is active and selected === currentClient, live updates DO propagate.
+        val clientC = client(
+            HubState(
+                profile = HubProfile("h", "acct-c", "Account C", "https://example.org"),
+                grant = Grant("dev-c", "fp-c", "tok-c", "ref-c", 900_000),
+                botList = HubBotList(
+                    bots = listOf(HubBot(route("bot-c", account = "acct-c"), "Bot C", available = true)),
+                    groups = emptyList(),
+                    chats = emptyMap(),
+                    readAt = 1000L
+                )
+            )
+        )
+        selected = clientC
+        val bindingC = bindActiveHubOverviewObservers(
+            loaded = true,
+            currentClient = clientC,
+            isCurrentSelected = { selected === clientC },
+            isSyncFailed = { false },
+            dispatch = { pendingUiCallbacks += it },
+            onStateChanged = { delivered += it }
+        )
+        clientC.handleStreamSignal(null, StreamSignal.DEVICE_REVOKED)
+        assertEquals(1, pendingUiCallbacks.size)
+        pendingUiCallbacks.forEach { it() }
+        pendingUiCallbacks.clear()
+        assertEquals(2, delivered.size)
+        assertNull(delivered.last().hub)
+        assertEquals(
+            describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary,
+            delivered.last().notice
+        )
+        bindingC.close()
     }
 }

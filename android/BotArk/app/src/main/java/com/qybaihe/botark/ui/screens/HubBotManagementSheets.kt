@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +56,7 @@ import androidx.compose.ui.unit.sp
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedGroup
 import com.qybaihe.botark.service.BotGroupDeletionResult
+import com.qybaihe.botark.service.BotPinResult
 import com.qybaihe.botark.service.BotRoute
 import com.qybaihe.botark.service.DirectDmStatus
 import com.qybaihe.botark.service.HUB_BOT_NAME_MAX_BYTES
@@ -65,8 +67,11 @@ import com.qybaihe.botark.service.HubRejected
 import com.qybaihe.botark.service.HubState
 import com.qybaihe.botark.service.MustChangePassword
 import com.qybaihe.botark.service.Revoked
+import com.qybaihe.botark.service.Unauthorized
 import com.qybaihe.botark.service.canEditHubBot
+import com.qybaihe.botark.service.canPinHubBot
 import com.qybaihe.botark.service.computeUnifiedBotOverview
+import com.qybaihe.botark.service.hubChats
 import com.qybaihe.botark.service.shouldKeepWriteSheetOpen
 import com.qybaihe.botark.tr
 import com.qybaihe.botark.ui.components.PlatformBadgePill
@@ -84,7 +89,8 @@ internal data class HubManagementActions(
     val onCreateBotGroup: suspend (String, String) -> SyncedGroup,
     val onRenameBotGroup: suspend (String, String, Long?) -> SyncedGroup,
     val onDeleteBotGroup: suspend (String) -> BotGroupDeletionResult,
-    val onReorderBotGroups: suspend (List<Pair<String, Int>>) -> List<SyncedGroup>
+    val onReorderBotGroups: suspend (List<Pair<String, Int>>) -> List<SyncedGroup>,
+    val onSetBotPinned: suspend (BotRoute, Boolean) -> BotPinResult
 )
 
 internal fun describeBotCapabilityStatus(bot: HubBot): String = when (bot.directDmStatus()) {
@@ -199,8 +205,8 @@ private fun OverviewMetricColumn(label: String, value: String, modifier: Modifie
 }
 
 /**
- * Native single-layer BottomSheet for Bot details, rename, and group assignment.
- * Strictly follows `unslop-ui`: no nested modals, no internal 4-tuple route strings, no Pin controls.
+ * Native single-layer BottomSheet for Bot details, pin toggle, rename, and group assignment.
+ * Strictly follows `unslop-ui`: no nested modals, no internal 4-tuple route strings.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -217,6 +223,9 @@ internal fun HubBotDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val editable = canEditHubBot(hubState, bot) && actions != null
+    val pinnable = canPinHubBot(hubState, bot) && actions != null
+    val isPinned = hubChats(hubState)[bot.route.key]?.pinned == true
+    val latestProfileKey by rememberUpdatedState(hubState.profile.key)
     val isOwn = bot.isOwnedBy(hubState.profile.accountId)
     val platform = PlatformId.entries.firstOrNull { it.wireId == bot.route.provider }
     val currentGroupName = groups.firstOrNull { it.id == bot.groupId }?.name ?: tr("未分组")
@@ -314,6 +323,48 @@ internal fun HubBotDetailSheet(
                         )
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 )
+            }
+
+            if (pinnable) {
+                OutlinedButton(
+                    enabled = !busy,
+                    onClick = {
+                        val targetPinned = !isPinned
+                        val requestProfileKey = hubState.profile.key
+                        busy = true
+                        feedback = null
+                        renameConflict = false
+                        moveConflict = false
+                        scope.launch {
+                            try {
+                                val result = actions!!.onSetBotPinned(bot.route, targetPinned)
+                                if (latestProfileKey == requestProfileKey) {
+                                    val okMsg = if (result.pinned) tr("已置顶") else tr("已取消置顶")
+                                    feedback = okMsg
+                                    onNotice(okMsg)
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                if (latestProfileKey == requestProfileKey) {
+                                    val msg = describeBotPinFailure(e, targetPinned)
+                                    if (e is Revoked || e is MustChangePassword || e is Unauthorized) {
+                                        onHubInvalidated()
+                                        onDismiss()
+                                        onNotice(msg)
+                                    } else {
+                                        feedback = msg
+                                    }
+                                }
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(if (isPinned) tr("取消置顶") else tr("置顶"))
+                }
             }
 
             if (editable) {
