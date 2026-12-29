@@ -8,12 +8,21 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.BuildConfig
+import com.qybaihe.botark.model.filterPromptTemplates
+import com.qybaihe.botark.model.parseSlashQuery
 import com.qybaihe.botark.service.*
 import com.qybaihe.botark.tr
+import com.qybaihe.botark.ui.components.PendingTemplateFill
+import com.qybaihe.botark.ui.components.PromptTemplateFillDialog
+import com.qybaihe.botark.ui.components.PromptTemplateSlashPopup
+import com.qybaihe.botark.ui.components.buildTemplateInsertion
+import com.qybaihe.botark.ui.components.resolveTemplateVariables
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -231,6 +240,7 @@ internal fun HubPanel(
         online = false
         syncFailed = false
         vault.prefs.edit().putString(ACTIVE_HUB, next?.state?.profile?.key).apply()
+        if (selected !== next) selected?.forgetPromptTemplates()
         selected = next
         notice = ""
     }
@@ -537,7 +547,7 @@ internal fun HubPanel(
                     onRoomOpened()
                 }
             }
-            var draft by remember(room) { mutableStateOf("") }
+            var draft by remember(room) { mutableStateOf(TextFieldValue()) }
             var accountAuthMode by remember { mutableStateOf(HubAccountAuthMode.PASSWORD) }
             var loginIdentifier by remember { mutableStateOf(state.user?.preferredIdentifier.orEmpty()) }
             var loginPassword by remember { mutableStateOf("") }
@@ -760,6 +770,16 @@ internal fun HubPanel(
                         }
                     }) { Text("退出登录") }
                 }
+                // An editor left open by rotation or the app lock comes back with its input.
+                var showTemplates by remember { mutableStateOf(current.promptEditor != null) }
+                TextButton(enabled = !state.blocked, onClick = { showTemplates = true }) { Text(tr("快捷模板")) }
+                if (showTemplates) HubPromptTemplatesDialog(
+                    client = current,
+                    revision = revision,
+                    readOnly = state.grant.syncWrite == false,
+                    onChanged = { revision++ },
+                    onDismiss = { showTemplates = false }
+                )
                 var sheet by remember(room) { mutableStateOf(false) }
                 var topic by remember(room) { mutableStateOf<Topic?>(null) }
                 val poster = remember(context) { LocalNotificationPoster(context) }
@@ -772,6 +792,9 @@ internal fun HubPanel(
                         if (!current.state.blocked && current.state.grant != null) {
                             runNonFatalHubRefresh { current.refreshRelayJobs(targetRoom) }
                         }
+                    }
+                    if (!current.state.blocked && current.state.grant != null) {
+                        runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
                     }
                     reconcile(room)
                     if (current.state.blocked) "版本或身份不兼容，已停止收发并保留队列" else "已同步"
@@ -804,6 +827,9 @@ internal fun HubPanel(
                                         }
                                         if (target != null && !current.state.blocked && current.state.grant != null) {
                                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
+                                        }
+                                        if (!current.state.blocked && current.state.grant != null) {
+                                            runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
                                         }
                                         reconcile(target)
                                         if (!current.state.blocked) {
@@ -861,6 +887,9 @@ internal fun HubPanel(
                                                 sync()
                                             } else run(current) {
                                                 runNonFatalHubRefresh { current.refreshBots() }
+                                                if (!current.state.blocked) {
+                                                    runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
+                                                }
                                                 reconcile(target)
                                                 if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
                                                 else tr("已刷新会话与 Bot 状态")
@@ -1134,12 +1163,55 @@ internal fun HubPanel(
                             Text(tr("节点离线时允许加入可取消队列（最长 15 分钟）"), style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
+                    val chatName = dmBot?.name ?: dmPreview?.string("title").orEmpty()
+                    // Not while an IME composition is active, as in ChatScreen.
+                    val slash = remember(draft) {
+                        if (draft.composition != null || !draft.selection.collapsed) null
+                        else parseSlashQuery(draft.text, draft.selection.start)
+                    }
+                    var templateNotice by remember(target) { mutableStateOf("") }
+                    var pendingFill by remember(target) { mutableStateOf<PendingTemplateFill?>(null) }
+                    LaunchedEffect(current, target, slash != null) {
+                        templateNotice = ""
+                        if (slash == null) return@LaunchedEffect
+                        try {
+                            withContext(Dispatchers.IO) { current.refreshPromptTemplates() }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            templateNotice = describePromptFailure(e, current, writing = false)
+                        }
+                        revision++
+                    }
+                    fun insertTemplate(fill: PendingTemplateFill, values: Map<String, String>) {
+                        // The draft may have changed while the values were being entered.
+                        if (draft.text != fill.baseText) return
+                        val result = buildTemplateInsertion(context, fill.template, fill.slash, fill.baseText, values, chatName)
+                        if (result.text.length > 16000) templateNotice = tr("插入后超过 16000 字，未插入模板。")
+                        else draft = TextFieldValue(result.text, TextRange(result.caret))
+                    }
+                    val library = remember(revision) { current.promptLibrary }
+                    val matches = remember(slash, library) {
+                        slash?.let { filterPromptTemplates(library?.visible.orEmpty(), it.query, limit = 6) }.orEmpty()
+                    }
+                    if (slash != null) PromptTemplateSlashPopup(matches, onPick = { template ->
+                        val fill = PendingTemplateFill(template, slash, draft.text, resolveTemplateVariables(template))
+                        if (fill.variables.isEmpty()) insertTemplate(fill, emptyMap()) else pendingFill = fill
+                    })
+                    if (templateNotice.isNotEmpty()) Text(templateNotice)
+                    pendingFill?.let { fill ->
+                        PromptTemplateFillDialog(fill.template, fill.variables, onDismiss = { pendingFill = null },
+                            onInsert = { pendingFill = null; insertTemplate(fill, it) })
+                    }
+                    OutlinedTextField(draft, {
+                        draft = if (it.text.length <= 16000) it
+                            else TextFieldValue(it.text.take(16000), TextRange(minOf(it.selection.end, 16000)))
+                    }, enabled = !busy, label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
-                    Button(enabled = !busy && draft.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
+                    Button(enabled = !busy && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
-                        val text = draft
+                        val text = draft.text
                         val currentQuote = quoteDraft
                         val queueOffline = allowOfflineQueue && dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE
                         run(current) {
@@ -1168,7 +1240,7 @@ internal fun HubPanel(
                                 offlineQueueTtlMs = if (queueOffline) DEFAULT_OFFLINE_QUEUE_TTL_MS else null
                             )
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
-                                if (draft == text) draft = ""
+                                if (draft.text == text) draft = TextFieldValue()
                                 mentions = emptyList()
                                 quoteDraft = null
                                 selectedImages = emptyList()

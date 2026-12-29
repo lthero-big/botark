@@ -2,6 +2,7 @@ package com.qybaihe.botark.service
 
 import com.qybaihe.botark.BuildConfig
 import com.qybaihe.botark.model.SyncedGroup
+import com.qybaihe.botark.model.SyncedPromptTemplate
 import com.qybaihe.botark.tr
 import java.io.IOException
 import java.util.UUID
@@ -441,6 +442,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         relayJobsByRoom.clear()
         offlinePromptsByRoom.clear()
         lastRevokedReason = null
+        forgetPromptTemplates()
         save(next)
     }
 
@@ -453,6 +455,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             relayJobsByRoom.clear()
             offlinePromptsByRoom.clear()
             lastRevokedReason = reason
+            forgetPromptTemplates()
         } else if (room != null) {
             relayJobsByRoom.remove(room)
             offlinePromptsByRoom.remove(room)
@@ -660,6 +663,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             if (state.grant != null && !state.mustChangePassword) {
                 stream?.close()
                 stream = null
+                forgetPromptTemplates()
                 save(state.copy(mustChangePassword = true))
                 notifyAuthInvalidated()
             }
@@ -1319,6 +1323,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         if (state.blocked) return emptySet()
         val seq = if (build.runtime == "rust") recover({ configSequence() }) { state.lastConfigSeq }
             else state.lastConfigSeq
+        // Any configuration change may be a template. Covers events missed while disconnected as well.
+        if (seq != state.lastConfigSeq) promptsStale = true
         val list = call("conversations/previews", token())
         list.checkOwner(profile)
         if (build.runtime == "rust") require(list["ok"] == JsonPrimitive(true))
@@ -1746,6 +1752,111 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         // Read after the Bots, so that a group created in between is known here.
         val groups = optional { call("bot-groups", token()) }
         save(state.copy(botList = readBotList(profile, bots, groups, state.previews, now())))
+    }
+
+    private val promptLock = Any()
+    private var promptEpoch = 0
+    @Volatile private var promptsStale = false
+    /** Null until read. Memory only. */
+    @Volatile var promptLibrary: HubPromptLibrary? = null
+        private set
+    /** Kept here so that rotation or the app lock does not lose the input, and signing out does. */
+    @Volatile var promptEditor: PromptEditor? = null
+        private set
+
+    /** Drops this account's templates and unsaved input. Never waits for a request in progress. */
+    internal fun forgetPromptTemplates() = synchronized(promptLock) {
+        promptEpoch++
+        promptLibrary = null
+        promptEditor = null
+    }
+
+    internal fun openPromptEditor(editor: PromptEditor) = synchronized(promptLock) { promptEditor = editor }
+    internal fun closePromptEditor() = synchronized(promptLock) { promptEditor = null }
+    /** Does nothing once the editor is closed, so a late failure cannot bring cleared input back. */
+    internal fun updatePromptEditor(change: (PromptEditor) -> PromptEditor) = synchronized(promptLock) {
+        promptEditor = promptEditor?.let(change)
+    }
+
+    /** The epoch is taken before waiting for the client, so a queued request is dropped after a switch. */
+    private fun withPromptEpoch(work: (Int) -> Unit) {
+        val epoch = synchronized(promptLock) { promptEpoch }
+        synchronized(this) { work(epoch) }
+    }
+
+    private fun acceptPrompts(epoch: Int, data: JsonObject): HubPromptLibrary {
+        val library = parsePromptLibrary(data)
+        synchronized(promptLock) {
+            if (promptEpoch == epoch) {
+                promptLibrary = library
+                promptsStale = false
+            }
+        }
+        return library
+    }
+
+    private fun readPrompts(epoch: Int): HubPromptLibrary {
+        ensurePasswordReady()
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        return acceptPrompts(epoch, call("prompt-templates", token()))
+    }
+
+    fun refreshPromptTemplates() = withPromptEpoch { readPrompts(it) }
+
+    /** Follows changes made elsewhere, once this screen has shown the templates. */
+    fun refreshStalePromptTemplates() {
+        if (promptLibrary != null && promptsStale) refreshPromptTemplates()
+    }
+
+    private fun promptPath(id: String): String {
+        require(id != "." && id != ".." && id.none { it == '/' || it == '?' }) {
+            tr("此模板需在网页或桌面端修改。")
+        }
+        return "prompt-templates/$id"
+    }
+
+    /**
+     * Creates a template, or changes [base]. The Hub keeps no template version and the last write wins,
+     * so the current content is compared first. A change in the moment before the PATCH is not detected.
+     * PATCH, not POST: posting an ID that was deleted elsewhere would bring the template back.
+     */
+    fun savePromptTemplate(id: String, draft: PromptDraft, base: SyncedPromptTemplate?) = withPromptEpoch { epoch ->
+        requireGroupWriteReady()
+        val clean = draft.normalized()
+        promptDraftProblem(clean)?.let { throw IllegalArgumentException(it) }
+        val current = readPrompts(epoch)
+        // An edited starter does not exist on the Hub yet, so it is created like a new template.
+        if (base == null || current.untouched) {
+            acceptPrompts(epoch, callWithMethod("POST", "prompt-templates", token(), clean.toJson(id)))
+            return@withPromptEpoch
+        }
+        val latest = current.templates.firstOrNull { it.id == id } ?: throw PromptTemplateConflict(null)
+        // Already saved, for example by an earlier attempt whose response was lost.
+        if (latest.toDraft() == clean) return@withPromptEpoch
+        if (latest.toDraft() != base.toDraft()) throw PromptTemplateConflict(latest)
+        val saved = try {
+            callWithMethod("PATCH", promptPath(id), token(), clean.toJson())
+        } catch (e: HubRejected) {
+            if (e.status == 404) throw PromptTemplateConflict(null)
+            throw e
+        }
+        acceptPrompts(epoch, saved)
+    }
+
+    /** Deletes the version the user saw. Already deleted elsewhere counts as done. */
+    fun deletePromptTemplate(seen: SyncedPromptTemplate) = withPromptEpoch { epoch ->
+        requireGroupWriteReady()
+        val latest = readPrompts(epoch).templates.firstOrNull { it.id == seen.id } ?: return@withPromptEpoch
+        if (latest.toDraft() != seen.toDraft()) throw PromptTemplateConflict(latest)
+        val left = try {
+            callWithMethod("DELETE", promptPath(seen.id), token())
+        } catch (e: HubRejected) {
+            if (e.status != 404) throw e
+            readPrompts(epoch)
+            return@withPromptEpoch
+        }
+        acceptPrompts(epoch, left)
     }
 
     /** Null when an older Hub does not have this endpoint. */
