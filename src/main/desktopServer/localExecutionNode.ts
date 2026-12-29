@@ -15,6 +15,7 @@ import type {
   DesktopExecutionNodeStatusView
 } from '@shared/desktopServerBridge'
 import {
+  DesktopHubTransportError,
   postExecutionNodeStatus,
   postCollabJob,
   type PostExecutionNodeStatusParams,
@@ -25,6 +26,12 @@ import type { DesktopServerProfileStore } from './serverProfileStore'
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
 const MIN_HEARTBEAT_INTERVAL_MS = 5_000
 const MAX_HEARTBEAT_INTERVAL_MS = 300_000
+
+function sameKeys(left: readonly string[] = [], right: readonly string[] = []): boolean {
+  const a = new Set(left)
+  const b = new Set(right)
+  return a.size === b.size && [...a].every(key => b.has(key))
+}
 
 function mapNodePlatform(platform: NodeJS.Platform): 'mac' | 'windows' | 'linux' {
   if (platform === 'darwin') return 'mac'
@@ -140,7 +147,9 @@ export class LocalExecutionNodeManager {
   }
 
   private scheduleTimer(): void {
-    this.clearTimer()
+    // Replacing a heartbeat timer must not terminate unrelated active leases.
+    if (this.timer) clearInterval(this.timer)
+    this.timer = null
     if (!this.enabled || !this.hubId || !this.accountId) return
     this.timer = setInterval(() => {
       void this.heartbeatNow().catch(() => undefined)
@@ -164,6 +173,11 @@ export class LocalExecutionNodeManager {
       await this.setOffline('switched_hub_target')
     }
 
+    const oldNode = this.nodeId
+    const oldRoots = this.authorizedWorkspaceRoots
+    const oldExposed = this.exposedBotKeys
+    const oldDirect = this.directDmBotKeys
+    const targetChanged = this.hubId !== nextHubId || this.accountId !== nextAccountId
     this.hubId = nextHubId
     this.accountId = nextAccountId
     if (input.nodeId?.trim()) this.nodeId = input.nodeId.trim()
@@ -206,6 +220,12 @@ export class LocalExecutionNodeManager {
       return this.setOffline('disabled_by_user')
     }
 
+    if (targetChanged || oldNode !== this.nodeId || !sameKeys(oldRoots, this.authorizedWorkspaceRoots)) {
+      this.relay?.stop()
+    } else if (!sameKeys(oldExposed, this.exposedBotKeys) || !sameKeys(oldDirect, this.directDmBotKeys)) {
+      // Only resume claiming after the Hub confirms the new grants.
+      this.relay?.pauseClaims()
+    }
     this.inFlight = null
     this.scheduleTimer()
     return this.heartbeatNow()
@@ -234,7 +254,7 @@ export class LocalExecutionNodeManager {
     return task
   }
 
-  /** Same-machine instant wake signal so local Mac DM posts bypass the 2s claim poll interval. */
+  /** Wake a local relay waiting for its short-response fallback timer. */
   wakeRelayNow(): boolean {
     if (!this.enabled || this.status !== 'online' || !this.relay) return false
     return this.relay.wakeNow()
@@ -354,7 +374,14 @@ export class LocalExecutionNodeManager {
         Math.abs(this.now() - result.node.lastHeartbeatAtMs) <= 90_000 &&
         this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key)) &&
         directDmConfirmed) {
-      this.relay?.start(params, this.hubId, this.accountId, secret.deviceId)
+      const ref = { hubId: this.hubId, accountId: this.accountId }
+      this.relay?.start(params, ref.hubId, ref.accountId, secret.deviceId, async () => {
+        const latest = await this.store.readSessionSecretForMain(ref)
+        const current = this.store.getProfile(ref.hubId)
+        if (!latest || latest.deviceId !== secret.deviceId || current?.endpointUrl !== params.endpointUrl ||
+            current.trustedCertPinSha256 !== params.trustedCertPinSha256) return undefined
+        return latest.accessToken
+      })
     } else {
       this.relay?.stop()
     }
@@ -415,12 +442,14 @@ export class LocalRelayWorker {
   private readonly activeRouteSlots = new Set<string>()
   private readonly activeControllers = new Set<AbortController>()
   private readonly routeQueues = new Map<string, Promise<void>>()
-  private timer?: ReturnType<typeof setInterval>
+  private timer?: ReturnType<typeof setTimeout>
   private params?: PostExecutionNodeStatusParams
   private hubId?: string
   private accountId?: string
   private deviceId?: string
-  private claiming = false
+  private paused = true
+  private claim?: AbortController
+  private readToken?: () => Promise<string | undefined>
   private claimFailures = 0
   private retryAfter = 0
   private generation = 0
@@ -431,33 +460,57 @@ export class LocalRelayWorker {
   ) {}
 
   isRunning(): boolean {
-    return Boolean(this.timer)
+    return !this.paused
   }
 
-  start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string): void {
+  start(
+    params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string,
+    readToken?: () => Promise<string | undefined>
+  ): void {
+    const old = this.params
+    if (old && (hubId !== this.hubId || accountId !== this.accountId || deviceId !== this.deviceId ||
+        old.endpointUrl !== params.endpointUrl || old.nodeId !== params.nodeId ||
+        old.kind !== params.kind || old.allowIsolatedLoopback !== params.allowIsolatedLoopback ||
+        old.trustedCertPinSha256 !== params.trustedCertPinSha256)) {
+      this.stop()
+    } else if (old && (!sameKeys(old.exposedBotKeys, params.exposedBotKeys) ||
+        !sameKeys(old.directDmBotKeys, params.directDmBotKeys))) {
+      this.pauseClaims()
+    }
     this.params = params
+    this.readToken = readToken
     this.hubId = hubId
     this.accountId = accountId
     this.deviceId = deviceId
-    const hasRelayKeys = params.exposedBotKeys.length > 0 || (params.directDmBotKeys?.length ?? 0) > 0
-    if (this.timer || !this.adapters.size || !hasRelayKeys) return
-    this.timer = setInterval(() => {
-      void this.poll()
-    }, 2000)
-    this.timer.unref?.()
-    void this.poll()
+    if (!this.paused || !this.adapters.size || !(params.exposedBotKeys.length || params.directDmBotKeys?.length)) return
+    this.paused = false
+    if (this.retryAfter > Date.now()) this.schedulePoll(this.retryAfter - Date.now())
+    else void this.poll()
   }
 
-  /** Trigger an immediate claim cycle (same-machine instant wake signal, bypassing 2s poll). */
+  // Notify wakes an outstanding claim. Only bypass the idle timer, never failure backoff.
   wakeNow(): boolean {
-    if (!this.timer || !this.params) return false
-    void this.poll()
+    if (this.paused) return false
+    if (!this.claim && Date.now() >= this.retryAfter) void this.poll()
     return true
   }
 
-  stop(): void {
-    if (this.timer) clearInterval(this.timer)
+  private schedulePoll(delay: number): void {
+    this.timer = setTimeout(() => void this.poll(), delay)
+    this.timer.unref?.()
+  }
+
+  pauseClaims(): void {
+    this.paused = true
+    if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
+    this.claim?.abort()
+    this.claim = undefined
+  }
+
+  stop(): void {
+    this.pauseClaims()
+    this.readToken = undefined
     this.generation++
     this.claimFailures = this.retryAfter = 0
     this.params = undefined
@@ -472,44 +525,70 @@ export class LocalRelayWorker {
   }
 
   private async poll(): Promise<void> {
-    if (Date.now() < this.retryAfter || this.claiming || !this.params || !this.hubId || !this.accountId) return
+    if (this.paused || this.claim || !this.params || !this.hubId || !this.accountId) return
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = undefined
     const freeSlots = MAX_CONCURRENT_RELAY_JOBS - this.activeRouteSlots.size
-    if (freeSlots <= 0) return
-    this.claiming = true
+    if (freeSlots <= 0) return this.schedulePoll(2000)
+    const claim = new AbortController()
+    this.claim = claim
+    let delay = 0
     const generation = this.generation
-    const params = this.params
+    let params = this.params
     const hub = this.hubId
     const account = this.accountId
     const deviceId = this.deviceId
     try {
       const claimBody: Record<string, unknown> = {
         maxJobs: freeSlots,
-        waitMs: 0,
+        waitMs: 20_000,
         exposedBotKeys: params.exposedBotKeys,
         supportedProviders: [...this.adapters.keys()]
       }
       if (params.directDmBotKeys?.length) {
         claimBody['directDmBotKeys'] = params.directDmBotKeys
       }
-      const res = await this.post(params, 'claim', claimBody)
-      if (generation !== this.generation) return
+      let started = performance.now()
+      const send = () => this.post(params, 'claim', claimBody, undefined, claim.signal)
+      const res = await send().catch(async (error: unknown) => {
+        if (claim.signal.aborted || !(error instanceof DesktopHubTransportError) || error.statusCode !== 401) {
+          throw error
+        }
+        // The Hub authenticates again after Notify. Retry once with a fresh nonce only
+        // if this same device has rotated credentials since the original dispatch.
+        const beforeRead = this.params
+        const stored = this.readToken ? await this.readToken() : this.params?.accessToken
+        const current = this.params
+        if (claim.signal.aborted || !stored || !current) throw error
+        // A heartbeat can install a newer token while the vault read is pending.
+        const heartbeatRotated = current.accessToken !== beforeRead?.accessToken
+        const token = heartbeatRotated || stored === params.accessToken ? current.accessToken : stored
+        if (!token || token === params.accessToken) throw error
+        params = { ...current, accessToken: token }
+        this.params = params
+        started = performance.now()
+        return send()
+      })
+      if (this.claim !== claim) return
       this.claimFailures = this.retryAfter = 0
       const leases = Array.isArray(res['leases']) ? (res['leases'] as LocalNodeCollabJobLease[]) : []
-      if (!leases.length || !this.timer) return
+      // Throttle fast responses with no usable work. Hub 1c07044 polls internally every 100ms.
+      if (performance.now() - started < 1500) delay = 2000
 
       for (const job of leases) {
+        if (!this.eligibleExecutor(job, params, hub, account, deviceId)) continue
         const route = job.targetRoute
-        if (!route) continue
         const routeKey = formatBotRouteKey(route)
         const slotKey = `${route.providerId}::${routeKey}`
         if (this.activeRouteSlots.size >= MAX_CONCURRENT_RELAY_JOBS && !this.activeRouteSlots.has(slotKey)) {
           break
         }
+        delay = 0
         const prevChain = this.routeQueues.get(slotKey) ?? Promise.resolve()
         const task = prevChain
           .catch(() => undefined)
           .then(async () => {
-            if (!this.timer || generation !== this.generation) return
+            if (generation !== this.generation) return
             this.activeRouteSlots.add(slotKey)
             const controller = new AbortController()
             this.activeControllers.add(controller)
@@ -530,24 +609,28 @@ export class LocalRelayWorker {
         })
       }
     } catch {
-      if (generation === this.generation) {
+      if (this.claim === claim) {
         this.claimFailures = Math.min(5, this.claimFailures + 1)
-        this.retryAfter = Date.now() + Math.min(60_000, 2000 * 2 ** this.claimFailures)
+        claim.abort()
+        delay = Math.min(60_000, 2000 * 2 ** this.claimFailures)
+        this.retryAfter = Date.now() + delay
       }
     } finally {
-      this.claiming = false
+      if (this.claim === claim) {
+        this.claim = undefined
+        this.schedulePoll(delay)
+      }
     }
   }
 
-  private async executeLease(
+  private eligibleExecutor(
     job: LocalNodeCollabJobLease,
     params: PostExecutionNodeStatusParams,
     hub: string,
     account: string,
-    controller: AbortController,
     deviceId?: string
-  ): Promise<void> {
-    if (controller.signal.aborted) return
+  ): IsolatedExecutor | undefined {
+    if (!job?.targetRoute) return
     const now = (params.now ?? Date.now)()
     const route = job.targetRoute
     const routeKey = formatBotRouteKey(route)
@@ -573,6 +656,23 @@ export class LocalRelayWorker {
         !Number.isFinite(job.leaseExpiresAtMs) || job.leaseExpiresAtMs <= now ||
         (job.turnIndex === 1 && effectiveSessionId != null)) return
 
+    if ((this.seen.get(job.dedupKey) ?? 0) > now) return
+    return execute
+  }
+
+  private async executeLease(
+    job: LocalNodeCollabJobLease,
+    params: PostExecutionNodeStatusParams,
+    hub: string,
+    account: string,
+    controller: AbortController,
+    deviceId?: string
+  ): Promise<void> {
+    if (controller.signal.aborted) return
+    const now = (params.now ?? Date.now)()
+    // A queued job may have expired or become a duplicate while waiting for its route.
+    const execute = this.eligibleExecutor(job, params, hub, account, deviceId)
+    if (!execute) return
     for (const [key, until] of this.seen) if (until <= now) this.seen.delete(key)
     if (this.seen.has(job.dedupKey)) return
     this.seen.set(job.dedupKey, now + 300_000)

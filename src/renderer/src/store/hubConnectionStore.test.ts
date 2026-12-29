@@ -1,12 +1,13 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import http from 'node:http'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocketServer } from 'ws'
 import { formatBotRouteKey } from '@shared/hub/types'
 import {
   extractExternalAttachments,
   parseHubMessageContent
 } from '@/lib/hubMessageParser'
+import * as hubClient from '@/services/hubClient'
 import { normalizeServerUrl } from '@/services/hubClient'
 import {
   deduplicateServerProfiles,
@@ -988,6 +989,43 @@ describe('useHubConnectionStore end-to-end against isolated loopback Hub protoco
     useHubConnectionStore.getState().disconnectActive()
     resetStore()
     await preview.stop()
+  })
+
+  it.each(['full', 'directory'])('waits for nodes before requesting Bot availability during %s sync', async mode => {
+    const store = useHubConnectionStore.getState()
+    const added = store.addOrUpdateProfile({ displayName: 'Hub A', endpointUrl: preview.hubA.baseUrl })
+    if (!added.ok) throw Error('profile failed')
+    await store.probeProfile(added.profileId)
+    const paired = await store.pairWithServer(added.profileId, {
+      pairingToken: preview.hubA.pairingTokens.work, deviceName: 'Sync order'
+    })
+    expect(paired.ok).toBe(true)
+    let release!: () => void
+    store.disconnectActive() // isolate the explicit sync from WebSocket reconnects
+    const gate = new Promise<[]>(resolve => { release = () => resolve([]) })
+    const nodes = vi.spyOn(hubClient, 'fetchExecutionNodes').mockReturnValueOnce(gate)
+    const previews = vi.spyOn(hubClient, 'fetchConversationPreviews')
+    const bots = vi.spyOn(hubClient, 'fetchDirectoryBots')
+    try {
+      const sync = mode === 'full' ? store.syncActiveHub() : store.applyLiveWsEventForTest('hub-work-a', 'work', {
+        conversationId: 'config', opaqueCursor: 'cursor',
+        event: {
+          eventId: 'config-1', conversationId: 'config', visibleSeq: 1, type: 'config.changed',
+          actorId: 'work', occurredAtMs: Date.now(), payload: { domain: 'bot' }
+        }
+      })
+      await vi.waitFor(() => expect(nodes).toHaveBeenCalledOnce())
+      expect(previews).toHaveBeenCalledTimes(mode === 'full' ? 1 : 0)
+      expect(bots).not.toHaveBeenCalled()
+      release()
+      await sync
+      await vi.waitFor(() => expect(bots).toHaveBeenCalledOnce())
+    } finally {
+      release()
+      previews.mockRestore()
+      nodes.mockRestore()
+      bots.mockRestore()
+    }
   })
 
   it('completes real pairing, token refresh, message send, offline outbox isolation across Hub A <-> Hub B, 503 offline node alert, shared->isolated revocation, and device revocation', async () => {
