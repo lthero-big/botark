@@ -454,6 +454,9 @@ private fun BotArkRoot(
             },
             onReorderBotGroups = { orders ->
                 withSelectedHubClient { it.reorderBotGroups(orders) }
+            },
+            onSetBotPinned = { route, pinned ->
+                withSelectedHubClient { it.setBotPinned(route, pinned) }
             }
         )
     }
