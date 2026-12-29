@@ -354,17 +354,16 @@ pub(crate) fn encrypt_buffer(
         .encrypt_in_place(Nonce::from_slice(&iv), &[], &mut bytes)
         .map_err(|_| HubError::internal("AES-256-GCM encryption failed"))?;
     // 12-byte IV ends at a base64 quantum boundary.
-    let mut payload = String::with_capacity(16 + bytes.len().div_ceil(3) * 4);
-    BASE64_STD.encode_string(iv, &mut payload);
-    BASE64_STD.encode_string(&bytes, &mut payload);
-    drop(bytes);
-    let envelope = EncryptedEnvelopeV1 {
-        format: ENVELOPE_FORMAT_V1.to_string(),
-        cipher: ENVELOPE_CIPHER_AES_256_GCM.to_string(),
-        payload,
-    };
-    serde_json::to_string(&envelope)
-        .map_err(|e| HubError::internal(format!("Envelope serialization failed: {e}")))
+    // Standard base64 contains no JSON escape characters.
+    const PREFIX: &str = r#"{"format":"botark-hub-enc-v1","cipher":"AES-256-GCM","payload":""#;
+    const SUFFIX: &str = r#""}"#;
+    let len = PREFIX.len() + 16 + bytes.len().div_ceil(3) * 4 + SUFFIX.len();
+    let mut envelope = String::with_capacity(len);
+    envelope.push_str(PREFIX);
+    BASE64_STD.encode_string(iv, &mut envelope);
+    BASE64_STD.encode_string(&bytes, &mut envelope);
+    envelope.push_str(SUFFIX);
+    Ok(envelope)
 }
 
 /// Encrypts plaintext into the exact TS-compatible `botark-hub-enc-v1` JSON envelope.
@@ -835,4 +834,26 @@ pub fn generate_uuid_v7(now_ms_val: i64) -> String {
         &h[16..20],
         &h[20..32]
     )
+}
+
+#[test]
+fn at_rest_envelope_matches_serde_for_all_base64_padding_lengths() {
+    let key = [42u8; 32];
+    let encoded_key = BASE64_URL.encode(key);
+    let iv = [0xff; 12];
+    let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+    for plaintext in ["", "a", "ab", "跨端\n\""] {
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
+            .unwrap();
+        let legacy = serde_json::to_string(&EncryptedEnvelopeV1 {
+            format: ENVELOPE_FORMAT_V1.into(),
+            cipher: ENVELOPE_CIPHER_AES_256_GCM.into(),
+            payload: BASE64_STD.encode([iv.as_slice(), &ciphertext].concat()),
+        })
+        .unwrap();
+        let actual = encrypt_at_rest_with_iv(plaintext, &encoded_key, &iv).unwrap();
+        assert_eq!(actual.as_bytes(), legacy.as_bytes());
+        assert_eq!(decrypt_at_rest(&actual, &encoded_key).unwrap(), plaintext);
+    }
 }

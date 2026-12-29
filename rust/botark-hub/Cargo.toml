@@ -43,3 +43,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 2
 strip = "symbols"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"

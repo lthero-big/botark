@@ -204,6 +204,19 @@ fn build_backend(
 }
 
 fn main() {
+    // Bound per-thread arena retention and disable glibc's adaptive mmap
+    // threshold before any Tokio worker can allocate snapshot buffers.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    for (option, value) in [
+        (libc::M_ARENA_MAX, 2),
+        (libc::M_MMAP_THRESHOLD, 128 * 1024),
+    ] {
+        // SAFETY: single-threaded startup, valid glibc options and positive values.
+        if unsafe { libc::mallopt(option, value) } == 0 {
+            eprintln!("glibc rejected allocator option {option}");
+            std::process::exit(1);
+        }
+    }
     // TasksMax=64: main + up to 6 async workers + 16 blocking threads
     // leaves at least 41 slots for system/library threads and headroom.
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));

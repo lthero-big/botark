@@ -96,11 +96,25 @@ impl EncryptedFileStorageBackend {
 
     fn save_encrypted<T: Serialize>(&self, filename: &str, value: &T, key: &str) -> HubResult<()> {
         ensure_dir_0700(&self.dir_path)?;
-        let plaintext = serde_json::to_vec(value)
+        let path = self.dir_path.join(filename);
+        // Estimate plaintext from the previous base64 envelope, leaving room
+        // for incremental growth and the GCM tag. Bound the untrusted hint.
+        let capacity = fs::symlink_metadata(&path)
+            .map(|m| m.len().min(16 << 20) as usize * 3 / 4 + 4096)
+            .unwrap_or(4096);
+        let mut plaintext = Vec::with_capacity(capacity);
+        serde_json::to_writer(&mut plaintext, value)
             .map_err(|e| HubError::internal(format!("Failed to serialize {}: {}", filename, e)))?;
         let encrypted = encrypt_buffer(plaintext, key, rand::random())?;
-        let path = self.dir_path.join(filename);
-        write_atomic_0600(&path, encrypted.as_bytes())
+        let result = write_atomic_0600(&path, encrypted.as_bytes());
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if encrypted.len() >= 1 << 20 {
+            drop(encrypted);
+            // SAFETY: thread-safe glibc hint, no pointers. Zero released
+            // pages is normal when the buffers were already unmapped.
+            unsafe { libc::malloc_trim(0) };
+        }
+        result
     }
 }
 
