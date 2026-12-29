@@ -92,7 +92,8 @@ internal fun BotListScreen(
     onOpenHubRoom: (String) -> Unit = {},
     onNoChat: () -> Unit = {},
     onCreateDirectDm: (suspend (HubBot) -> DirectDmResult)? = null,
-    onDirectDmNotice: (String) -> Unit = {}
+    onDirectDmNotice: (String) -> Unit = {},
+    onHubInvalidated: () -> Unit = {}
 ) {
     val palette = ArkColors.current
     val home = remember(hub.hub, state.snapshot.bots) { hub.hub?.let { hubHome(it, state.snapshot.bots) } }
@@ -203,7 +204,8 @@ internal fun BotListScreen(
                     onOpenRoom = onOpenRoom,
                     onStopLiveRun = onStopLiveRun,
                     onCreateDirectDm = onCreateDirectDm,
-                    onDirectDmNotice = onDirectDmNotice
+                    onDirectDmNotice = onDirectDmNotice,
+                    onHubInvalidated = onHubInvalidated
                 )
             } else if (state.snapshot.bots.isEmpty()) {
                 if (hub.hub != null && hub.notice == null) {

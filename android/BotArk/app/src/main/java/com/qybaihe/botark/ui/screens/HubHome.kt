@@ -68,11 +68,11 @@ internal data class HubHomeState(
  * Read-only: it never sends the outbox and never moves a read position.
  */
 @Composable
-internal fun rememberHubHome(visible: Boolean, active: Boolean): HubHomeState {
+internal fun rememberHubHome(visible: Boolean, active: Boolean, refreshSignal: Int = 0): HubHomeState {
     val context = LocalContext.current.applicationContext
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var result by remember { mutableStateOf(HubHomeState()) }
-    LaunchedEffect(visible, active, lifecycle) {
+    LaunchedEffect(visible, active, lifecycle, refreshSignal) {
         // The account may be switched on another tab. Do not flash the previous one's Bots.
         if (!visible && result.hub != null) result = HubHomeState()
         if (!active) return@LaunchedEffect
@@ -96,7 +96,10 @@ internal fun rememberHubHome(visible: Boolean, active: Boolean): HubHomeState {
 }
 
 internal fun initialHubHomeState(client: HubClient?): HubHomeState? = when {
-    client == null || client.state.grant == null -> HubHomeState(loaded = true)
+    client == null || client.state.grant == null -> HubHomeState(
+        loaded = true,
+        notice = revocationBannerText(client?.lastRevokedReason)
+    )
     client.state.mustChangePassword -> HubHomeState(
         loaded = true,
         notice = describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
@@ -115,6 +118,9 @@ internal suspend fun followHubHome(
     while (isActive && client.state.grant != null && !client.state.mustChangePassword) {
         val signals = Channel<StreamSignal>(Channel.CONFLATED)
         var stream: AutoCloseable? = null
+        val authObserver = client.observeAuthInvalidation {
+            signals.trySend(StreamSignal.DISCONNECTED)
+        }
         try {
             withContext(Dispatchers.IO) {
                 client.refreshBots()
@@ -132,8 +138,10 @@ internal suspend fun followHubHome(
                 show(HubHomeState(true, client.state))
                 var signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
                 while (signal == StreamSignal.READY || signal == StreamSignal.RELAY_PROGRESS) {
+                    if (client.state.grant == null || client.state.mustChangePassword) break
                     signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
                 }
+                if (client.state.grant == null || client.state.mustChangePassword) break
                 if (signal != null && signal != StreamSignal.CONFIG_CHANGED && signal != StreamSignal.EVENT) break
                 rounds++
                 withContext(Dispatchers.IO) {
@@ -152,6 +160,7 @@ internal suspend fun followHubHome(
             failures++
             show(HubHomeState(true, client.state, failureNotice(client, e), stale = true))
         } finally {
+            authObserver.close()
             stream?.close()
             signals.close()
         }
@@ -307,7 +316,8 @@ internal fun HubHomeList(
     onOpenRoom: (String) -> Unit,
     onStopLiveRun: (String) -> Unit,
     onCreateDirectDm: (suspend (HubBot) -> DirectDmResult)? = null,
-    onDirectDmNotice: (String) -> Unit = {}
+    onDirectDmNotice: (String) -> Unit = {},
+    onHubInvalidated: () -> Unit = {}
 ) {
     val hostContext = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -348,6 +358,7 @@ internal fun HubHomeList(
             } catch (e: DirectDmUnsupported) {
                 manualBridgeBot = hubBot.copy(officialWebUrl = e.officialWebUrl ?: hubBot.officialWebUrl)
             } catch (e: Exception) {
+                if (e is Revoked || e is MustChangePassword) onHubInvalidated()
                 onDirectDmNotice(describeHubFailure(e))
             } finally {
                 if (openingKey == row.key) openingKey = null

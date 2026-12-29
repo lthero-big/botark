@@ -12,7 +12,7 @@ internal const val BOT_LIST_CAPABILITIES = "bot-user-fields-v1,bot-group-sync-v1
 internal val VERIFIED_LOCAL_DIRECT_DM_PROVIDERS = setOf("gemini-web", "grok", "meta-muse")
 
 /** Local providers without verified isolated direct DM sessions (fail-closed `catalog_only_manual_bridge`). */
-internal val MANUAL_BRIDGE_LOCAL_PROVIDERS = setOf("dot", "cue", "today", "orca", "ds-bot", "hark", "antigravity")
+internal val MANUAL_BRIDGE_LOCAL_PROVIDERS = setOf("dot", "codex", "cue", "today", "orca", "ds-bot", "hark", "antigravity")
 
 internal enum class DirectDmCapability(val wire: String) {
     CLOUD_DIRECT("cloud_direct"),
@@ -63,6 +63,8 @@ internal enum class DirectDmStatus {
             } else {
                 DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE
             }
+        } else if (route.provider.lowercase() in MANUAL_BRIDGE_LOCAL_PROVIDERS) {
+            DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE
         } else {
             DirectDmCapability.CLOUD_DIRECT
         }

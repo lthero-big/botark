@@ -25,6 +25,50 @@ internal const val ACTIVE_HUB = "activeHubKey"
 internal fun selectedHub(clients: List<HubClient>, key: String?) =
     clients.singleOrNull { it.state.profile.key == key }
 
+internal enum class StreamSyncAction { NONE, SYNC_ROOM, REFRESH_CONFIG }
+
+/**
+ * Resolves the required sync action for a signal dequeued from the CONFLATED stream channel.
+ * Consumes `roomDirty` on `RELAY_PROGRESS` as well so streaming heartbeats never starve pending
+ * `EVENT` room syncs.
+ */
+internal fun consumeStreamSyncAction(signal: StreamSignal?, roomDirty: AtomicBoolean): StreamSyncAction = when (signal) {
+    StreamSignal.RELAY_PROGRESS ->
+        if (roomDirty.getAndSet(false)) StreamSyncAction.SYNC_ROOM else StreamSyncAction.NONE
+    StreamSignal.CONFIG_CHANGED ->
+        if (roomDirty.getAndSet(false)) StreamSyncAction.SYNC_ROOM else StreamSyncAction.REFRESH_CONFIG
+    StreamSignal.EVENT, null -> {
+        roomDirty.set(false)
+        StreamSyncAction.SYNC_ROOM
+    }
+    else -> StreamSyncAction.NONE
+}
+
+/**
+ * Runs a secondary Hub refresh (relay jobs / bot list) without swallowing fatal security or
+ * cancellation exceptions (`CancellationException`, `Revoked`, `MustChangePassword`, `Unauthorized`,
+ * `SSLException`).
+ */
+internal fun runNonFatalHubRefresh(block: () -> Unit) {
+    try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Revoked) {
+        throw e
+    } catch (e: MustChangePassword) {
+        throw e
+    } catch (e: Unauthorized) {
+        throw e
+    } catch (e: javax.net.ssl.SSLException) {
+        throw e
+    } catch (_: HubRejected) {
+        // Non-fatal server rejection on optional refresh; keep primary operation result.
+    } catch (_: java.io.IOException) {
+        // Transient network error on optional refresh; keep primary operation result.
+    }
+}
+
 internal object HubDirectory {
     @Synchronized fun reset() = clients.clear()
     private val clients = mutableMapOf<String, HubClient>()
@@ -645,7 +689,7 @@ internal fun HubPanel(
                     current.sync(room)
                     room?.let { targetRoom ->
                         if (!current.state.blocked && current.state.grant != null) {
-                            runCatching { current.refreshRelayJobs(targetRoom) }
+                            runNonFatalHubRefresh { current.refreshRelayJobs(targetRoom) }
                         }
                     }
                     reconcile(room)
@@ -673,7 +717,7 @@ internal fun HubPanel(
                                     withContext(Dispatchers.IO) {
                                         current.sync(target)
                                         if (target != null && !current.state.blocked && current.state.grant != null) {
-                                            runCatching { current.refreshRelayJobs(target) }
+                                            runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                         }
                                         reconcile(target)
                                         if (!current.state.blocked) {
@@ -699,6 +743,10 @@ internal fun HubPanel(
                                         StreamSignal.RELAY_PROGRESS -> {
                                             streaming = true
                                             revision++
+                                            if (consumeStreamSyncAction(signal, roomDirty) == StreamSyncAction.SYNC_ROOM) {
+                                                while (busy) delay(100)
+                                                if (online) sync()
+                                            }
                                         }
                                         StreamSignal.DISCONNECTED -> {
                                             notice = "实时连接中断，正在重连。"
@@ -722,11 +770,10 @@ internal fun HubPanel(
                                             streaming = streaming || signal != null
                                             while (busy) delay(100)
                                             if (!online) continue
-                                            if (roomDirty.getAndSet(false) || signal != StreamSignal.CONFIG_CHANGED) {
+                                            if (consumeStreamSyncAction(signal, roomDirty) == StreamSyncAction.SYNC_ROOM) {
                                                 sync()
                                             } else run(current) {
-                                                current.refreshPreviews()
-                                                runCatching { current.refreshBots() }
+                                                runNonFatalHubRefresh { current.refreshBots() }
                                                 reconcile(target)
                                                 if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
                                                 else "已刷新会话与 Bot 状态"
@@ -837,7 +884,7 @@ internal fun HubPanel(
                                             onClick = {
                                                 run(current) {
                                                     val cancelled = current.cancelRelayJob(target, job.jobId)
-                                                    runCatching { current.refreshRelayJobs(target) }
+                                                    runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                                     describeRelayJobStatus(cancelled)
                                                 }
                                             },
@@ -902,7 +949,7 @@ internal fun HubPanel(
                                                     offlineQueueTtlMs = DEFAULT_OFFLINE_QUEUE_TTL_MS
                                                 )
                                                 current.sync(target)
-                                                runCatching { current.refreshRelayJobs(target) }
+                                                runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                                 reconcile(target)
                                                 current.nodeNotice ?: "已提交可取消离线队列任务"
                                             }
@@ -1001,7 +1048,7 @@ internal fun HubPanel(
                     }
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
-                    Button(enabled = !busy && draft.isNotBlank() && !state.blocked &&
+                    Button(enabled = !busy && draft.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft
@@ -1040,7 +1087,7 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
-                            runCatching { current.refreshRelayJobs(target) }
+                            runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
                             if (current.state.blocked) "需升级，保留待发" else current.nodeNotice ?: "已同步"
                         }

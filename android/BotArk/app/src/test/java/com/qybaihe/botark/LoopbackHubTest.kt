@@ -1,6 +1,7 @@
 package com.qybaihe.botark
 
 import com.qybaihe.botark.service.*
+import com.qybaihe.botark.ui.screens.describeHubFailure
 import com.qybaihe.botark.ui.screens.selectedHub
 import java.io.IOException
 import java.util.UUID
@@ -422,10 +423,14 @@ class LoopbackHubTest {
 
         // 1. Catalog-only dot is blocked honestly without opening any DM; cross-account owner_only denied 403.
         assertThrows(DirectDmUnsupported::class.java) { owner.openDirectDm(localDotRoute) }
-        assertEquals(
-            403,
-            assertThrows(HubRejected::class.java) { stranger.openDirectDm(localGrokRoute) }.status
-        )
+        val crossDenied = assertThrows(HubRejected::class.java) { stranger.openDirectDm(localGrokRoute) }
+        assertEquals(403, crossDenied.status)
+        assertEquals("ISOLATED_ACCOUNT_DENIED", crossDenied.errorCode)
+        assertFalse(crossDenied is HubAuthRejected)
+        val crossDeniedUi = describeHubFailure(crossDenied)
+        assertTrue(crossDeniedUi.contains("跨账号访问已拒绝"))
+        assertFalse(crossDeniedUi.contains("::"))
+        assertFalse(crossDeniedUi.contains("work"))
 
         // 2. Idempotent POST /conversations/direct for cloud & online local bot updates botList.chats.
         val cloudDm1 = owner.openDirectDm(cloudRoute, title = "Gemini Cloud")

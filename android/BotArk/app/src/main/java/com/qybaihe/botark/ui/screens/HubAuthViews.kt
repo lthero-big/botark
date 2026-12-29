@@ -87,6 +87,15 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         RevocationReason.FORCE_LOGOUT -> "管理员已强制下线此账号，已清退当前服务器本机凭据、缓存与待发队列，请重新登录。"
         RevocationReason.DEVICE_REVOKED -> describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary
     }
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "ISOLATED_ACCOUNT_DENIED" ->
+        "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "COLLAB_PERMISSION_REVOKED" ->
+        "该 Bot 已禁用或授权已撤销，无法发起私聊。"
+    error is HubRejected && error.errorCode?.trim()?.uppercase() in setOf(
+        "TARGET_NO_ISOLATED_SESSION",
+        "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
+    ) ->
+        "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。"
     error is HubAuthRejected -> describeHubAuthError(error.authCode, error.errorMessage, error.status).summary
     error is ClockSkew -> "设备时钟偏差过大，请校时。"
     error is InvalidPairing -> "配对码无效、已过期或已使用，请获取新码。"
@@ -97,12 +106,6 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         error.errorMessage,
         401
     ).summary
-    error is HubRejected && error.errorCode == "ISOLATED_ACCOUNT_DENIED" ->
-        "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
-    error is HubRejected && error.errorCode == "COLLAB_PERMISSION_REVOKED" ->
-        "该 Bot 已禁用或授权已撤销，无法发起私聊。"
-    error is HubRejected && error.errorCode in setOf("TARGET_NO_ISOLATED_SESSION", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE") ->
-        "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。"
     error is HubRejected && error.status == 404 ->
         "未找到目标 Bot 或任务，请刷新列表后重试。"
     error is HubRejected && error.status == 403 ->

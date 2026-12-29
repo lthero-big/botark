@@ -5,14 +5,24 @@ import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.service.*
 import com.qybaihe.botark.ui.components.BOT_SHAPES
 import com.qybaihe.botark.ui.screens.HubHomeState
+import com.qybaihe.botark.ui.screens.StreamSyncAction
+import com.qybaihe.botark.ui.screens.consumeStreamSyncAction
+import com.qybaihe.botark.ui.screens.describeHubFailure
 import com.qybaihe.botark.ui.screens.disambiguateHubTitle
 import com.qybaihe.botark.ui.screens.followHubHome
 import com.qybaihe.botark.ui.screens.homeSections
 import com.qybaihe.botark.ui.screens.initialHubHomeState
+import com.qybaihe.botark.ui.screens.runNonFatalHubRefresh
 import java.io.IOException
-import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -125,6 +135,9 @@ class HubBotsTest {
                     })
                     put("resumeCursor", "cur_1")
                     putJsonArray("messages") {}
+                }
+                path.startsWith("conversations/") && path.endsWith("/relay-jobs") -> {
+                    putJsonArray("jobs") {}
                 }
                 path.startsWith("conversations/") && path.contains("/relay-jobs/") && path.endsWith("/cancel") -> {
                     val trimmed = path.removePrefix("conversations/").removeSuffix("/cancel")
@@ -850,11 +863,386 @@ class HubBotsTest {
         val pwdGated = client(prepared.state.copy(mustChangePassword = true))
         assertThrows(MustChangePassword::class.java) { pwdGated.openDirectDm(cloud) }
         assertThrows(MustChangePassword::class.java) { pwdGated.cancelRelayJob("room-1", "grj_1") }
+        assertThrows(MustChangePassword::class.java) { pwdGated.enqueue("room-1", "hi") }
+        assertTrue(pwdGated.state.queue.isEmpty())
         assertTrue(paths.isEmpty())
 
         val readOnly = client(prepared.state.copy(grant = prepared.state.grant!!.copy(syncWrite = false)))
         assertEquals(403, assertThrows(HubRejected::class.java) { readOnly.openDirectDm(cloud) }.status)
         assertEquals(403, assertThrows(HubRejected::class.java) { readOnly.cancelRelayJob("room-1", "grj_1") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnly.enqueue("room-1", "hi") }.status)
+        assertTrue(readOnly.state.queue.isEmpty())
         assertTrue(paths.isEmpty())
+    }
+
+    @Test fun business403ErrorCodesAndRelayEnqueueFailureNeverLeakRouteKeyOrRawEnglish() {
+        val revokedBotErr = HubAuthRejected(
+            403,
+            HubAuthErrorCode.FORBIDDEN,
+            "COLLAB_PERMISSION_REVOKED",
+            "Target bot has been revoked or disabled: h::grok::acct::bot"
+        )
+        val revokedText = describeHubFailure(revokedBotErr)
+        assertTrue(revokedText.contains("已禁用或授权已撤销"))
+        assertFalse(revokedText.contains("::"))
+        assertFalse(revokedText.contains("acct"))
+        assertFalse(revokedText.contains("Target bot"))
+
+        val isolatedErr = HubAuthRejected(
+            403,
+            HubAuthErrorCode.FORBIDDEN,
+            "ISOLATED_ACCOUNT_DENIED",
+            "Cross-account access denied for h::grok::acct::bot"
+        )
+        val isolatedText = describeHubFailure(isolatedErr)
+        assertTrue(isolatedText.contains("跨账号访问已拒绝"))
+        assertFalse(isolatedText.contains("::"))
+        assertFalse(isolatedText.contains("acct"))
+
+        for (code in listOf("TARGET_NO_ISOLATED_SESSION", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE")) {
+            val manualErr = HubAuthRejected(
+                403,
+                HubAuthErrorCode.FORBIDDEN,
+                code,
+                "Manual bridge only: h::dot::acct::bot"
+            )
+            val manualText = describeHubFailure(manualErr)
+            assertTrue(manualText.contains("暂无隔离远程通道"))
+            assertFalse(manualText.contains("::"))
+            assertFalse(manualText.contains("acct"))
+        }
+
+        // Real HttpsHub.requestAt must not misclassify domain 403 error codes as HubAuthRejected(FORBIDDEN).
+        val bodies = ArrayDeque(
+            listOf(
+                """{"ok":false,"code":"COLLAB_PERMISSION_REVOKED","message":"Target bot has been revoked or disabled: h::grok::acct::bot"}""",
+                """{"ok":false,"code":"ISOLATED_ACCOUNT_DENIED","message":"Cross-account denied: h::grok::acct::bot"}"""
+            )
+        )
+        val okHttp = secureClient().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(403)
+                .message("Forbidden")
+                .body(bodies.removeFirst().toResponseBody())
+                .build()
+        }.build()
+        val httpsPort = HttpsHub(okHttp)
+        val profile = HubProfile("h", "u", "User", "https://hub.example.com")
+
+        val wireRevoked = assertThrows(HubRejected::class.java) {
+            httpsPort.request(profile, "conversations/direct", "tok", buildJsonObject {}, "idem-1")
+        }
+        assertFalse(wireRevoked is HubAuthRejected)
+        assertEquals("COLLAB_PERMISSION_REVOKED", wireRevoked.errorCode)
+        val wireRevokedText = describeHubFailure(wireRevoked)
+        assertTrue(wireRevokedText.contains("已禁用或授权已撤销"))
+        assertFalse(wireRevokedText.contains("::"))
+        assertFalse(wireRevokedText.contains("acct"))
+
+        val wireIsolated = assertThrows(HubRejected::class.java) {
+            httpsPort.request(profile, "conversations/direct", "tok", buildJsonObject {}, "idem-2")
+        }
+        assertFalse(wireIsolated is HubAuthRejected)
+        assertEquals("ISOLATED_ACCOUNT_DENIED", wireIsolated.errorCode)
+        assertTrue(describeHubFailure(wireIsolated).contains("跨账号访问已拒绝"))
+
+        // relay_enqueue_failed and capability_restricted receipts sanitize errorMessage and never expose route_key.
+        val localGrok = route("local-grok", provider = "grok")
+        bots += bot(localGrok, "Grok", node = "node-a", online = true)
+        chats += chat("room-sanitize", localGrok)
+        val client = client()
+        client.refreshBots()
+
+        val failureCases = listOf(
+            "COLLAB_PERMISSION_REVOKED" to "已禁用或授权已撤销",
+            "CONNECTOR_NOT_READY" to "连接器尚未就绪",
+            "PROVIDER_AUTH_EXPIRED" to "登录态已失效",
+            "EXECUTION_NODE_OFFLINE" to "节点离线",
+            "DIRECT_DM_AUTOMATION_FORBIDDEN" to "暂无隔离远程执行通道",
+            "UNEXPECTED_INTERNAL_ERR" to "入队失败"
+        )
+        for ((errCode, expectedSubstr) in failureCases) {
+            messageReceiptOverride = {
+                buildJsonObject {
+                    putJsonArray("routingReceipts") {
+                        addJsonObject {
+                            put("routeKey", localGrok.wireKey)
+                            put("deliveryStatus", "relay_enqueue_failed")
+                            put("errorCode", errCode)
+                            put("errorMessage", "Internal failure for h::grok::acct::bot")
+                        }
+                    }
+                }
+            }
+            client.enqueue("room-sanitize", "ping $errCode")
+            client.sync("room-sanitize")
+            val notice = client.nodeNotice.orEmpty()
+            assertTrue("Expected '$expectedSubstr' in '$notice'", notice.contains(expectedSubstr))
+            assertFalse("Must not leak route_key in '$notice'", notice.contains("::"))
+            assertFalse("Must not leak account in '$notice'", notice.contains("acct"))
+            assertFalse("Must not leak raw English in '$notice'", notice.contains("Internal failure"))
+        }
+
+        // capability_restricted receipt surfaces explicit manual-bridge notice.
+        messageReceiptOverride = {
+            buildJsonObject {
+                putJsonArray("routingReceipts") {
+                    addJsonObject {
+                        put("routeKey", localGrok.wireKey)
+                        put("deliveryStatus", "capability_restricted")
+                    }
+                }
+            }
+        }
+        client.enqueue("room-sanitize", "restricted ping")
+        client.sync("room-sanitize")
+        assertTrue(client.nodeNotice.orEmpty().contains("仅支持目录同步与本机/官网桥接"))
+
+        // node_offline_queueable notice clarifies text-only resubmit without contradictory "请勿重复发送".
+        messageReceiptOverride = {
+            buildJsonObject {
+                putJsonArray("routingReceipts") {
+                    addJsonObject {
+                        put("routeKey", localGrok.wireKey)
+                        put("deliveryStatus", "node_offline_queueable")
+                        put("errorCode", "NODE_OFFLINE")
+                    }
+                }
+            }
+        }
+        client.enqueue("room-sanitize", "offline ping")
+        client.sync("room-sanitize")
+        val offlineNotice = client.nodeNotice.orEmpty()
+        assertFalse(offlineNotice.contains("请勿重复发送"))
+        assertTrue(offlineNotice.contains("离线队列") && offlineNotice.contains("仅含文本"))
+    }
+
+    @Test fun relayJobTerminalMonotonicityActiveOrderingAndConflatedRoomDirtyCoalescing() {
+        val localGrok = route("local-grok", provider = "grok")
+        bots += bot(localGrok, "Grok", node = "node-a", online = true)
+        chats += chat("room-race", localGrok)
+        val client = client()
+        client.refreshBots()
+
+        // Completed job must never be resurrected by late non-transient queued/running snapshots.
+        val completed = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_done"); put("conversationId", "room-race")
+            put("state", "completed"); put("transient", false); put("updatedAtMs", 200L)
+        })!!
+        client.handleRelayJobEvent("room-race", completed)
+        val lateQueuedHttpReceipt = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_done"); put("conversationId", "room-race")
+            put("state", "queued"); put("transient", false); put("updatedAtMs", 0L)
+        })!!
+        val lateNonTransientRunning = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_done"); put("conversationId", "room-race")
+            put("state", "running"); put("transient", false); put("updatedAtMs", 500L)
+            put("progressPreview", "should not appear")
+        })!!
+        client.handleRelayJobEvent("room-race", lateQueuedHttpReceipt)
+        client.handleRelayJobEvent("room-race", lateNonTransientRunning)
+        assertEquals("completed", client.relayJobs("room-race").single().state)
+        assertNull(client.relayJobs("room-race").single().progressPreview)
+
+        // Cancelled job must never be resurrected by late non-transient claimed/running snapshots.
+        val cancelled = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_cancel"); put("conversationId", "room-race")
+            put("state", "cancelled"); put("transient", false); put("updatedAtMs", 300L)
+        })!!
+        client.handleRelayJobEvent("room-race", cancelled)
+        val lateClaimed = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_cancel"); put("conversationId", "room-race")
+            put("state", "claimed"); put("transient", false); put("updatedAtMs", 400L)
+        })!!
+        client.handleRelayJobEvent("room-race", lateClaimed)
+        assertEquals("cancelled", client.relayJobs("room-race").first { it.jobId == "grj_cancel" }.state)
+
+        // Out-of-order older active timestamp must not overwrite newer active state/preview.
+        val newerRunning = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_active"); put("conversationId", "room-race")
+            put("state", "running"); put("transient", true); put("updatedAtMs", 500L)
+            put("progressPreview", "新进度")
+        })!!
+        val olderClaimed = parseRelayJobSnapshot("room-race", buildJsonObject {
+            put("jobId", "grj_active"); put("conversationId", "room-race")
+            put("state", "claimed"); put("transient", false); put("updatedAtMs", 350L)
+            put("progressPreview", "旧进度")
+        })!!
+        client.handleRelayJobEvent("room-race", newerRunning)
+        client.handleRelayJobEvent("room-race", olderClaimed)
+        val activeJob = client.relayJobs("room-race").first { it.jobId == "grj_active" }
+        assertEquals("running", activeJob.state)
+        assertEquals("新进度", activeJob.progressPreview)
+        assertEquals(500L, activeJob.updatedAtMs)
+
+        // Conflated channel where RELAY_PROGRESS overwrites EVENT must still drain roomDirty via SYNC_ROOM.
+        val roomDirty = AtomicBoolean(false)
+        val signals = Channel<StreamSignal>(Channel.CONFLATED)
+        roomDirty.set(true)
+        signals.trySend(StreamSignal.EVENT)
+        signals.trySend(StreamSignal.RELAY_PROGRESS)
+        val received = runBlocking { signals.receive() }
+        assertEquals(StreamSignal.RELAY_PROGRESS, received)
+        assertEquals(StreamSyncAction.SYNC_ROOM, consumeStreamSyncAction(received, roomDirty))
+        assertFalse(roomDirty.get())
+        // Subsequent RELAY_PROGRESS with clean roomDirty stays lightweight without triggering sync.
+        assertEquals(StreamSyncAction.NONE, consumeStreamSyncAction(StreamSignal.RELAY_PROGRESS, roomDirty))
+        assertEquals(StreamSyncAction.REFRESH_CONFIG, consumeStreamSyncAction(StreamSignal.CONFIG_CHANGED, roomDirty))
+        roomDirty.set(true)
+        assertEquals(StreamSyncAction.SYNC_ROOM, consumeStreamSyncAction(StreamSignal.CONFIG_CHANGED, roomDirty))
+        assertFalse(roomDirty.get())
+    }
+
+    @Test fun nonFatalHubRefreshPropagatesFatalSecurityAndCancellationExceptions() {
+        val cloud = route("cloud-gem", provider = "gemini")
+        bots += bot(cloud, "Gemini", online = true)
+        chats += chat("room-1", cloud)
+        val client = client()
+        client.refreshBots()
+
+        // Ordinary IOException and non-fatal HubRejected(500) are absorbed cleanly.
+        failing += "conversations/room-1/relay-jobs"
+        runNonFatalHubRefresh { client.refreshRelayJobs("room-1") }
+        failing.clear()
+        runNonFatalHubRefresh { throw HubRejected(500, "INTERNAL", "temporary") }
+
+        // CancellationException, Unauthorized, and SSLException must propagate.
+        assertThrows(CancellationException::class.java) {
+            runNonFatalHubRefresh { throw CancellationException("cancelled") }
+        }
+        assertThrows(Unauthorized::class.java) {
+            runNonFatalHubRefresh { throw Unauthorized("UNAUTHORIZED") }
+        }
+        assertThrows(SSLException::class.java) {
+            runNonFatalHubRefresh { throw SSLException("tls error") }
+        }
+
+        // MustChangePassword on refreshRelayJobs and refreshBots must propagate.
+        mustChangePassword = true
+        assertThrows(MustChangePassword::class.java) {
+            runNonFatalHubRefresh { client.refreshRelayJobs("room-1") }
+        }
+        mustChangePassword = false
+        val pwdClient2 = client()
+        pwdClient2.refreshBots()
+        mustChangePassword = true
+        assertThrows(MustChangePassword::class.java) {
+            runNonFatalHubRefresh { pwdClient2.refreshBots() }
+        }
+
+        // Revoked on refreshRelayJobs and refreshBots must propagate.
+        mustChangePassword = false
+        val revClient = client()
+        revClient.refreshBots()
+        revoked = true
+        assertThrows(Revoked::class.java) {
+            runNonFatalHubRefresh { revClient.refreshRelayJobs("room-1") }
+        }
+        revoked = false
+        val revClient2 = client()
+        revClient2.refreshBots()
+        revoked = true
+        assertThrows(Revoked::class.java) {
+            runNonFatalHubRefresh { revClient2.refreshBots() }
+        }
+    }
+
+    @Test fun httpRevocationAndMustChangePasswordDuringOpenDirectDmClearHomeImmediately() {
+        val cloud = route("cloud-gem", provider = "gemini")
+        for (triggerMustChange in listOf(false, true)) {
+            bots.clear()
+            chats.clear()
+            revoked = false
+            mustChangePassword = false
+            bots += bot(cloud, "Gemini", online = true)
+            val client = client()
+            val emitted = mutableListOf<HubHomeState>()
+            val sleeps = mutableListOf<Long>()
+            val homeReady = CompletableDeferred<Unit>()
+            var streamClosed = false
+            val startedMs = System.currentTimeMillis()
+
+            runBlocking {
+                val homeJob = launch {
+                    followHubHome(
+                        client = client,
+                        show = { state ->
+                            emitted += state
+                            if (state.hub != null && !homeReady.isCompleted) {
+                                homeReady.complete(Unit)
+                            }
+                        },
+                        openStream = { _, _ -> AutoCloseable { streamClosed = true } },
+                        sleep = { sleeps += it },
+                        pollTimeoutMs = 15_000L
+                    )
+                }
+                homeReady.await()
+                delay(50)
+                if (triggerMustChange) {
+                    mustChangePassword = true
+                    assertThrows(MustChangePassword::class.java) { client.openDirectDm(cloud) }
+                } else {
+                    revoked = true
+                    assertThrows(Revoked::class.java) { client.openDirectDm(cloud) }
+                }
+                homeJob.join()
+            }
+
+            val elapsedMs = System.currentTimeMillis() - startedMs
+            assertTrue("Expected immediate home clear without 15s wait, took ${elapsedMs}ms", elapsedMs < 5_000L)
+            assertTrue(streamClosed)
+            assertTrue("Expected zero backoff sleeps after HTTP invalidation, got $sleeps", sleeps.isEmpty())
+            val expectedNotice = if (triggerMustChange) {
+                assertTrue(client.state.mustChangePassword)
+                describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
+            } else {
+                assertNull(client.state.grant)
+                assertNull(client.state.botList)
+                describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary
+            }
+            assertEquals(HubHomeState(loaded = true, hub = null, notice = expectedNotice), emitted.last())
+            assertEquals(HubHomeState(loaded = true, hub = null, notice = expectedNotice), initialHubHomeState(client))
+        }
+    }
+
+    @Test fun directDmTitleUtf8TruncationAndColdCacheCodexDotManualBridgeGuard() {
+        val longChinese = "测试汉字名称".repeat(20) // 120 chars = 360 UTF-8 bytes
+        val truncated = truncateUtf8Bytes(longChinese, 200)
+        assertTrue(truncated.toByteArray(Charsets.UTF_8).size <= 200)
+        assertTrue(truncated.isNotEmpty())
+        val emoji = "🚀".repeat(60) // 240 UTF-8 bytes
+        val truncatedEmoji = truncateUtf8Bytes(emoji, 200)
+        assertEquals(200, truncatedEmoji.toByteArray(Charsets.UTF_8).size)
+        assertEquals(50, truncatedEmoji.codePointCount(0, truncatedEmoji.length))
+
+        val cloud = route("cloud-utf8", provider = "gemini")
+        bots += bot(cloud, "Gemini", online = true)
+        val client = client()
+        client.refreshBots()
+
+        // Same title as knownBot.name is omitted on the wire.
+        client.openDirectDm(cloud, title = "Gemini")
+        assertNull(directBodies.last().second["title"])
+
+        // Custom long Chinese title is truncated to <= 200 UTF-8 bytes on the wire.
+        val cloud2 = route("cloud-utf8-2", provider = "gemini")
+        bots += bot(cloud2, "Short", online = true)
+        client.refreshBots()
+        client.openDirectDm(cloud2, title = longChinese)
+        val wireTitle = directBodies.last().second.string("title")
+        assertNotNull(wireTitle)
+        assertTrue(wireTitle!!.toByteArray(Charsets.UTF_8).size <= 200)
+
+        // Cold/legacy vault HubBot without directDmCapability or nodeId still fails closed for dot & codex.
+        for (provider in listOf("dot", "codex")) {
+            val coldBot = HubBot(route("legacy-$provider", provider = provider), provider, nodeId = null, directDmCapability = null)
+            assertEquals(DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE, coldBot.resolvedDirectDmCapability())
+            assertEquals(DirectDmStatus.MANUAL_BRIDGE, coldBot.directDmStatus())
+            assertFalse(coldBot.canOpenDirectDm())
+        }
+        assertThrows(DirectDmUnsupported::class.java) { client.openDirectDm(route("codex-1", provider = "codex")) }
     }
 }

@@ -412,9 +412,11 @@ private fun BotArkRoot(
         currentTab = ServerEntry.tab
     }
     var openHubRoom by remember { mutableStateOf<String?>(null) }
+    var hubHomeRefreshTick by remember { mutableStateOf(0) }
     val hubHome = rememberHubHome(
         visible = currentTab == MainTab.CHATS,
-        active = currentTab == MainTab.CHATS && activeBotId == null
+        active = currentTab == MainTab.CHATS && activeBotId == null,
+        refreshSignal = hubHomeRefreshTick
     )
     val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
     val snackbarScope = androidx.compose.runtime.rememberCoroutineScope()
@@ -536,12 +538,16 @@ private fun BotArkRoot(
                         }
                     },
                     onCreateDirectDm = { bot ->
+                        val expectedProfileKey = hubHome.hub?.profile?.key
                         withContext(Dispatchers.IO) {
                             val vault = com.qybaihe.botark.service.SecureVault(appContext)
                             val client = selectedHub(
                                 HubDirectory.load(vault),
                                 vault.prefs.getString(ACTIVE_HUB, null)
                             ) ?: throw IllegalStateException(tr("请先登录服务器账号。"))
+                            if (expectedProfileKey == null || client.state.profile.key != expectedProfileKey) {
+                                throw IllegalArgumentException(tr("当前服务器账号已切换，请刷新列表后重试。"))
+                            }
                             client.openDirectDm(bot.route, title = bot.name)
                         }
                     },
@@ -549,7 +555,8 @@ private fun BotArkRoot(
                         snackbarScope.launch {
                             commandSnackbar.showSnackbar(msg)
                         }
-                    }
+                    },
+                    onHubInvalidated = { hubHomeRefreshTick++ }
                 )
                 MainTab.ROOMS -> RoomsScreen(
                     state = state,
