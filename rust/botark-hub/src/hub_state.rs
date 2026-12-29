@@ -5070,22 +5070,28 @@ impl HubEngine {
             "event"
         };
 
-        let conv_is_inbox = inner
+        let conv_meta = inner
             .event_log
             .conversations
             .iter()
             .find(|c| c.tenant_id == event.tenant_id && c.conversation_id == event.conversation_id)
-            .map(|c| resolve_conversation_surface(&c.kind, c.surface.as_deref()) == "inbox")
-            .unwrap_or(false);
-        let allow_inbox_fanout = conv_is_inbox
-            && matches!(
-                event.event_type.as_str(),
-                "conversation.created"
-                    | "message.created"
-                    | "message.edited"
-                    | "message.deleted"
-                    | "group_relay.job_updated"
-            );
+            .map(|c| {
+                (
+                    c.kind.as_str(),
+                    resolve_conversation_surface(&c.kind, c.surface.as_deref()) == "inbox",
+                )
+            });
+        let allow_inbox_fanout = match conv_meta {
+            Some((conv_kind, true)) => match event.event_type.as_str() {
+                "conversation.created" => matches!(conv_kind, "dm" | "group"),
+                "message.created"
+                | "message.edited"
+                | "message.deleted"
+                | "group_relay.job_updated" => true,
+                _ => false,
+            },
+            _ => false,
+        };
 
         for sess in inner.ws_sessions.values() {
             if Self::ensure_device_active_locked(inner, &sess.tenant_id, &sess.device_id, true)
@@ -5853,15 +5859,47 @@ impl HubEngine {
             None
         };
 
-        // Fail-closed: NEVER allow an `owner_only` bot inside a conversation with other accounts
+        // Fail-closed: NEVER allow an `owner_only` bot inside a conversation with other accounts,
+        // and apply the same `authorize_bot_target_locked` gate as `add_participant`.
+        let human_belongs_to_caller_account = |participant_id: &str| -> bool {
+            if participant_id == ctx.actor_id {
+                return true;
+            }
+            if let Some(u) = inner
+                .security_state
+                .users
+                .iter()
+                .find(|u| u.tenant_id == ctx.tenant_id && u.user_id == participant_id)
+            {
+                return u.account_id == ctx.account_id;
+            }
+            if let Some(d) = inner
+                .security_state
+                .devices
+                .iter()
+                .find(|d| d.tenant_id == ctx.tenant_id && d.owner_id == participant_id)
+            {
+                return d.account_id == ctx.account_id;
+            }
+            false
+        };
         let has_multi_account_participants = participants.iter().any(|p| {
-            p.left_at_ms.is_none()
-                && (p.account_id
-                    .as_deref()
-                    .is_some_and(|a| !a.is_empty() && a != ctx.account_id)
-                    || p.route
-                        .as_ref()
-                        .is_some_and(|r| r.account_id != ctx.account_id))
+            if p.left_at_ms.is_some() {
+                return false;
+            }
+            if p.account_id
+                .as_deref()
+                .is_some_and(|a| !a.is_empty() && a != ctx.account_id)
+            {
+                return true;
+            }
+            if p.route
+                .as_ref()
+                .is_some_and(|r| r.account_id != ctx.account_id)
+            {
+                return true;
+            }
+            p.kind == "human" && !human_belongs_to_caller_account(&p.participant_id)
         });
         for p in &participants {
             if p.kind == "bot" && p.left_at_ms.is_none() {
@@ -5876,6 +5914,7 @@ impl HubEngine {
                     .iter()
                     .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == rk)
                 {
+                    Self::authorize_bot_target_locked(&inner, ctx, bot)?;
                     if bot.visibility_scope.as_deref() == Some("owner_only")
                         && (bot.route.account_id != ctx.account_id
                             || has_multi_account_participants)
@@ -5971,12 +6010,13 @@ impl HubEngine {
             &mut inner,
             ledger_key,
             payload_hash,
-            ev.event_id,
+            ev.event_id.clone(),
             serde_json::to_value(&conv).unwrap_or(Value::Null),
             now,
         );
         self.persist_event_log(&inner)?;
         self.persist_security_state(&mut inner)?;
+        self.broadcast_event_locked(&inner, &ev);
         Ok((conv, false))
     }
 
@@ -6197,8 +6237,8 @@ impl HubEngine {
             .messages_by_conversation
             .entry(key)
             .or_default();
-        self.broadcast_event_locked(&inner, &ev);
         self.persist_event_log(&inner)?;
+        self.broadcast_event_locked(&inner, &ev);
         Ok((conv, true, None, direct_dm_cap))
     }
 
@@ -12107,6 +12147,41 @@ impl HubEngine {
                 Some(collab_rev),
             );
         }
+        // Sync shared non-secret metadata back to any active backing cloud connector record so
+        // `/directory/bots` and `/connectors` remain a single source of truth (RHEA-791):
+        // subsequent connector test or config save must NEVER revert directory rename/avatar edits.
+        let mut synced_connector_id: Option<String> = None;
+        let synced_connector_view: Option<CloudConnectorPublicView> = inner
+            .vault
+            .records
+            .values_mut()
+            .find(|r| {
+                !r.revoked
+                    && r.tenant_id == ctx.tenant_id
+                    && r.owner_id == ctx.actor_id
+                    && r.hub_id == next.route.hub_id
+                    && r.provider_id == next.route.provider_id
+                    && r.account_id == next.route.account_id
+                    && r.bot_id == next.route.bot_id
+            })
+            .map(|rec| {
+                if rec.alias != next.display_name {
+                    rec.alias = next.display_name.clone();
+                }
+                if body.get("avatar").is_some() {
+                    rec.config.avatar = next.avatar.clone();
+                }
+                if body.get("role").is_some() {
+                    rec.config.role = next.role.clone();
+                }
+                if group_requested {
+                    rec.config.group_id = next.group_id.clone();
+                }
+                rec.updated_at_ms = now;
+                synced_connector_id = Some(rec.connector_id.clone());
+                ConnectorVaultState::to_public_view(rec)
+            });
+
         let hydrated_next =
             Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, &next);
         let cfg_seq = self.project_bot_update_and_broadcast_locked(
@@ -12114,11 +12189,17 @@ impl HubEngine {
             ctx,
             &hydrated_next,
             Some(&prev_name),
-            None,
+            synced_connector_view.as_ref(),
             false,
             now,
         );
         inner.event_log.bots[pos].config_version = cfg_seq;
+        if let Some(ref cid) = synced_connector_id {
+            if let Some(rec) = inner.vault.records.get_mut(cid) {
+                rec.config_version = cfg_seq;
+            }
+            self.persist_vault(&inner)?;
+        }
         let out = Self::hydrate_bot_directory_item_locked(
             &inner,
             &ctx.tenant_id,
