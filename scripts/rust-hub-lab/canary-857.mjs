@@ -55,6 +55,22 @@ const env = {
 };
 const options = { cwd: root, env, stdio: "ignore" };
 let child, api, auth;
+const refreshEveryMs = smoke ? 4000 : 720000;
+let tokenIssuedAt,
+  nextRefreshAt,
+  maxTokenAgeMs = 0;
+
+// Count from request start to conservatively include issuance latency and downtime.
+function recordIssue(startedAt) {
+  tokenIssuedAt = startedAt;
+  nextRefreshAt = tokenIssuedAt + refreshEveryMs;
+}
+function checkTokenAge() {
+  const tokenAgeMs = Math.ceil(performance.now() - tokenIssuedAt);
+  maxTokenAgeMs = Math.max(maxTokenAgeMs, tokenAgeMs);
+  assert(tokenAgeMs < 900_000, "tokenAgeMs=" + tokenAgeMs);
+  return tokenAgeMs;
+}
 const headers = () => ({
   "X-Hub-Timestamp": String(Date.now()),
   "X-Hub-Nonce": randomUUID(),
@@ -66,6 +82,7 @@ async function request(
   expected = 200,
   method = body ? "POST" : "GET",
 ) {
+  if (auth) checkTokenAge();
   const res = await fetch(api + path, {
     method,
     redirect: "error",
@@ -218,12 +235,14 @@ try {
     })),
   });
   await start();
+  const loginStarted = performance.now();
   auth = await request("/auth/login", {
     username: env.BOTARK_SEED_USERNAME,
     password: env.BOTARK_SEED_PASSWORD,
     deviceName: "Canary",
     platform: "mac",
   });
+  recordIssue(loginStarted);
   await request("/nodes/status", node);
   const replay = headers();
   await request(claim, empty, replay);
@@ -332,7 +351,8 @@ try {
     growthKiB: 16 * 1024,
     threads: 32,
     peak: 192 << 20,
-    businessWrites: smoke ? 40 : 200,
+    // Smoke now rotates up to three times. Each extra rotation adds five writes.
+    businessWrites: smoke ? 50 : 200,
     businessBytes: (smoke ? 32 : 640) * 2 ** 20,
   };
   function checkCgroup() {
@@ -364,6 +384,10 @@ try {
     assert(bytes <= budget.businessBytes, "business bytes=" + bytes);
     return { count, bytes };
   }
+  function replayStamp() {
+    const s = statSync(join(dir, "replay-state.json"), { bigint: true });
+    return `${s.ino}:${s.mtimeNs}`;
+  }
   async function work() {
     const route = routes[jobs % routes.length];
     const label = "Canary " + jobs;
@@ -376,7 +400,7 @@ try {
     );
     const cid = dm.conversation.conversationId;
     let settled = false;
-    const inode = statSync(join(dir, "replay-state.json")).ino;
+    const stamp = replayStamp();
     const pending = request(claim, {
       directDmBotKeys: [route],
       waitMs: 20000,
@@ -385,13 +409,8 @@ try {
     });
     // Wait for the replay commit before posting the job, and require early delivery.
     pending.catch(() => {});
-    for (
-      let i = 0;
-      i < 200 && statSync(join(dir, "replay-state.json")).ino === inode;
-      i++
-    )
-      await sleep(10);
-    assert.notEqual(statSync(join(dir, "replay-state.json")).ino, inode);
+    for (let i = 0; i < 200 && replayStamp() === stamp; i++) await sleep(10);
+    assert.notEqual(replayStamp(), stamp);
     await sleep(150);
     assert(!settled, "claim returned before enqueue");
     const start = performance.now();
@@ -431,7 +450,6 @@ try {
       end = start + ms;
     let heartbeat = 0,
       nextJob = 0,
-      refresh = start + (smoke ? 4000 : 720000),
       nextSample = 0;
     let rotating = false,
       reading = false;
@@ -509,18 +527,23 @@ try {
       (async () => {
         while (performance.now() < end) {
           const now = performance.now();
-          if (now >= refresh) {
+          if (now >= nextRefreshAt) {
             rotating = true;
             while (reading) await sleep(20);
             const old = ws;
+            const startedAt = performance.now();
             auth = await request("/auth/refresh", {
               deviceId: auth.device.deviceId,
               refreshToken: auth.refreshToken,
             });
+            const tokenAgeMs = checkTokenAge();
+            recordIssue(startedAt);
+            console.log(
+              JSON.stringify({ index, tokenAgeMs, refresh: refreshes + 1 }),
+            );
             ws = await connect();
             old.close();
             rotating = false;
-            refresh = now + 720000;
             refreshes++;
           }
           if (now >= nextJob) {
@@ -529,7 +552,10 @@ try {
           } else {
             const waitMs = Math.min(
               smoke ? 1000 : 20000,
-              Math.max(0, Math.floor(end - now)),
+              Math.max(
+                0,
+                Math.floor(Math.min(end, nextRefreshAt) - performance.now()),
+              ),
             );
             const data = await request(claim, { ...empty, waitMs });
             assert.deepEqual(data.leases, []);
@@ -569,9 +595,13 @@ try {
   const blocked = await request(claim, empty, late, 401);
   assert.equal(blocked.code, "REPLAY_DETECTED");
   await request("/nodes/status", node);
+  const beforePhase2 = refreshes;
   await phase(2, duration / 3);
+  checkTokenAge();
   watcher.close();
-  assert(jobs >= 2 && bursts >= 2 && refreshes >= 1 && claims >= 2);
+  assert(refreshes > beforePhase2, "missing second-phase refresh");
+  assert(jobs >= (smoke ? 2 : 10) && refreshes >= (smoke ? 1 : 4));
+  assert(bursts >= 2 && claims >= 2);
   assert(
     writes["event-log.json"]?.renames >= jobs &&
       writes["replay-state.json"]?.renames >= claims,
@@ -590,6 +620,7 @@ try {
       claims,
       jobs,
       refreshes,
+      maxTokenAgeMs,
       writes,
       business: checkWrites(),
       cgroup: checkCgroup(),
