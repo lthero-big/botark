@@ -1,7 +1,7 @@
 import { act, createElement, type ReactElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { clickNode, findByTestId, testDoc } from '@/components/chat/_stage4aTestDom'
+import { clickNode, findAll, findByTestId, testDoc } from '@/components/chat/_stage4aTestDom'
 import { FakeEvent } from '@/components/hub/_testDom'
 import { findEditableHubBot } from '@/components/info/InfoPanel'
 import { LocalBotAccess } from '@/components/settings/LocalBotAccess'
@@ -61,6 +61,14 @@ describe('Bot details', () => {
   it('has no editor for a cloud Bot', async () => {
     const hub = await createTestHub({ desktop: false, directory: { locality: 'cloud_bot' } })
     expect(findByTestId(render(drawer(hub.item)), 'bot-detail-edit-hub-bot')).toBeFalsy()
+  })
+
+  it('names the account only when the Hub knows its name', async () => {
+    const hub = await createTestHub({ desktop: false })
+    expect(render(drawer(hub.item)).textContent).toContain('Owner')
+    const unnamed = { ...hub.item, accountAlias: hub.item.route.accountId }
+    const title = findAll(render(drawer(unnamed)), (node) => node.tagName?.toLowerCase() === 'h3')[0]!
+    expect(title.parentNode!.textContent).not.toContain(ACCOUNT)
   })
 
   it('shows the model, skills, actions and node of a cloud Bot, and keeps IDs folded away', async () => {
