@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useBotStore } from '@/store/botStore'
 import { createEmptyScopedHubData, useHubConnectionStore, wsRetryDelay } from '@/store/hubConnectionStore'
 import { setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
-import { BOT_GROUP_SYNC_CAPABILITY, desktopAuthFailure, fetchHubBotGroups, HubClientError } from './hubClient'
+import { BOT_GROUP_SYNC_CAPABILITY, desktopAuthFailure, createHubBotGroup, fetchHubBotGroups, HubClientError } from './hubClient'
 import { createTestHub, localBot, seedBaseline, testDoc, trackAsyncWork, ACCOUNT, HUB, SCOPE, USER_FIELDS_CAPABILITY } from './_botSettingsTestHub'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { findBotSettingsConflicts } from './botSettingsSync'
@@ -592,14 +592,20 @@ describe('RHEA-859 connection recovery', () => {
 
   it('ignores identical directory snapshots during reconcile', async () => {
     const hub = await createTestHub({})
-    const spy = vi.spyOn(useHubConnectionStore.getState(), 'changeLocalGrant').mockResolvedValue()
-    setSync(false)
-    await mount()
-    const count = spy.mock.calls.length
-    expect(count).toBeGreaterThan(0)
-    await act(async () => { hub.deliver(); await settle() })
-    await advance(300)
-    expect(spy).toHaveBeenCalledTimes(count)
+    const { changeLocalGrant } = useHubConnectionStore.getState()
+    const spy = vi.fn<typeof changeLocalGrant>().mockResolvedValue()
+    useHubConnectionStore.setState({ changeLocalGrant: spy })
+    try {
+      setSync(false)
+      await mount()
+      const count = spy.mock.calls.length
+      expect(count).toBeGreaterThan(0)
+      await act(async () => { hub.deliver(); await settle() })
+      await advance(300)
+      expect(spy).toHaveBeenCalledTimes(count)
+    } finally {
+      useHubConnectionStore.setState({ changeLocalGrant })
+    }
   })
 })
 
@@ -627,10 +633,14 @@ describe('RHEA-859 node availability and uncertain sends', () => {
     const original = globalThis.fetch
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       if (url.endsWith('/nodes/status')) return Response.json({ nodes: [server.node] })
+      if (url.endsWith('/bot-groups') && init.method === 'POST') {
+        return Response.json({ group: { groupId: 'g1', name: 'Group', sortOrder: 1 } })
+      }
+      if (url.endsWith('/dispatch') && server.failure) return new Response('Gateway timeout', { status: 504 })
       if (url.endsWith('/bots/availability')) {
         server.reads++
         return Response.json({ bots: server.bots.map(bot => ({ bot,
-          availability: { directDmAvailable: server.node.status === 'online' } })) })
+          availability: { directDmAvailable: server.node.status === 'online' && Date.now() - server.node.lastHeartbeatAtMs <= 90_000 } })) })
       }
       if (url.endsWith('/messages') && init.method === 'POST') {
         server.posts.push(init)
@@ -672,7 +682,27 @@ describe('RHEA-859 node availability and uncertain sends', () => {
     expect(server.reads).toBe(3)
   })
 
-  it.each(['full', 'bot'])('replays an interrupted %s read after a node goes offline', async kind => {
+  it('restores a sleeping Mac DM without an offline status or redundant directory reads', async () => {
+    const server = await setup()
+    server.node = { ...server.node, lastHeartbeatAtMs: Date.now() - 91_000 }
+    await store.getState().syncActiveHub()
+    expect(active().nodes[0]?.status).toBe('online')
+    expect(active().bots[0]?.availability?.directDmAvailable).toBe(false)
+    await store.getState().refreshNodes()
+    expect(server.reads).toBe(1)
+    server.node = { ...server.node, lastHeartbeatAtMs: Date.now() }
+    emit(1, 'online')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(active().bots[0]?.availability?.directDmAvailable).toBe(true)
+    expect(await store.getState().sendMessage({ conversationId: 'dm', text: 'hello' })).toEqual({ ok: true })
+    expect(server.posts).toHaveLength(1)
+    server.node = { ...server.node, lastHeartbeatAtMs: Date.now() + 1 }
+    emit(2, 'online')
+    await vi.advanceTimersByTimeAsync(150)
+    expect(server.reads).toBe(2)
+  })
+
+  it.each(['full', 'bot', 'group write', 'revoke'])('preserves interrupted sync data on %s', async kind => {
     const server = await setup()
     const old = server.bots[0]!
     const added = { ...old, routeKey: old.routeKey + '2', route: { ...old.route, botId: old.route.botId + '2' } }
@@ -685,18 +715,45 @@ describe('RHEA-859 node availability and uncertain sends', () => {
       if (url.endsWith('/bots/availability') && ++reads === 1) await gate
       return result
     })
-    const pending = kind === 'full' ? store.getState().syncActiveHub() : emit(1, 'online', 'bot')
+    const pending = kind !== 'bot' ? store.getState().syncActiveHub() : emit(1, 'online', 'bot')
     await vi.advanceTimersByTimeAsync(150)
     expect(reads).toBe(1)
     server.bots.push(added)
-    server.node = { ...server.node, status: 'offline' }
-    emit(2, 'offline')
+    if (kind === 'group write') {
+      await store.getState().requestBotGroups(SCOPE, auth => createHubBotGroup(auth, { name: 'Group' }),
+        (_, result) => ({ botGroups: [result.group] }))
+      emit(2, '', 'bot_group')
+    } else if (kind === 'revoke') {
+      server.bots.shift()
+      await store.getState().changeLocalGrant({ kind: 'revoke', keys: [old.routeKey] })
+    } else {
+      server.node = { ...server.node, status: 'offline' }
+      emit(2, 'offline')
+    }
     release()
     await pending
     await vi.advanceTimersByTimeAsync(300)
-    expect(active().bots.map(b => b.routeKey)).toEqual([old.routeKey, added.routeKey])
-    expect(active().nodes[0]?.status).toBe('offline')
-    if (kind === 'full') expect(active().lastSyncedAtMs).toBeTruthy()
+    expect(active().bots.map(b => b.routeKey)).toEqual(server.bots.map(b => b.routeKey))
+    expect(active().nodes[0]?.status).toBe(server.node.status)
+    if (kind === 'group write') expect(active().botGroups?.[0]?.groupId).toBe('g1')
+    if (kind !== 'bot') expect(active().lastSyncedAtMs).toBeTruthy()
+    expect(reads).toBe(2)
+  })
+
+  it.each(['already offline', 'dispatch timeout'])('keeps offline fields on %s', async kind => {
+    const server = await setup(false)
+    server.failure = '504'
+    if (kind === 'already offline') {
+      await store.getState().sendMessage({ conversationId: 'other', text: 'first' })
+      expect(store.getState().getActiveProfile()?.connectionState).toBe('offline')
+    }
+    const fields = {
+      attachmentIds: ['att'], offlineQueuePolicy: 'fail_closed' as const, offlineQueueTtlMs: 60000,
+      references: [{ sourceHubId: HUB, sourceConversationId: 'dm', sourceMessageId: 'parent' }]
+    }
+    expect(await store.getState().sendMessage({ conversationId: 'dm', text: 'next', ...fields }))
+      .toEqual({ ok: true, queued: true })
+    expect(active().offlineOutbox.at(-1)).toMatchObject(fields)
   })
 
   it('only assigns a new key if the user changes the queued text', async () => {

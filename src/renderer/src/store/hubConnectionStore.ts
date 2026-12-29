@@ -1088,10 +1088,10 @@ export function wsRetryDelay(attempt: number): number {
   return Math.round(ceiling * (0.5 + Math.random() / 2))
 }
 
-// Ordering and heartbeat timestamps do not affect the Hub's directory grants.
-function nodeGrantSignature(nodes: ScopedHubData['nodes']) {
+// A sleeping node can stay nominally online. Only freshness transitions affect availability.
+function nodeGrantSignature(nodes: ScopedHubData['nodes'], now: number) {
   return JSON.stringify(nodes.map(n => JSON.stringify([
-    n.accountId, n.nodeId, n.status, [...n.exposedBotKeys].sort(),
+    n.accountId, n.nodeId, n.status, freshNode(n, now), [...n.exposedBotKeys].sort(),
     [...(n.catalogBotKeys ?? [])].sort(), [...(n.directDmBotKeys ?? [])].sort()
   ])).sort())
 }
@@ -2680,7 +2680,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
   let directoryEpoch = 0
   let nodeBusy = false
   const invalidateBot = (hubId: string, accountId: string, routeKey: string) => {
-    directoryEpoch++
+    bumpDirectoryEpoch(makeHubScopeKey(hubId, accountId))
     updateScopeData(hubId, accountId, prev => ({ ...prev, bots: prev.bots.filter(b => b.routeKey !== routeKey) }))
     const bridge = globalThis.window?.botark?.executionNode
     if (bridge) void pruneLocalNode(bridge, hubId, accountId, key => key === routeKey).catch(() => undefined)
@@ -2730,6 +2730,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     }, 150)
     configSyncDebounceTimers.set(scopeKey, timer)
+  }
+
+  // Requeue the invalidated scope before discarding its result. An undefined domain
+  // represents a full sync and must survive a narrower event in the same burst.
+  const bumpDirectoryEpoch = (scopeKey: string) => {
+    if (get().getActiveScopeKey() !== scopeKey) return
+    if (snapshot?.key === scopeKey) {
+      for (const domain of snapshot.domains) scheduleDirectorySync(scopeKey, domain)
+    }
+    directoryEpoch++
   }
 
   // Bot visibility depends on policy and node grants. Read those together, without
@@ -2908,15 +2918,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
       if (ev.payload.domain === 'node' && ev.payload.status === 'offline') {
         if (get().getActiveScopeKey() !== scopeKey) return
-        // configSeq already advanced. Requeue all invalidated work, including a full read
-        // (undefined domain), before applying the immediate fail-closed offline projection.
-        if (snapshot?.key === scopeKey) {
-          for (const domain of snapshot.domains) scheduleDirectorySync(scopeKey, domain)
-        }
         if (curScope?.nodes.some(n => n.nodeId === ev.payload.nodeId && n.status !== 'offline')) {
           scheduleDirectorySync(scopeKey, 'availability')
         }
-        directoryEpoch++
+        bumpDirectoryEpoch(scopeKey)
         updateScopeData(hubId, accountId, prev => ({
           ...prev,
           nodes: prev.nodes.map(n => n.nodeId === ev.payload.nodeId ? { ...n, status: 'offline' as const } : n)
@@ -6239,7 +6244,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       const scope = get().scopedData[scopeKey]
       if (apply && scope && get().getActiveScopeKey() === scopeKey) {
         // A directory read that started before this change would bring the old list back.
-        directoryEpoch++
+        bumpDirectoryEpoch(scopeKey)
         updateScopeData(scope.hubId, scope.accountId, (prev) => ({ ...prev, ...apply(prev, result) }))
       }
       return result
@@ -6265,7 +6270,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const live = get().getActiveScopedData()
         if (!live) return
         const next = visibleNodes(nodes, live.bots, hubId, accountId, session.tenantId)
-        if (nodeGrantSignature(live.nodes) !== nodeGrantSignature(next)) {
+        const now = Date.now()
+        if (nodeGrantSignature(live.nodes, now) !== nodeGrantSignature(next, now)) {
           return refreshDirectory(key, new Set(['availability']), nodes)
         }
         updateScopeData(hubId, accountId, prev => ({ ...prev, nodes: next }))
@@ -6289,7 +6295,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
 
       let directorySynced = false
       const epoch = ++directoryEpoch
-      snapshot = { key: makeHubScopeKey(hubId, accountId), epoch, domains: new Set([undefined]) }
+      const key = makeHubScopeKey(hubId, accountId)
+      // Revocation can start a replacement full sync immediately, before the debounce fires.
+      if (pendingDomains.get(key)?.has(undefined)) {
+        clearTimeout(configSyncDebounceTimers.get(key))
+        configSyncDebounceTimers.delete(key)
+        pendingDomains.delete(key)
+      }
+      snapshot = { key, epoch, domains: new Set([undefined]) }
       set({ syncing: true })
       try {
         const shouldFetchUserAuth =
@@ -6983,6 +6996,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         }
       }
 
+      const messageOptions = {
+        ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
+        ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
+        ...(offlineQueuePolicy ? { offlineQueuePolicy } : {}),
+        ...(typeof offlineQueueTtlMs === 'number' ? { offlineQueueTtlMs } : {})
+      }
+
       // If server is marked offline, enqueue into this (hubId, accountId)'s isolated offline outbox
       if (profile.connectionState === 'offline') {
         if (hasSelection) return selectionOffline()
@@ -6991,6 +7011,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           text: cleanText,
           replyToMessageId,
           mentions,
+          ...messageOptions,
           reason: '服务器当前离线，请使用「重连并补发」'
         })
         return { ok: true, queued: true }
@@ -7118,11 +7139,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           }
           if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
             if (hasSelection) return selectionOffline()
+            if (get().getActiveScopeKey() !== makeHubScopeKey(hubId, accountId)) {
+              return { ok: false, error: '账号已切换，请在原会话确认发送状态' }
+            }
             get().enqueueOfflineMessage({
               conversationId,
               text: cleanText,
               replyToMessageId,
               mentions,
+              ...messageOptions,
               reason: '网络中断，已加入本机隔离离线队列'
             })
             return { ok: true, queued: true }
@@ -7139,10 +7164,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         text: cleanText,
         replyToMessageId,
         mentions: conv?.kind === 'group' || members.some(b => b.locality === 'desktop_local_node') ? targetRoutes : mentions,
-        ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
-        ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
-        ...(offlineQueuePolicy ? { offlineQueuePolicy } : {}),
-        ...(typeof offlineQueueTtlMs === 'number' ? { offlineQueueTtlMs } : {}),
+        ...messageOptions,
         idempotencyKey: createIdempotencyKey('msg')
       }
       try {
