@@ -38,7 +38,9 @@ internal fun versionNumber(value: String): Long {
     val mentions: List<BotRoute> = emptyList(),
     val reply: String? = null,
     val files: List<Upload> = emptyList(),
-    val quoteSelection: MessageTextQuoteSelector? = null
+    val quoteSelection: MessageTextQuoteSelector? = null,
+    val offlineQueuePolicy: String? = null,
+    val offlineQueueTtlMs: Long? = null
 )
 @Serializable internal data class HubState(
     val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
@@ -52,7 +54,8 @@ internal fun versionNumber(value: String): Long {
     val expanded: Map<String, Map<String, Boolean>> = emptyMap(),
     val user: HubAuthUser? = null,
     val mustChangePassword: Boolean = false,
-    val publicOrigin: String? = null
+    val publicOrigin: String? = null,
+    val botList: HubBotList? = null
 )
 
 internal open class HubRejected(val status: Int, val errorCode: String? = null, val errorMessage: String? = null) :
@@ -62,7 +65,161 @@ internal class InvalidPairing : IOException()
 internal class Unauthorized(val errorCode: String? = null, val errorMessage: String? = null) :
     IOException(errorMessage ?: "Unauthorized")
 internal class NodeOffline(val queueable: Boolean) : IOException()
+internal class DirectDmUnsupported(val route: BotRoute, val officialWebUrl: String? = null) :
+    IOException("该本地 Bot 仅支持目录同步与本机/官网桥接，不支持远程直接私聊。")
 internal const val NODE_NOTICE = "桌面本地执行节点离线，云端 Bot 可继续使用。"
+internal const val OFFLINE_QUEUE_FAIL_CLOSED = "fail_closed"
+internal const val OFFLINE_QUEUE_CANCELLABLE = "queue_cancellable"
+internal const val DEFAULT_OFFLINE_QUEUE_TTL_MS = 900_000L
+
+internal data class DirectDmResult(
+    val conversationId: String,
+    val created: Boolean,
+    val deduplicated: Boolean,
+    val directDmCapability: String? = null,
+    val providerSessionId: String? = null
+)
+
+internal data class RelayJobSnapshot(
+    val jobId: String,
+    val conversationId: String,
+    val state: String,
+    val jobPurpose: String = "direct_dm",
+    val targetDisplayName: String? = null,
+    val targetRouteKey: String? = null,
+    val nodeDisplayName: String? = null,
+    val progressPreview: String? = null,
+    val progressPhase: String? = null,
+    val transient: Boolean = false,
+    val cancellationOutcome: String? = null,
+    val errorCode: String? = null,
+    val errorMessage: String? = null,
+    val expiresAtMs: Long? = null,
+    val acceptedAtMs: Long? = null,
+    val replyMessageId: String? = null,
+    val updatedAtMs: Long = 0L
+) {
+    val isActive: Boolean get() = state in ACTIVE_RELAY_JOB_STATES
+    val isCancellable: Boolean get() = isActive
+    val isTerminal: Boolean get() = !isActive
+}
+
+internal data class OfflineQueuePrompt(
+    val room: String,
+    val text: String,
+    val mentions: List<BotRoute> = emptyList(),
+    val reply: String? = null,
+    val quoteSelection: MessageTextQuoteSelector? = null,
+    val hint: String,
+    val errorCode: String? = null
+)
+
+private val SAFE_PATH_ID = Regex("[A-Za-z0-9_:-]{1,256}")
+private val ACTIVE_RELAY_JOB_STATES = setOf("queued", "queued_offline", "claimed", "running", "waiting_approval")
+private val KNOWN_RELAY_JOB_STATES = ACTIVE_RELAY_JOB_STATES +
+    setOf("completed", "cancelled", "revoked_cancelled", "node_offline", "failed", "timeout")
+
+internal fun parseRelayJobSnapshot(expectedRoom: String, obj: JsonObject): RelayJobSnapshot? {
+    val payloadRoom = obj.string("conversationId")?.trim()
+    if (payloadRoom != null && payloadRoom != expectedRoom) return null
+    val jobId = (obj.string("jobId") ?: obj.string("relayJobId") ?: obj.string("runId"))?.trim()
+        ?.takeIf { SAFE_PATH_ID.matches(it) } ?: return null
+    val rawState = (obj.string("state") ?: obj.string("status") ?: obj.string("relayState"))
+        ?.trim()?.lowercase()?.takeIf { it in KNOWN_RELAY_JOB_STATES } ?: return null
+    val active = rawState in ACTIVE_RELAY_JOB_STATES
+    return RelayJobSnapshot(
+        jobId = jobId,
+        conversationId = expectedRoom,
+        state = rawState,
+        jobPurpose = obj.string("jobPurpose")?.trim()?.take(64).orEmpty().ifBlank { "direct_dm" },
+        targetDisplayName = (obj.string("targetDisplayName") ?: obj.string("displayName"))?.trim()?.take(120)?.takeIf { it.isNotEmpty() },
+        targetRouteKey = (obj.string("targetRouteKey") ?: obj.string("routeKey"))?.trim()?.take(256)?.takeIf { it.isNotEmpty() },
+        nodeDisplayName = obj.string("nodeDisplayName")?.trim()?.take(120)?.takeIf { it.isNotEmpty() },
+        progressPreview = if (active) obj.string("progressPreview")?.take(200)?.takeIf { it.isNotBlank() } else null,
+        progressPhase = if (active) obj.string("progressPhase")?.trim()?.take(64)?.takeIf { it.isNotEmpty() } else null,
+        transient = (obj["transient"] as? JsonPrimitive)?.booleanOrNull == true,
+        cancellationOutcome = obj.string("cancellationOutcome")?.trim()?.take(64)?.takeIf { it.isNotEmpty() },
+        errorCode = obj.string("errorCode")?.trim()?.take(64)?.takeIf { it.isNotEmpty() },
+        errorMessage = obj.string("errorMessage")?.trim()?.take(400)?.takeIf { it.isNotEmpty() },
+        expiresAtMs = (obj["expiresAtMs"] as? JsonPrimitive)?.longOrNull,
+        acceptedAtMs = (obj["acceptedAtMs"] as? JsonPrimitive)?.longOrNull,
+        replyMessageId = obj.string("replyMessageId")?.trim()?.take(128)?.takeIf { it.isNotEmpty() },
+        updatedAtMs = (obj["updatedAtMs"] as? JsonPrimitive)?.longOrNull
+            ?: (obj["completedAtMs"] as? JsonPrimitive)?.longOrNull
+            ?: (obj["createdAtMs"] as? JsonPrimitive)?.longOrNull
+            ?: 0L
+    )
+}
+
+internal fun describeRelayJobStatus(job: RelayJobSnapshot): String = when (job.state) {
+    "queued" -> "已排队，等待桌面执行节点认领…"
+    "queued_offline" -> "桌面节点离线，已加入离线队列（最长 15 分钟，可随时取消）"
+    "claimed" -> "桌面执行节点已认领，准备发送…"
+    "running" -> when (job.progressPhase) {
+        "dispatching" -> "正在发送至本机 Bot…"
+        "accepted_by_platform" -> "平台已接收，等待回复…"
+        "streaming" -> "正在流式回复…"
+        else -> "本机 Bot 正在回复…"
+    }
+    "waiting_approval" -> "等待平台安全审批，请在桌面端确认"
+    "completed" -> "回复已完成"
+    "cancelled" -> when (job.cancellationOutcome) {
+        "queued_cancelled" -> "已取消排队中的任务"
+        "remote_interrupted" -> "已停止并中断上游生成"
+        "local_wait_aborted" -> "已取消本端等待（上游可能已接收）"
+        else -> "已取消本次执行"
+    }
+    "revoked_cancelled" -> "因权限或节点授权撤销，任务已中止"
+    "timeout" -> if (job.errorCode == "OFFLINE_QUEUE_TTL_EXPIRED") {
+        "离线等待已超时（15 分钟），任务已终止"
+    } else {
+        "执行超时，请检查桌面节点与回复状态"
+    }
+    "node_offline" -> "执行期间桌面节点离线，任务已中断"
+    "failed" -> job.errorMessage?.takeIf { it.isNotBlank() } ?: "执行失败，请检查桌面节点与平台登录状态"
+    else -> job.state
+}
+
+internal fun describeRelayEnqueueFailure(errorCode: String?): String =
+    when (errorCode?.trim()?.uppercase()) {
+        "COLLAB_PERMISSION_REVOKED", "BOT_REVOKED", "BOT_DISABLED" ->
+            "该 Bot 已禁用或授权已撤销，本地执行未启动。"
+        "CONNECTOR_NOT_READY" ->
+            "本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"
+        "PROVIDER_AUTH_EXPIRED" ->
+            "本机平台登录态已失效，请在桌面端重新登录后重试。"
+        "EXECUTION_NODE_OFFLINE", "NODE_OFFLINE" ->
+            "桌面本地执行节点离线，本地执行未启动。"
+        "DIRECT_DM_AUTOMATION_FORBIDDEN", "TARGET_NO_ISOLATED_SESSION", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE" ->
+            "该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"
+        "ISOLATED_ACCOUNT_DENIED" ->
+            "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+        else ->
+            "本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。"
+    }
+
+internal fun truncateUtf8Bytes(raw: String, maxBytes: Int): String {
+    if (maxBytes <= 0 || raw.isEmpty()) return ""
+    if (raw.toByteArray(Charsets.UTF_8).size <= maxBytes) return raw
+    val out = StringBuilder(raw.length)
+    var used = 0
+    var i = 0
+    while (i < raw.length) {
+        val cp = raw.codePointAt(i)
+        val step = Character.charCount(cp)
+        val bytes = when {
+            cp <= 0x7F -> 1
+            cp <= 0x7FF -> 2
+            cp <= 0xFFFF -> 3
+            else -> 4
+        }
+        if (used + bytes > maxBytes) break
+        out.append(raw, i, i + step)
+        used += bytes
+        i += step
+    }
+    return out.toString()
+}
 internal class Revoked(val reason: RevocationReason = RevocationReason.DEVICE_REVOKED, val rawCode: String? = null) :
     IOException(reason.name)
 internal fun JsonObject.field(name: String) = getValue(name).jsonPrimitive.content
@@ -85,6 +242,8 @@ internal class HttpsHub(
         val builder = Request.Builder().url(url.build())
         bearer?.let { builder.header("Authorization", "Bearer $it") }
         id?.let { builder.header("Idempotency-Key", it) }
+        // Without these the Hub answers with the names and groups an old client reported.
+        if (path.startsWith("directory/bots")) builder.header("X-Hub-Capabilities", BOT_LIST_CAPABILITIES)
         body?.let {
             builder.header("X-Hub-Timestamp", timestamp.toString())
                 .header("X-Hub-Nonce", UUID.randomUUID().toString())
@@ -128,7 +287,7 @@ internal class HttpsHub(
                 throw NodeOffline(data["details"]?.jsonObject?.get("queueable") == JsonPrimitive(true))
             }
             if (!response.isSuccessful || data["ok"]?.jsonPrimitive?.booleanOrNull != true) {
-                val mapped = canonicalizeAuthErrorCode(rawCode, response.code)
+                val mapped = canonicalizeAuthErrorCode(rawCode, if (response.code == 429) 429 else null)
                 if (rawCode != null && mapped != HubAuthErrorCode.UNKNOWN) {
                     throw HubAuthRejected(response.code, mapped, rawCode, rawMessage)
                 }
@@ -160,6 +319,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     @Volatile var authMethods: HubAuthMethods = HubAuthMethods()
         private set
     private var stream: HubStream? = null
+    private val relayJobsByRoom = linkedMapOf<String, LinkedHashMap<String, RelayJobSnapshot>>()
+    private val offlinePromptsByRoom = linkedMapOf<String, OfflineQueuePrompt>()
+    private val authInvalidationListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+
+    internal fun observeAuthInvalidation(listener: () -> Unit): AutoCloseable {
+        authInvalidationListeners.add(listener)
+        return AutoCloseable { authInvalidationListeners.remove(listener) }
+    }
+
+    private fun notifyAuthInvalidated() {
+        authInvalidationListeners.forEach { it() }
+    }
 
     private fun ensurePasswordReady() {
         if (state.mustChangePassword) throw MustChangePassword()
@@ -170,6 +341,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         collab = null
         stream?.close()
         stream = null
+        relayJobsByRoom.clear()
+        offlinePromptsByRoom.clear()
         lastRevokedReason = null
         save(next)
     }
@@ -179,15 +352,92 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         stream?.close()
         stream = null
         nodeNotice = null
-        if (!membership) lastRevokedReason = reason
+        if (!membership) {
+            relayJobsByRoom.clear()
+            offlinePromptsByRoom.clear()
+            lastRevokedReason = reason
+        } else if (room != null) {
+            relayJobsByRoom.remove(room)
+            offlinePromptsByRoom.remove(room)
+        }
         state = if (!membership) HubState(profile) else state.copy(
             appliedRevision = null,
             previews = JsonArray(state.previews.filterNot { it.jsonObject.field("conversationId") == room }),
             anchors = state.anchors - room.orEmpty(), lastReadMessageId = state.lastReadMessageId - room.orEmpty(),
             expanded = state.expanded - room.orEmpty(),
             history = state.history.filterKeys { it != room },
-            queue = state.queue.filterNot { it.room == room })
+            queue = state.queue.filterNot { it.room == room },
+            botList = state.botList?.let { list ->
+                list.pruneChats(profile, list.chats.filterValues { it.room != room })
+            })
         persist(state)
+        if (!membership) notifyAuthInvalidated()
+    }
+
+    private fun recordRelayJobLocked(snapshot: RelayJobSnapshot) {
+        val jobs = relayJobsByRoom.getOrPut(snapshot.conversationId) { linkedMapOf() }
+        val existing = jobs[snapshot.jobId]
+        // Terminal states are monotonic: never resurrect a completed/cancelled job from late receipts or frames.
+        if (existing != null && existing.isTerminal && !snapshot.isTerminal) return
+        // Ignore out-of-order older active frames when both carry valid timestamps.
+        if (existing != null && existing.isActive && snapshot.isActive &&
+            snapshot.updatedAtMs > 0L && existing.updatedAtMs > 0L &&
+            snapshot.updatedAtMs < existing.updatedAtMs
+        ) return
+        val merged = when {
+            snapshot.isTerminal -> snapshot.copy(progressPreview = null, progressPhase = null, transient = false)
+            !snapshot.transient && snapshot.progressPreview == null && existing != null && existing.isActive ->
+                snapshot.copy(
+                    progressPreview = existing.progressPreview,
+                    progressPhase = snapshot.progressPhase ?: existing.progressPhase
+                )
+            else -> snapshot
+        }
+        jobs[merged.jobId] = merged
+        while (jobs.size > 32) {
+            val victim = jobs.values.firstOrNull { it.isTerminal }?.jobId ?: jobs.keys.first()
+            jobs.remove(victim)
+        }
+    }
+
+    @Synchronized internal fun handleRelayJobEvent(room: String?, snapshot: RelayJobSnapshot) {
+        if (state.grant == null || state.blocked || state.mustChangePassword) return
+        if (room != null && snapshot.conversationId != room) return
+        if (state.previews.none { it.jsonObject.field("conversationId") == snapshot.conversationId }) return
+        recordRelayJobLocked(snapshot)
+    }
+
+    @Synchronized fun relayJobs(room: String): List<RelayJobSnapshot> {
+        if (state.grant == null || state.blocked || state.mustChangePassword) return emptyList()
+        if (state.previews.none { it.jsonObject.field("conversationId") == room }) return emptyList()
+        val entries = relayJobsByRoom[room]?.values.orEmpty()
+        val active = entries.filter { it.isActive }.sortedByDescending { it.updatedAtMs }
+        val latestTerminal = entries.filter { it.isTerminal }.maxByOrNull { it.updatedAtMs }
+        return if (latestTerminal != null) active + latestTerminal else active
+    }
+
+    @Synchronized fun dismissTerminalRelayJob(room: String, jobId: String) {
+        val jobs = relayJobsByRoom[room] ?: return
+        if (jobs[jobId]?.isTerminal == true) jobs.remove(jobId)
+    }
+
+    @Synchronized fun offlineQueuePrompt(room: String): OfflineQueuePrompt? {
+        if (state.grant == null || state.blocked || state.mustChangePassword) return null
+        if (state.previews.none { it.jsonObject.field("conversationId") == room }) return null
+        return offlinePromptsByRoom[room]
+    }
+
+    @Synchronized fun clearOfflineQueuePrompt(room: String) {
+        offlinePromptsByRoom.remove(room)
+    }
+
+    @Synchronized internal fun handleStreamSignal(room: String?, signal: StreamSignal) {
+        when (signal) {
+            StreamSignal.USER_DISABLED -> invalidate(reason = RevocationReason.USER_DISABLED)
+            StreamSignal.DEVICE_REVOKED -> invalidate(reason = RevocationReason.DEVICE_REVOKED)
+            StreamSignal.MEMBERSHIP_REVOKED -> invalidate(room, true)
+            else -> Unit
+        }
     }
 
     @Volatile private var snapshotFeed: CollabFeed? = null
@@ -261,18 +511,24 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val ticket = call("ws/tickets", token(), buildJsonObject { put("ttlMs", 15000) }).field("ticket")
         val device = state.grant!!.deviceId
         lateinit var handle: HubStream
-        handle = HubStream(profile, device, room) { signal ->
-            synchronized(this) {
-                if (stream !== handle || state.grant?.deviceId != device) return@synchronized
-                when (signal) {
-                    StreamSignal.USER_DISABLED -> invalidate(reason = RevocationReason.USER_DISABLED)
-                    StreamSignal.DEVICE_REVOKED -> invalidate(reason = RevocationReason.DEVICE_REVOKED)
-                    StreamSignal.MEMBERSHIP_REVOKED -> invalidate(room, true)
-                    else -> Unit
+        handle = HubStream(
+            profile = profile,
+            device = device,
+            room = room,
+            notify = { signal ->
+                synchronized(this) {
+                    if (stream !== handle || state.grant?.deviceId != device) return@synchronized
+                    handleStreamSignal(room, signal)
+                    notify(signal)
                 }
-                notify(signal)
+            },
+            onRelayJobUpdate = { snapshot ->
+                synchronized(this) {
+                    if (stream !== handle || state.grant?.deviceId != device) return@synchronized
+                    handleRelayJobEvent(room, snapshot)
+                }
             }
-        }
+        )
         stream = handle
         return handle.start((port as HttpsHub).http, ticket,
             state.history[room]?.get("resumeCursor")?.jsonPrimitive?.content)
@@ -296,7 +552,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             }
         } catch (e: MustChangePassword) {
             if (state.grant != null && !state.mustChangePassword) {
+                stream?.close()
+                stream = null
                 save(state.copy(mustChangePassword = true))
+                notifyAuthInvalidated()
             }
             throw e
         } catch (e: Revoked) {
@@ -501,6 +760,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         collab = null
         stream?.close()
         stream = null
+        relayJobsByRoom.clear()
+        offlinePromptsByRoom.clear()
         save(state.copy(grant = null, user = updatedUser, mustChangePassword = false))
         if (autoRelogin && loginId != null) {
             loginWithPassword(loginId, newPassword, attachments, deviceName)
@@ -615,11 +876,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     @Synchronized fun enqueue(room: String, text: String, mentions: List<BotRoute> = emptyList(),
         reply: String? = null, files: List<Upload> = emptyList(),
-        quoteSelection: MessageTextQuoteSelector? = null) {
+        quoteSelection: MessageTextQuoteSelector? = null,
+        offlineQueuePolicy: String? = null,
+        offlineQueueTtlMs: Long? = null) {
         ensurePasswordReady()
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+        }
         check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
         require(state.previews.any { it.jsonObject.field("conversationId") == room })
         require(mentions.all { it.hub == profile.hubId })
+        require(offlineQueuePolicy == null || offlineQueuePolicy in setOf(OFFLINE_QUEUE_FAIL_CLOSED, OFFLINE_QUEUE_CANCELLABLE))
+        require(offlineQueueTtlMs == null || offlineQueueTtlMs in 1_000L..DEFAULT_OFFLINE_QUEUE_TTL_MS)
         val replyIndex = if (reply == null) -1 else state.indexOfMessage(room,reply)
         require(reply == null || replyIndex >= 0)
         if (quoteSelection != null) {
@@ -636,8 +904,156 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             checkImageSize(java.util.Base64.getDecoder().decode(it.data).size.toLong())
         }
         save(state.copy(queue = state.queue + Pending(room, text, mentions = mentions.distinct(),
-            reply = reply, files = files, quoteSelection = quoteSelection)))
+            reply = reply, files = files, quoteSelection = quoteSelection,
+            offlineQueuePolicy = offlineQueuePolicy, offlineQueueTtlMs = offlineQueueTtlMs)))
         nodeNotice = null
+    }
+
+    /**
+     * Idempotently opens or creates the canonical Direct DM conversation (`POST /conversations/direct`)
+     * and atomically updates `state.previews` and `state.botList.chats`.
+     * Fails closed without any network call for `catalog_only_manual_bridge` bots (e.g. Dot Calpico).
+     */
+    @Synchronized fun openDirectDm(
+        route: BotRoute,
+        title: String? = null,
+        idempotencyKey: String? = null
+    ): DirectDmResult {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+        }
+        require(route.hub == profile.hubId)
+        val knownBot = state.botList?.bots?.firstOrNull { it.route == route }
+        if (knownBot != null && knownBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE) {
+            throw DirectDmUnsupported(route, knownBot.officialWebUrl)
+        }
+        if (knownBot == null && route.provider.lowercase() in MANUAL_BRIDGE_LOCAL_PROVIDERS) {
+            throw DirectDmUnsupported(route, null)
+        }
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val trimmedTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+        val wireTitle = trimmedTitle
+            ?.takeUnless { knownBot != null && it == knownBot.name.trim() }
+            ?.let { truncateUtf8Bytes(it, 200) }
+            ?.takeIf { it.isNotEmpty() }
+        val body = buildJsonObject {
+            put("targetRouteKey", route.wireKey)
+            put("targetRoute", Json.encodeToJsonElement(route))
+            wireTitle?.let { put("title", it) }
+        }
+        val response = call("conversations/direct", token(), body, key)
+        response.checkOwner(profile)
+        require(response["ok"] == JsonPrimitive(true))
+        val conversation = (response["conversation"] as? JsonObject) ?: response.getValue("data").jsonObject
+        conversation.checkOwner(profile)
+        val conversationId = conversation.id("conversationId")
+        require(conversationId.matches(SAFE_PATH_ID))
+        require(conversation.string("kind") == "dm")
+        (conversation["primaryBotRoute"] as? JsonObject)?.let { primary ->
+            require(primary.botRoute() == route)
+        }
+        val created = (response["created"] as? JsonPrimitive)?.booleanOrNull == true
+        val deduplicated = (response["deduplicated"] as? JsonPrimitive)?.booleanOrNull == true
+        val directDmCap = response.string("directDmCapability")?.trim()?.takeIf { it.isNotEmpty() }
+        val providerSessionId = response.string("providerSessionId") ?: conversation.string("providerSessionId")
+        val pinned = (conversation["pinned"] as? JsonPrimitive)?.booleanOrNull == true
+        val resolvedTitle = conversation.string("title")?.trim()?.take(1024)?.ifBlank { null }
+            ?: knownBot?.name
+            ?: trimmedTitle?.let { truncateUtf8Bytes(it, 200) }?.ifBlank { null }
+            ?: route.bot
+        val updatedAtMs = (conversation["updatedAtMs"] as? JsonPrimitive)?.longOrNull ?: now()
+        val existingPreview = state.previews.firstOrNull {
+            it.jsonObject.string("conversationId") == conversationId
+        }?.jsonObject
+        val dmPreview = buildJsonObject {
+            existingPreview?.forEach { (k, v) -> put(k, v) }
+            put("conversationId", conversationId)
+            put("hubId", profile.hubId)
+            put("accountId", profile.accountId)
+            put("kind", "dm")
+            put("title", resolvedTitle)
+            if (existingPreview == null || "unreadCount" !in existingPreview) put("unreadCount", 0)
+            put("pinned", pinned || (existingPreview?.get("pinned") as? JsonPrimitive)?.booleanOrNull == true)
+            put("primaryBotRoute", Json.encodeToJsonElement(route))
+            if (existingPreview == null || "lastActivityAtMs" !in existingPreview) {
+                put("lastActivityAtMs", updatedAtMs)
+            }
+        }
+        val nextPreviews = if (existingPreview != null) {
+            JsonArray(state.previews.map { entry ->
+                if (entry.jsonObject.string("conversationId") == conversationId) dmPreview else entry
+            })
+        } else {
+            JsonArray(state.previews + dmPreview)
+        }
+        val nextBotList = state.botList?.upsertDirectChat(
+            route = route,
+            conversationId = conversationId,
+            pinned = pinned,
+            directDmCapability = directDmCap
+        )
+        save(state.copy(previews = nextPreviews, botList = nextBotList))
+        return DirectDmResult(
+            conversationId = conversationId,
+            created = created,
+            deduplicated = deduplicated,
+            directDmCapability = directDmCap,
+            providerSessionId = providerSessionId
+        )
+    }
+
+    @Synchronized fun refreshRelayJobs(conversationId: String): List<RelayJobSnapshot> {
+        ensurePasswordReady()
+        if (state.blocked || state.grant == null) return emptyList()
+        require(conversationId.matches(SAFE_PATH_ID))
+        if (state.previews.none { it.jsonObject.field("conversationId") == conversationId }) {
+            relayJobsByRoom.remove(conversationId)
+            return emptyList()
+        }
+        val response = optional { call("conversations/$conversationId/relay-jobs", token()) } ?: return relayJobs(conversationId)
+        response.checkOwner(profile)
+        require(response["ok"] == JsonPrimitive(true))
+        val items = response["jobs"]?.jsonArray.orEmpty()
+        require(items.size <= 500)
+        for (entry in items) {
+            val parsed = parseRelayJobSnapshot(conversationId, entry.jsonObject) ?: continue
+            recordRelayJobLocked(parsed)
+        }
+        return relayJobs(conversationId)
+    }
+
+    @Synchronized fun cancelRelayJob(conversationId: String, jobId: String): RelayJobSnapshot {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+        }
+        require(conversationId.matches(SAFE_PATH_ID) && jobId.matches(SAFE_PATH_ID))
+        require(state.previews.any { it.jsonObject.field("conversationId") == conversationId })
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val response = call(
+            path = "conversations/$conversationId/relay-jobs/$jobId/cancel",
+            token = token(),
+            body = buildJsonObject {},
+            id = UUID.randomUUID().toString()
+        )
+        response.checkOwner(profile)
+        require(response["ok"] == JsonPrimitive(true))
+        val rawJob = (response["job"] as? JsonObject) ?: (response["data"] as? JsonObject) ?: response
+        val snapshot = parseRelayJobSnapshot(conversationId, rawJob)
+            ?: RelayJobSnapshot(
+                jobId = jobId,
+                conversationId = conversationId,
+                state = "cancelled",
+                updatedAtMs = now()
+            )
+        recordRelayJobLocked(snapshot)
+        return snapshot
     }
 
     // A configuration notification cannot select a room or flush the outbox.
@@ -662,10 +1078,34 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val history = state.history.filter { (id, value) ->
             id in ids && now() - (value["cachedAt"]?.jsonPrimitive?.longOrNull ?: 0L) in 0..86400000
         }
+        val prunedBotList = state.botList?.let { list ->
+            val known = list.bots.mapTo(mutableSetOf()) { it.route.key }
+            list.pruneChats(profile, readChats(profile, previews).filterKeys { it in known })
+        }
+        relayJobsByRoom.keys.retainAll(ids)
+        offlinePromptsByRoom.keys.retainAll(ids)
         save(state.copy(lastConfigSeq = seq, anchors = state.anchors.filterKeys { it in ids },
             lastReadMessageId = state.lastReadMessageId.filterKeys { it in ids }, previews = previews, history = history, cachedAt = now(),
-            expanded = state.expanded.filterKeys { it in ids }))
+            expanded = state.expanded.filterKeys { it in ids },
+            botList = prunedBotList))
         return ids
+    }
+
+    /** Reads Bots, groups and pins. The saved list stays untouched unless the whole read succeeds. */
+    @Synchronized fun refreshBots() {
+        refreshPreviews()
+        if (state.blocked) return
+        val bots = optional { call("directory/bots/availability", token()) } ?: call("directory/bots", token())
+        // Read after the Bots, so that a group created in between is known here.
+        val groups = optional { call("bot-groups", token()) }
+        save(state.copy(botList = readBotList(profile, bots, groups, state.previews, now())))
+    }
+
+    /** Null when an older Hub does not have this endpoint. */
+    private fun optional(read: () -> JsonObject): JsonObject? = try {
+        read()
+    } catch (e: HubRejected) {
+        if (e.status in setOf(404, 405, 501)) null else throw e
     }
 
     @Synchronized fun sync(room: String? = null) {
@@ -697,6 +1137,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                     }
                     if (attachments.isNotEmpty()) putJsonArray("attachmentIds") { attachments.forEach { add(it) } }
                     if (msg.mentions.isNotEmpty()) put("mentions", Json.encodeToJsonElement(msg.mentions))
+                    msg.offlineQueuePolicy?.let { put("offlineQueuePolicy", it) }
+                    msg.offlineQueueTtlMs?.let { put("offlineQueueTtlMs", it) }
                 }, msg.id)
             } catch (e: NodeOffline) {
                 nodeNotice = NODE_NOTICE + "消息仍在本机待发。"
@@ -718,9 +1160,58 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 require(result["ok"] == JsonPrimitive(true))
                 result.getValue("data").jsonObject.checkOwner(profile,msg.room)
             }
-            if (result["routingReceipts"]?.jsonArray?.any {
-                it.jsonObject["deliveryStatus"] == JsonPrimitive("node_offline_queueable")
-            } == true) nodeNotice = NODE_NOTICE + "群消息已提交，本地任务可排队，请勿重复发送。"
+            val relayJobs = result["relayJobs"]?.jsonArray.orEmpty()
+            var hasQueuedOffline = false
+            for (jobElem in relayJobs) {
+                val parsed = (jobElem as? JsonObject)?.let { parseRelayJobSnapshot(msg.room, it) } ?: continue
+                recordRelayJobLocked(parsed)
+                if (parsed.state == "queued_offline") hasQueuedOffline = true
+            }
+            val receipts = result["routingReceipts"]?.jsonArray.orEmpty().mapNotNull { it as? JsonObject }
+            for (receipt in receipts) {
+                val parsed = parseRelayJobSnapshot(msg.room, receipt)
+                if (parsed != null) {
+                    recordRelayJobLocked(parsed)
+                    if (parsed.state == "queued_offline") hasQueuedOffline = true
+                }
+            }
+            val queueableReceipt = receipts.firstOrNull {
+                it.string("deliveryStatus") == "node_offline_queueable"
+            }
+            val capabilityRestrictedReceipt = receipts.firstOrNull {
+                it.string("deliveryStatus") == "capability_restricted"
+            }
+            val failedReceipt = receipts.firstOrNull {
+                it.string("deliveryStatus") == "relay_enqueue_failed"
+            }
+            when {
+                hasQueuedOffline -> {
+                    offlinePromptsByRoom.remove(msg.room)
+                    nodeNotice = NODE_NOTICE + "已加入离线等待队列（最长 15 分钟），节点上线后将自动执行，可随时取消。"
+                }
+                queueableReceipt != null -> {
+                    val hint = "桌面节点离线，确认后可加入可取消离线队列（最长 15 分钟，仅含文本）。"
+                    offlinePromptsByRoom[msg.room] = OfflineQueuePrompt(
+                        room = msg.room,
+                        text = msg.text,
+                        mentions = msg.mentions,
+                        reply = msg.reply,
+                        quoteSelection = msg.quoteSelection,
+                        hint = hint,
+                        errorCode = queueableReceipt.string("errorCode")
+                    )
+                    nodeNotice = NODE_NOTICE + "消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。"
+                }
+                capabilityRestrictedReceipt != null -> {
+                    nodeNotice = "消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"
+                }
+                failedReceipt != null -> {
+                    nodeNotice = "消息已提交，但${describeRelayEnqueueFailure(failedReceipt.string("errorCode"))}"
+                }
+                relayJobs.isNotEmpty() -> {
+                    offlinePromptsByRoom.remove(msg.room)
+                }
+            }
             save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
         }
         if (room != null && room in ids) {

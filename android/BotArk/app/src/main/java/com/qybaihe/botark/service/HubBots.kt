@@ -1,0 +1,301 @@
+package com.qybaihe.botark.service
+
+import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.model.SyncedGroup
+import java.security.MessageDigest
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.*
+
+internal const val BOT_LIST_CAPABILITIES = "bot-user-fields-v1,bot-group-sync-v1"
+
+/** Matches Rust Hub `VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS` (`availability.rs`). */
+internal val VERIFIED_LOCAL_DIRECT_DM_PROVIDERS = setOf("gemini-web", "grok", "meta-muse")
+
+/** Local providers without verified isolated direct DM sessions (fail-closed `catalog_only_manual_bridge`). */
+internal val MANUAL_BRIDGE_LOCAL_PROVIDERS = setOf("dot", "codex", "cue", "today", "orca", "ds-bot", "hark", "antigravity")
+
+internal enum class DirectDmCapability(val wire: String) {
+    CLOUD_DIRECT("cloud_direct"),
+    PRIVATE_GATEWAY("private_gateway"),
+    REMOTE_ISOLATED_RELAY("remote_isolated_relay"),
+    CATALOG_ONLY_MANUAL_BRIDGE("catalog_only_manual_bridge");
+
+    val supportsDirectDm: Boolean get() = this != CATALOG_ONLY_MANUAL_BRIDGE
+
+    companion object {
+        fun fromWire(raw: String?): DirectDmCapability? =
+            entries.firstOrNull { it.wire == raw?.trim()?.lowercase() }
+    }
+}
+
+internal enum class DirectDmStatus {
+    /** Cloud or online authorized local Bot ready for direct DM. */
+    READY,
+    /** Authorized local Bot whose desktop node is offline; DM can open and queue offline with user opt-in. */
+    OFFLINE_QUEUEABLE,
+    /** Catalog-only / manual-bridge local Bot (e.g. Dot Calpico); never supports direct DM relay. */
+    MANUAL_BRIDGE,
+    /** Unconnected, degraded, or revoked Bot. */
+    UNAVAILABLE
+}
+
+@Serializable internal data class HubBot(
+    val route: BotRoute,
+    val name: String,
+    val accountAlias: String = "",
+    val shape: String? = null,
+    val color: String? = null,
+    val emoji: String? = null,
+    val groupId: String? = null,
+    /** The computer that runs this Bot. Null for a cloud Bot. */
+    val nodeId: String? = null,
+    val nodeName: String? = null,
+    val available: Boolean = false,
+    val statusText: String? = null,
+    val directDmCapability: String? = null,
+    val directDmState: String? = null,
+    val officialWebUrl: String? = null
+) {
+    fun resolvedDirectDmCapability(): DirectDmCapability =
+        DirectDmCapability.fromWire(directDmCapability) ?: if (nodeId != null) {
+            if (route.provider.lowercase() in VERIFIED_LOCAL_DIRECT_DM_PROVIDERS) {
+                DirectDmCapability.REMOTE_ISOLATED_RELAY
+            } else {
+                DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE
+            }
+        } else if (route.provider.lowercase() in MANUAL_BRIDGE_LOCAL_PROVIDERS) {
+            DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE
+        } else {
+            DirectDmCapability.CLOUD_DIRECT
+        }
+
+    fun directDmStatus(): DirectDmStatus {
+        val cap = resolvedDirectDmCapability()
+        if (cap == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE || directDmState == "catalog_only_manual_bridge") {
+            return DirectDmStatus.MANUAL_BRIDGE
+        }
+        if (available) return DirectDmStatus.READY
+        if (cap == DirectDmCapability.REMOTE_ISOLATED_RELAY &&
+            (directDmState == "waiting_local_node" || (directDmState == null && nodeId != null))
+        ) {
+            return DirectDmStatus.OFFLINE_QUEUEABLE
+        }
+        return DirectDmStatus.UNAVAILABLE
+    }
+
+    fun canOpenDirectDm(): Boolean =
+        directDmStatus() in setOf(DirectDmStatus.READY, DirectDmStatus.OFFLINE_QUEUEABLE)
+}
+
+/** The private chat with one Bot. Message text is not kept here: previews expire after a day. */
+@Serializable internal data class HubChat(val room: String, val pinned: Boolean = false)
+
+@Serializable internal data class HubBotList(
+    val bots: List<HubBot>,
+    /** In display order. Empty when the Hub has no groups or is too old for them. */
+    val groups: List<SyncedGroup>,
+    /** By [BotRoute.key]. */
+    val chats: Map<String, HubChat>,
+    val readAt: Long
+) {
+    /** Keeps own Bots and any other member's Bot that still has an authorized private chat. */
+    fun pruneChats(profile: HubProfile, nextChats: Map<String, HubChat>): HubBotList {
+        val keptBots = bots.filter { it.route.account == profile.accountId || it.route.key in nextChats }
+        val known = keptBots.mapTo(mutableSetOf()) { it.route.key }
+        return copy(bots = keptBots, chats = nextChats.filterKeys { it in known })
+    }
+
+    /** Atomically records a canonical DM conversation opened via `POST /conversations/direct`. */
+    fun upsertDirectChat(
+        route: BotRoute,
+        conversationId: String,
+        pinned: Boolean = false,
+        directDmCapability: String? = null
+    ): HubBotList {
+        val normalizedCap = DirectDmCapability.fromWire(directDmCapability)?.wire
+        val updatedBots = if (normalizedCap == null) bots else bots.map { bot ->
+            if (bot.route == route) bot.copy(directDmCapability = normalizedCap) else bot
+        }
+        if (updatedBots.none { it.route.key == route.key }) return copy(bots = updatedBots)
+        val existingPinned = chats[route.key]?.pinned == true
+        return copy(
+            bots = updatedBots,
+            chats = chats + (route.key to HubChat(conversationId, pinned || existingPinned))
+        )
+    }
+}
+
+/** Accepts both `{routeKey, bot, availability}` entries and the older flat list. */
+internal fun readBotList(
+    profile: HubProfile, bots: JsonObject, groups: JsonObject?, previews: JsonArray, now: Long
+): HubBotList {
+    val chats = readChats(profile, previews)
+    val items = bots.getValue("bots").jsonArray
+    require(items.size <= 2000)
+    val read = items.mapNotNull { entry ->
+        val row = entry.jsonObject
+        val item = row["bot"] as? JsonObject ?: row
+        val route = item.getValue("route").jsonObject.botRoute()
+        require(route.hub == profile.hubId)
+        if ((item["enabled"] as? JsonPrimitive)?.booleanOrNull == false) return@mapNotNull null
+        val own = route.account == profile.accountId
+        // Another member's Bot belongs on this list only once there is a chat with it.
+        if (!own && route.key !in chats) return@mapNotNull null
+        val avatar = item["avatar"] as? JsonObject
+        val status = row["availability"] as? JsonObject
+        val mark = avatar?.string("value")?.take(64)
+        val locality = item.string("locality")
+        val isLocal = locality == "desktop_local_node"
+        val fallbackExecCap = DirectDmCapability.fromWire(status?.string("executionCapability"))
+        val resolvedCapability = DirectDmCapability.fromWire(status?.string("directDmExecutionCapability"))
+            ?: DirectDmCapability.fromWire(item.string("directDmCapability"))
+            ?: when {
+                status?.string("state") == "catalog_only_manual_bridge" ->
+                    DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE
+                fallbackExecCap != null &&
+                    (status?.get("directDmAvailable") as? JsonPrimitive)?.booleanOrNull != true ->
+                    fallbackExecCap
+                isLocal -> if (route.provider.lowercase() in VERIFIED_LOCAL_DIRECT_DM_PROVIDERS) {
+                    DirectDmCapability.REMOTE_ISOLATED_RELAY
+                } else {
+                    DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE
+                }
+                locality == "hub_private_gateway" || status?.string("effectiveLocality") == "hub_private_gateway" ->
+                    DirectDmCapability.PRIVATE_GATEWAY
+                else -> DirectDmCapability.CLOUD_DIRECT
+            }
+        val resolvedAvailable = if (resolvedCapability == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE) {
+            false
+        } else if (status != null) {
+            (status["directDmAvailable"] as? JsonPrimitive)?.booleanOrNull
+                ?: ((status["isAvailable"] as? JsonPrimitive)?.booleanOrNull == true)
+        } else {
+            item.string("onlineStatus") == "online"
+        }
+        val resolvedDirectDmState = status?.string("directDmState")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: when {
+                resolvedCapability == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE -> "catalog_only_manual_bridge"
+                status?.string("state")?.trim()?.isNotEmpty() == true -> status.string("state")!!.trim().lowercase()
+                isLocal && resolvedAvailable -> "local_online"
+                isLocal -> "waiting_local_node"
+                resolvedAvailable -> "cloud_ready"
+                else -> "unconnected"
+            }
+        HubBot(
+            route = route,
+            name = item.string("displayName")?.trim()?.take(200)?.ifBlank { null } ?: route.bot,
+            accountAlias = item.string("accountAlias").orEmpty().take(200),
+            shape = mark.takeIf { avatar?.string("kind") == "preset" },
+            color = avatar?.string("color")?.take(32),
+            emoji = mark.takeIf { avatar?.string("kind") == "emoji" },
+            groupId = item.string("groupId").takeIf { own },
+            nodeId = item.string("executionNodeId").takeIf { isLocal },
+            nodeName = item.string("nodeDisplayName")?.take(200),
+            available = resolvedAvailable,
+            statusText = status?.string("compactLabel")?.take(200),
+            directDmCapability = resolvedCapability.wire,
+            directDmState = resolvedDirectDmState,
+            officialWebUrl = status?.string("officialWebUrl")?.trim()?.take(256)?.takeIf { it.isNotEmpty() }
+        )
+    }.distinctBy { it.route.key }
+    val known = read.map { it.route.key }.toSet()
+    val rawGroups = groups?.getValue("groups")?.jsonArray.orEmpty()
+    require(rawGroups.size <= 1000)
+    val sections = rawGroups.map { entry ->
+        val group = entry.jsonObject
+        require(group.id("accountId") == profile.accountId)
+        SyncedGroup(group.id("groupId"), group.id("name").take(200))
+    }
+    return HubBotList(read, sections.distinctBy { it.id }, chats.filterKeys { it in known }, now)
+}
+
+internal fun JsonObject.botRoute() = BotRoute(id("hubId"), id("providerId"), id("accountId"), id("botId"))
+
+/** When a Bot has several private chats, a pinned one wins, then the most recent. */
+internal fun readChats(profile: HubProfile, previews: JsonArray): Map<String, HubChat> = previews
+    .map { it.jsonObject }
+    .filter { it.ordinaryPreview() && it.string("kind") == "dm" && it["primaryBotRoute"] is JsonObject }
+    .sortedWith(compareBy({ it.isPinned() }, { it.activityAt() }))
+    .mapNotNull { preview ->
+        val route = preview.getValue("primaryBotRoute").jsonObject.botRoute()
+        if (route.hub != profile.hubId) null
+        else route.key to HubChat(preview.id("conversationId"), preview.isPinned())
+    }.toMap()
+
+private fun JsonObject.isPinned() = (get("pinned") as? JsonPrimitive)?.booleanOrNull == true
+internal fun JsonObject.activityAt() = (get("lastActivityAtMs") as? JsonPrimitive)?.longOrNull ?: 0L
+
+/** The Bot ID a desktop registers on the Hub. Must match `localRoutes` in localNodeAccess.ts. */
+internal fun desktopBotId(nodeId: String, accountId: String, botId: String): String {
+    val parts = buildJsonArray { add(nodeId); add(accountId); add(botId) }.toString()
+    val hash = MessageDigest.getInstance("SHA-256").digest(parts.toByteArray())
+    return "desktop-" + hash.take(16).joinToString("") { "%02x".format(it) }
+}
+
+/** One row on the home screen: on the Hub, on this phone's desktop snapshot, or both. */
+internal data class HomeBot(val hub: HubBot?, val local: SyncedBot?, val chat: HubChat? = null) {
+    val key get() = hub?.route?.key ?: "local:${local!!.id}"
+    val provider get() = hub?.route?.provider ?: local!!.platformId.wireId
+}
+
+internal data class HomeGroup(val id: String, val name: String?, val bots: List<HomeBot>)
+
+internal data class HubHome(
+    val pinned: List<HomeBot>, val groups: List<HomeGroup>,
+    /** Known to the paired desktop but not to the Hub. */
+    val desktopOnly: List<HomeBot>,
+    /** Added on this phone only. */
+    val phoneOnly: List<HomeBot>
+) {
+    val all get() = pinned + groups.flatMap { it.bots } + desktopOnly + phoneOnly
+}
+
+internal val SyncedBot.isPhoneOnly get() = isStandaloneWeb || id.startsWith("bot_and_")
+
+/**
+ * Names, groups and pins come from the Hub. A desktop Bot joins its Hub row only when the ID it would
+ * have registered matches exactly one row; names are never compared. Null until the list was read once.
+ */
+internal fun hubHome(hub: HubState, local: List<SyncedBot>): HubHome? {
+    val list = hub.botList ?: return null
+    // Previews are refreshed more often than the Bots, so prefer their pins while they are there.
+    val chats = if (hub.previews.isEmpty()) list.chats else readChats(hub.profile, hub.previews)
+    val (phone, desktop) = local.partition { it.isPhoneOnly }
+    val nodes = list.bots.filter { it.route.account == hub.profile.accountId }.mapNotNull { it.nodeId }.distinct()
+    val byRoute = list.bots.associateBy { it.route }
+    val matched = desktop.mapNotNull { bot ->
+        nodes.mapNotNull { node ->
+            byRoute[BotRoute(hub.profile.hubId, bot.platformId.wireId, hub.profile.accountId,
+                desktopBotId(node, bot.activeAccountId, bot.id))]
+        }.singleOrNull()?.let { it.route.key to bot }
+    }.toMap()
+    val rows = list.bots.map { HomeBot(it, matched[it.route.key], chats[it.route.key]) }
+    val (pinned, rest) = rows.partition { it.chat?.pinned == true }
+    val known = list.groups.map { it.id }.toSet()
+    val first = list.groups.firstOrNull()?.id
+    val byGroup = rest.groupBy { row -> row.hub!!.groupId?.takeIf { it in known } ?: first }
+    val groups = if (first == null) listOf(HomeGroup("all", null, rest))
+        else list.groups.map { HomeGroup(it.id, it.name, byGroup[it.id].orEmpty()) }
+    val used = matched.values.map { it.id }.toSet()
+    return HubHome(
+        pinned, groups.filter { it.bots.isNotEmpty() },
+        desktop.filter { it.id !in used }.sortedByDescending { it.pinned == true }.map { HomeBot(null, it) },
+        phone.sortedByDescending { it.pinned == true }.map { HomeBot(null, it) }
+    )
+}
+
+internal enum class HomeTarget { LOCAL, HUB, OPEN_DM, MANUAL_BRIDGE, ASK, NONE }
+
+/** Keeps the desktop chat, with everything it can do, whenever it can still send. */
+internal fun HomeBot.target(canSend: Boolean): HomeTarget = when {
+    local != null && canSend -> HomeTarget.LOCAL
+    local != null && (chat != null || hub?.canOpenDirectDm() == true) -> HomeTarget.ASK
+    local != null -> HomeTarget.LOCAL
+    chat != null -> HomeTarget.HUB
+    hub != null -> when (hub.directDmStatus()) {
+        DirectDmStatus.READY, DirectDmStatus.OFFLINE_QUEUEABLE -> HomeTarget.OPEN_DM
+        DirectDmStatus.MANUAL_BRIDGE -> HomeTarget.MANUAL_BRIDGE
+        DirectDmStatus.UNAVAILABLE -> HomeTarget.NONE
+    }
+    else -> HomeTarget.NONE
+}

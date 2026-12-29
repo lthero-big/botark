@@ -79,6 +79,12 @@ import com.qybaihe.botark.ui.screens.RoomChatScreen
 import com.qybaihe.botark.ui.screens.RoomsScreen
 import com.qybaihe.botark.ui.screens.StandaloneWebScreen
 import com.qybaihe.botark.ui.screens.SyncSettingsScreen
+import com.qybaihe.botark.ui.screens.ACTIVE_HUB
+import com.qybaihe.botark.ui.screens.HubDirectory
+import com.qybaihe.botark.ui.screens.selectedHub
+import com.qybaihe.botark.ui.screens.rememberHubHome
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.qybaihe.botark.ui.theme.ArkColors
 import com.qybaihe.botark.ui.theme.ArkMonoFamily
 import com.qybaihe.botark.ui.theme.ArkSansFamily
@@ -86,6 +92,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import com.qybaihe.botark.viewmodel.BotArkUiState
 import com.qybaihe.botark.ui.theme.BotArkTheme
 import com.qybaihe.botark.viewmodel.BotArkViewModel
+import kotlinx.coroutines.launch
 
 enum class MainTab(val label: String, val icon: ImageVector) {
     CHATS(tr("对话"), Icons.Rounded.ChatBubble),
@@ -404,6 +411,15 @@ private fun BotArkRoot(
         expandHub = ServerEntry.expandPanel
         currentTab = ServerEntry.tab
     }
+    var openHubRoom by remember { mutableStateOf<String?>(null) }
+    var hubHomeRefreshTick by remember { mutableStateOf(0) }
+    val hubHome = rememberHubHome(
+        visible = currentTab == MainTab.CHATS,
+        active = currentTab == MainTab.CHATS && activeBotId == null,
+        refreshSignal = hubHomeRefreshTick
+    )
+    val appContext = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    val snackbarScope = androidx.compose.runtime.rememberCoroutineScope()
     var showCreateRoom by remember { mutableStateOf(false) }
     var showAddHermes by remember { mutableStateOf(false) }
     var showAddPicker by remember { mutableStateOf(false) }
@@ -510,7 +526,37 @@ private fun BotArkRoot(
                         currentTab = MainTab.ROOMS
                         activeRoomId = roomId
                     },
-                    onStopLiveRun = { viewModel.stopLiveRun(it) }
+                    onStopLiveRun = { viewModel.stopLiveRun(it) },
+                    hub = hubHome,
+                    onOpenHubRoom = { room ->
+                        openHubRoom = room
+                        connectServer()
+                    },
+                    onNoChat = {
+                        snackbarScope.launch {
+                            commandSnackbar.showSnackbar(tr("该 Bot 当前暂不可直聊，请检查桌面节点或授权状态。"))
+                        }
+                    },
+                    onCreateDirectDm = { bot ->
+                        val expectedProfileKey = hubHome.hub?.profile?.key
+                        withContext(Dispatchers.IO) {
+                            val vault = com.qybaihe.botark.service.SecureVault(appContext)
+                            val client = selectedHub(
+                                HubDirectory.load(vault),
+                                vault.prefs.getString(ACTIVE_HUB, null)
+                            ) ?: throw IllegalStateException(tr("请先登录服务器账号。"))
+                            if (expectedProfileKey == null || client.state.profile.key != expectedProfileKey) {
+                                throw IllegalArgumentException(tr("当前服务器账号已切换，请刷新列表后重试。"))
+                            }
+                            client.openDirectDm(bot.route, title = bot.name)
+                        }
+                    },
+                    onDirectDmNotice = { msg ->
+                        snackbarScope.launch {
+                            commandSnackbar.showSnackbar(msg)
+                        }
+                    },
+                    onHubInvalidated = { hubHomeRefreshTick++ }
                 )
                 MainTab.ROOMS -> RoomsScreen(
                     state = state,
@@ -537,6 +583,7 @@ private fun BotArkRoot(
                     messageEvent = messageEvent, consumeMessage = consumeMessage,
                     pendingOAuthCallbackUri = oauthCallbackEvent?.second,
                     onConsumeOAuthCallback = onConsumeOAuthCallback,
+                    openRoom = openHubRoom, onRoomOpened = { openHubRoom = null },
                     onReconnect = { viewModel.reconnectDesktop() },
                     onUnpair = { viewModel.unpairDesktop() },
                     onOpenAddHermes = { showAddHermes = true },

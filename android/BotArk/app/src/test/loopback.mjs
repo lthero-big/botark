@@ -78,6 +78,7 @@ class AndroidLoopbackHubInstance {
       memberships: {},
       grants: {},
       conversations: {},
+      relayJobs: {},
       idempotency: {},
       seqCounter: 0
     }
@@ -376,11 +377,48 @@ class AndroidLoopbackHubInstance {
         displayName: String(body.displayName ?? route.botId),
         locality: body.locality === 'desktop_local_node' ? 'desktop_local_node' : 'cloud_bot',
         executionNodeId: typeof body.executionNodeId === 'string' ? body.executionNodeId : undefined,
-        acceptsDelegation: Boolean(body.acceptsDelegation)
+        acceptsDelegation: Boolean(body.acceptsDelegation),
+        enabled: body.enabled !== false,
+        onlineStatus: body.onlineStatus === 'offline' ? 'offline' : 'online',
+        visibilityScope: body.visibilityScope === 'shared_workspace' ? 'shared_workspace' : 'owner_only'
       }
       this.state.bots[key] = bot
       this.saveState()
       return writeJson(res, 200, { ok: true, bot })
+    }
+
+    if (method === 'GET' && (pathname === '/api/hub/v1/directory/bots' || pathname === '/api/hub/v1/directory/bots/availability')) {
+      const visibleBots = Object.values(this.state.bots).filter((b) => {
+        if (b.route.accountId === dev.accountId) return true
+        return b.visibilityScope === 'shared_workspace'
+      })
+      if (pathname.endsWith('/availability')) {
+        const items = visibleBots.map((bot) => {
+          const isLocal = bot.locality === 'desktop_local_node'
+          const verifiedLocal = ['gemini-web', 'grok', 'meta-muse'].includes(bot.route.providerId)
+          const cap = !isLocal ? 'cloud_direct' : (verifiedLocal ? 'remote_isolated_relay' : 'catalog_only_manual_bridge')
+          const node = isLocal ? this.state.nodes[`${bot.route.accountId}::${bot.executionNodeId}`] : null
+          const nodeOnline = !isLocal || (node && node.status === 'online')
+          const directAvailable = bot.enabled !== false && cap !== 'catalog_only_manual_bridge' && Boolean(nodeOnline)
+          const directState = cap === 'catalog_only_manual_bridge'
+            ? 'catalog_only_manual_bridge'
+            : (!isLocal ? 'cloud_ready' : (nodeOnline ? 'local_online' : 'waiting_local_node'))
+          return {
+            routeKey: routeKeyOf(bot.route),
+            bot,
+            availability: {
+              directDmAvailable: directAvailable,
+              directDmExecutionCapability: cap,
+              directDmState: directState,
+              isAvailable: directAvailable && Boolean(bot.acceptsDelegation),
+              state: directState,
+              compactLabel: cap === 'catalog_only_manual_bridge' ? '仅目录/手工' : (nodeOnline ? '本机在线' : '等待本地节点')
+            }
+          }
+        })
+        return writeJson(res, 200, { ok: true, bots: items })
+      }
+      return writeJson(res, 200, { ok: true, bots: visibleBots })
     }
 
     if (method === 'POST' && pathname === '/api/hub/v1/nodes/status') {
@@ -455,6 +493,138 @@ class AndroidLoopbackHubInstance {
       })
     }
 
+    if (method === 'POST' && pathname === '/api/hub/v1/conversations/direct') {
+      const body = await readJsonBody(req)
+      const targetRoute = body.targetRoute
+      const routeKey = String(body.targetRouteKey ?? (targetRoute ? routeKeyOf(targetRoute) : ''))
+      if (!routeKey) {
+        return writeJson(res, 400, { ok: false, code: 'INVALID_INPUT', message: 'targetRouteKey required' })
+      }
+      if (targetRoute && routeKeyOf(targetRoute) !== routeKey) {
+        return writeJson(res, 400, { ok: false, code: 'INVALID_INPUT', message: 'targetRouteKey does not match targetRoute' })
+      }
+      const bot = this.state.bots[routeKey]
+      if (!bot) {
+        return writeJson(res, 404, { ok: false, code: 'NOT_FOUND', message: `Bot not found: ${routeKey}` })
+      }
+      if (bot.enabled === false) {
+        return writeJson(res, 403, { ok: false, code: 'COLLAB_PERMISSION_REVOKED' })
+      }
+      if (bot.route.accountId !== dev.accountId) {
+        const myMem = this.state.memberships[dev.accountId]
+        const ownerMem = this.state.memberships[bot.route.accountId]
+        const shared = bot.visibilityScope === 'shared_workspace' &&
+          myMem?.workspaceId && ownerMem?.workspaceId && myMem.workspaceId === ownerMem.workspaceId
+        if (!shared) {
+          return writeJson(res, 403, { ok: false, code: 'ISOLATED_ACCOUNT_DENIED' })
+        }
+      }
+      const isLocal = bot.locality === 'desktop_local_node'
+      const verifiedLocal = ['gemini-web', 'grok', 'meta-muse'].includes(bot.route.providerId)
+      const directDmCapability = !isLocal ? 'cloud_direct' : (verifiedLocal ? 'remote_isolated_relay' : 'catalog_only_manual_bridge')
+      let existing = Object.values(this.state.conversations).find(
+        (c) => c.accountId === dev.accountId && c.kind === 'dm' && c.primaryBotRoute && routeKeyOf(c.primaryBotRoute) === routeKey
+      )
+      const created = !existing
+      if (!existing) {
+        const now = Date.now()
+        const convId = `conv_dm_${randomUUID().slice(0, 8)}`
+        existing = {
+          conversationId: convId,
+          hubId: this.hubId,
+          tenantId: dev.tenantId,
+          accountId: dev.accountId,
+          kind: 'dm',
+          title: String(body.title || bot.displayName || bot.route.botId),
+          primaryBotRoute: bot.route,
+          directDmCanonical: true,
+          pinned: false,
+          updatedAtMs: now,
+          participants: [
+            { participantId: dev.ownerId, kind: 'human', role: 'owner', displayName: dev.ownerId },
+            { participantId: routeKey, kind: 'bot', role: 'bot', displayName: bot.displayName, route: bot.route }
+          ],
+          messages: [],
+          events: []
+        }
+        this.state.conversations[convId] = existing
+        this.saveState()
+      }
+      return writeJson(res, created ? 201 : 200, {
+        ok: true,
+        created,
+        deduplicated: !created,
+        conversation: {
+          conversationId: existing.conversationId,
+          hubId: this.hubId,
+          accountId: existing.accountId,
+          kind: existing.kind,
+          title: existing.title,
+          primaryBotRoute: existing.primaryBotRoute,
+          pinned: Boolean(existing.pinned),
+          updatedAtMs: existing.updatedAtMs ?? Date.now()
+        },
+        data: {
+          conversationId: existing.conversationId,
+          hubId: this.hubId,
+          accountId: existing.accountId,
+          kind: existing.kind,
+          title: existing.title,
+          primaryBotRoute: existing.primaryBotRoute,
+          pinned: Boolean(existing.pinned),
+          updatedAtMs: existing.updatedAtMs ?? Date.now()
+        },
+        directDmCapability,
+        providerSessionId: null
+      })
+    }
+
+    const relayListMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/relay-jobs$/.exec(pathname)
+    if (method === 'GET' && relayListMatch) {
+      const convId = decodeURIComponent(relayListMatch[1])
+      const conv = this.state.conversations[convId]
+      if (!conv || !this.canAccessConversation(conv, dev.accountId)) {
+        return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      }
+      const jobs = Object.values(this.state.relayJobs ?? {}).filter((j) => j.conversationId === convId)
+      return writeJson(res, 200, { ok: true, jobs })
+    }
+
+    const relayCancelMatch = /^\/api\/hub\/v1\/conversations\/([^/]+)\/relay-jobs\/([^/]+)\/cancel$/.exec(pathname)
+    if (method === 'POST' && relayCancelMatch) {
+      const convId = decodeURIComponent(relayCancelMatch[1])
+      const jobId = decodeURIComponent(relayCancelMatch[2])
+      const conv = this.state.conversations[convId]
+      if (!conv || !this.canAccessConversation(conv, dev.accountId)) {
+        return writeJson(res, 403, { ok: false, code: 'FORBIDDEN' })
+      }
+      this.state.relayJobs ??= {}
+      const job = this.state.relayJobs[jobId]
+      if (!job || job.conversationId !== convId) {
+        return writeJson(res, 404, { ok: false, code: 'NOT_FOUND' })
+      }
+      const wasClaimed = job.state === 'claimed' || job.state === 'running'
+      job.state = 'cancelled'
+      job.status = 'cancelled'
+      job.cancellationOutcome = wasClaimed ? 'local_wait_aborted' : 'queued_cancelled'
+      job.updatedAtMs = Date.now()
+      job.completedAtMs = job.updatedAtMs
+      const ev = {
+        eventId: `ev_${randomUUID().slice(0, 12)}`,
+        conversationId: convId,
+        accountId: dev.accountId,
+        visibleSeq: conv.events.length + 1,
+        type: 'group_relay.job_updated',
+        actorId: dev.ownerId,
+        occurredAtMs: job.updatedAtMs,
+        payload: { ...job, transient: false }
+      }
+      conv.events.push(ev)
+      this.saveState()
+      this.broadcastConversationEvent(conv, ev)
+      return writeJson(res, 200, { ok: true, job })
+    }
+
     if (method === 'POST' && pathname === '/api/hub/v1/conversations') {
       const body = await readJsonBody(req)
       const convId = String(body.conversationId ?? `conv_${randomUUID().slice(0, 8)}`)
@@ -483,6 +653,8 @@ class AndroidLoopbackHubInstance {
           accountId: dev.accountId,
           kind: c.kind,
           title: c.title,
+          ...(c.primaryBotRoute ? { primaryBotRoute: c.primaryBotRoute } : {}),
+          pinned: Boolean(c.pinned),
           unreadCount: 0,
           unreadMentionCount: 0,
           lastSeq: c.messages.length,
@@ -577,20 +749,83 @@ class AndroidLoopbackHubInstance {
         })
       }
 
-      const mentions = Array.isArray(body.mentions) ? body.mentions : []
+      const mentions = Array.isArray(body.mentions) && body.mentions.length > 0
+        ? body.mentions
+        : (conv.kind === 'dm' && conv.primaryBotRoute ? [conv.primaryBotRoute] : [])
+      const offlineQueuePolicy = body.offlineQueuePolicy === 'queue_cancellable' ? 'queue_cancellable' : 'fail_closed'
+      const offlineQueueTtlMs = typeof body.offlineQueueTtlMs === 'number' ? body.offlineQueueTtlMs : 900_000
+      const now = Date.now()
+      this.state.relayJobs ??= {}
+      const relayJobs = []
       const routingReceipts = mentions.map((route) => {
-        const bot = this.state.bots[routeKeyOf(route)]
+        const key = routeKeyOf(route)
+        const bot = this.state.bots[key]
         if (bot?.locality === 'desktop_local_node') {
           const node = this.state.nodes[`${route.accountId}::${bot.executionNodeId}`]
           if (!node || node.status === 'offline') {
-            return { targetRoute: route, deliveryStatus: 'node_offline_queueable', queueable: true }
+            if (offlineQueuePolicy === 'queue_cancellable') {
+              const jobId = `grj_${randomUUID().slice(0, 10)}`
+              const job = {
+                jobId,
+                conversationId: conv.conversationId,
+                jobPurpose: conv.kind === 'dm' ? 'direct_dm' : 'group_chat_relay',
+                targetRouteKey: key,
+                targetDisplayName: bot.displayName,
+                state: 'queued_offline',
+                status: 'queued_offline',
+                offlineQueuePolicy,
+                expiresAtMs: now + offlineQueueTtlMs,
+                errorCode: 'NODE_OFFLINE',
+                createdAtMs: now,
+                updatedAtMs: now
+              }
+              this.state.relayJobs[jobId] = job
+              relayJobs.push(job)
+              return {
+                targetRoute: route,
+                routeKey: key,
+                deliveryStatus: 'queued_offline',
+                queueable: true,
+                relayJobId: jobId,
+                relayState: 'queued_offline',
+                expiresAtMs: job.expiresAtMs,
+                errorCode: 'NODE_OFFLINE'
+              }
+            }
+            return {
+              targetRoute: route,
+              routeKey: key,
+              deliveryStatus: 'node_offline_queueable',
+              queueable: true,
+              errorCode: 'NODE_OFFLINE',
+              queueableHint: 'Execution node is offline. Confirm and resubmit with offlineQueuePolicy="queue_cancellable" to queue for up to 15 minutes.'
+            }
           }
-          return { targetRoute: route, deliveryStatus: 'routed_local_node' }
+          const jobId = `grj_${randomUUID().slice(0, 10)}`
+          const job = {
+            jobId,
+            conversationId: conv.conversationId,
+            jobPurpose: conv.kind === 'dm' ? 'direct_dm' : 'group_chat_relay',
+            targetRouteKey: key,
+            targetDisplayName: bot.displayName,
+            state: 'queued',
+            status: 'queued',
+            createdAtMs: now,
+            updatedAtMs: now
+          }
+          this.state.relayJobs[jobId] = job
+          relayJobs.push(job)
+          return {
+            targetRoute: route,
+            routeKey: key,
+            deliveryStatus: 'routed_local_node',
+            relayJobId: jobId,
+            relayState: 'queued'
+          }
         }
-        return { targetRoute: route, deliveryStatus: 'routed_cloud' }
+        return { targetRoute: route, routeKey: key, deliveryStatus: 'routed_cloud' }
       })
 
-      const now = Date.now()
       const msg = {
         messageId: `msg_${randomUUID().slice(0, 12)}`,
         hubId: this.hubId,
@@ -626,7 +861,7 @@ class AndroidLoopbackHubInstance {
       }
       conv.events.push(ev)
       if (fullIdemKey) {
-        this.state.idempotency[fullIdemKey] = { message: msg, routingReceipts }
+        this.state.idempotency[fullIdemKey] = { message: msg, routingReceipts, relayJobs }
       }
       this.saveState()
       this.broadcastConversationEvent(conv, ev)
@@ -636,7 +871,8 @@ class AndroidLoopbackHubInstance {
         accountId: dev.accountId,
         message: msg,
         data: msg,
-        routingReceipts
+        routingReceipts,
+        ...(relayJobs.length > 0 ? { relayJobs } : {})
       })
     }
 
@@ -822,6 +1058,72 @@ for await (const line of lines) {
           }
         })
       }
+    } else if (cmd === 'relay') {
+      const rawArg = line.slice(cmd.length + 1 + hubId.length + 1)
+      const [convId, jobId, state, ...rest] = rawArg.split(',')
+      const text = rest.join(',')
+      const conv = old.instance.state.conversations[convId]
+      old.instance.state.relayJobs ??= {}
+      const now = Date.now()
+      const isTransient = state === 'running' && text.length > 0
+      const job = {
+        ...(old.instance.state.relayJobs[jobId] ?? { jobId, conversationId: convId, createdAtMs: now }),
+        state,
+        status: state,
+        updatedAtMs: now,
+        ...(isTransient ? { transient: true, progressPreview: text, progressPhase: 'streaming' } : { transient: false })
+      }
+      old.instance.state.relayJobs[jobId] = job
+      if (state === 'completed' && text.length > 0 && conv) {
+        const reply = {
+          messageId: `msg_${randomUUID().slice(0, 12)}`,
+          hubId,
+          accountId: conv.accountId,
+          conversationId: convId,
+          seq: conv.messages.length + 1,
+          authorKind: 'bot',
+          authorId: job.targetRouteKey ?? 'bot',
+          authorDisplayName: job.targetDisplayName ?? 'Bot',
+          text,
+          createdAtMs: now,
+          updatedAtMs: now,
+          version: 1,
+          deleted: false
+        }
+        conv.messages.push(reply)
+        conv.events.push({
+          eventId: `ev_${randomUUID().slice(0, 12)}`,
+          conversationId: convId,
+          accountId: conv.accountId,
+          visibleSeq: conv.events.length + 1,
+          type: 'message.created',
+          actorId: reply.authorId,
+          occurredAtMs: now,
+          payload: {
+            conversationId: convId,
+            accountId: conv.accountId,
+            messageId: reply.messageId,
+            authorId: reply.authorId,
+            text: reply.text
+          }
+        })
+        job.replyMessageId = reply.messageId
+      }
+      const ev = {
+        eventId: `ev_${randomUUID().slice(0, 12)}`,
+        conversationId: convId,
+        accountId: conv?.accountId ?? 'work',
+        visibleSeq: (conv?.events.length ?? 0) + 1,
+        type: 'group_relay.job_updated',
+        actorId: 'local-relay-worker',
+        occurredAtMs: now,
+        payload: job
+      }
+      if (!isTransient && conv) {
+        conv.events.push(ev)
+        old.instance.saveState()
+      }
+      if (conv) old.instance.broadcastConversationEvent(conv, ev)
     } else if (cmd === 'disconnect') {
       for (const client of [...old.instance.wsClients]) {
         client.conn.close(4401, 'unauthorized')

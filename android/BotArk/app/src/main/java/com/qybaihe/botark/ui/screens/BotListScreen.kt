@@ -59,6 +59,9 @@ import com.qybaihe.botark.R
 import com.qybaihe.botark.model.BridgeConnectionState
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.service.DirectDmResult
+import com.qybaihe.botark.service.HubBot
+import com.qybaihe.botark.service.hubHome
 import com.qybaihe.botark.ui.components.BotAvatar
 import com.qybaihe.botark.ui.components.LiveRunsSection
 import com.qybaihe.botark.ui.components.PlatformBadgePill
@@ -75,7 +78,7 @@ import java.util.Date
 import java.util.Locale
 
 @Composable
-fun BotListScreen(
+internal fun BotListScreen(
     hasHub: Boolean?,
     state: BotArkUiState,
     onOpenBot: (String) -> Unit,
@@ -84,9 +87,16 @@ fun BotListScreen(
     onPickPlatform: (PlatformId) -> Unit,
     onReconnect: () -> Unit,
     onOpenRoom: (String) -> Unit = {},
-    onStopLiveRun: (String) -> Unit = {}
+    onStopLiveRun: (String) -> Unit = {},
+    hub: HubHomeState = HubHomeState(loaded = true),
+    onOpenHubRoom: (String) -> Unit = {},
+    onNoChat: () -> Unit = {},
+    onCreateDirectDm: (suspend (HubBot) -> DirectDmResult)? = null,
+    onDirectDmNotice: (String) -> Unit = {},
+    onHubInvalidated: () -> Unit = {}
 ) {
     val palette = ArkColors.current
+    val home = remember(hub.hub, state.snapshot.bots) { hub.hub?.let { hubHome(it, state.snapshot.bots) } }
     var selectedPlatform by remember { mutableStateOf<PlatformId?>(null) }
 
     Box(modifier = Modifier.fillMaxSize().background(palette.canvas)) {
@@ -160,7 +170,7 @@ fun BotListScreen(
                         modifier = Modifier.size(16.dp)
                     )
                 }
-                if (state.snapshot.bots.isNotEmpty()) {
+                if (state.snapshot.bots.isNotEmpty() || home != null) {
                     Spacer(Modifier.width(8.dp))
                     Box(
                         contentAlignment = Alignment.Center,
@@ -181,7 +191,27 @@ fun BotListScreen(
                 }
             }
 
-            if (state.snapshot.bots.isEmpty()) {
+            if (!hub.loaded) return@Column
+            hub.notice?.let { HubNotice(it) }
+            if (home != null) {
+                HubHomeList(
+                    home = home,
+                    hub = hub,
+                    state = state,
+                    onOpenBot = onOpenBot,
+                    onOpenHubRoom = onOpenHubRoom,
+                    onNoChat = onNoChat,
+                    onOpenRoom = onOpenRoom,
+                    onStopLiveRun = onStopLiveRun,
+                    onCreateDirectDm = onCreateDirectDm,
+                    onDirectDmNotice = onDirectDmNotice,
+                    onHubInvalidated = onHubInvalidated
+                )
+            } else if (state.snapshot.bots.isEmpty()) {
+                if (hub.hub != null && hub.notice == null) {
+                    HubNotice(tr("正在读取服务器上的 Bot…"))
+                    return@Column
+                }
                 if (hasHub == null) return@Column
                 SignatureOnboarding(
                     firstLaunch = isFirstLaunch(state, hasHub),
@@ -214,7 +244,7 @@ fun BotListScreen(
 
                     item {
                         PlatformFilterRow(
-                            bots = state.snapshot.bots,
+                            platforms = state.snapshot.bots.map { it.platformId },
                             selected = selectedPlatform,
                             onSelect = { selectedPlatform = it }
                         )
@@ -472,9 +502,10 @@ internal fun buildLabel(
 ) = "$version ($type · $sha)"
 
 @Composable
-private fun PlatformFilterRow(
-    bots: List<SyncedBot>,
+internal fun PlatformFilterRow(
+    platforms: List<PlatformId>,
     selected: PlatformId?,
+    totalCount: Int = platforms.size,
     onSelect: (PlatformId?) -> Unit
 ) {
     Row(
@@ -484,9 +515,9 @@ private fun PlatformFilterRow(
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 18.dp)
     ) {
-        FilterChipPill(tr("全部"), null, bots.size, selected == null) { onSelect(null) }
+        FilterChipPill(tr("全部"), null, totalCount, selected == null) { onSelect(null) }
         PlatformId.entries.forEach { platform ->
-            val count = bots.count { it.platformId == platform }
+            val count = platforms.count { it == platform }
             if (count > 0) {
                 FilterChipPill(platform.shortLabel, platform, count, selected == platform) {
                     onSelect(platform)
@@ -699,7 +730,7 @@ private fun EditorialBotRow(
                 }
                 if (lastMsg != null && lastMsg.createdAt > 0) {
                     Text(
-                        text = formatShortTime(lastMsg.createdAt),
+                        text = formatListTime(lastMsg.createdAt),
                         fontSize = 10.5.sp,
                         fontFamily = ArkMonoFamily,
                         color = palette.textTertiary
@@ -739,12 +770,12 @@ private fun EditorialBotRow(
     }
 }
 
-private fun cleanPreview(raw: String?): String? {
+internal fun cleanPreview(raw: String?): String? {
     if (raw.isNullOrBlank()) return null
     return raw.replace("**", "").replace("`", "").replace("\n", " ")
 }
 
-private fun formatShortTime(ms: Double): String {
+internal fun formatListTime(ms: Double): String {
     val date = Date(ms.toLong())
     val nowCal = Calendar.getInstance()
     val cal = Calendar.getInstance().apply { time = date }
