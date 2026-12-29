@@ -991,7 +991,7 @@ describe('useHubConnectionStore end-to-end against isolated loopback Hub protoco
     await preview.stop()
   })
 
-  it('waits for the node response before requesting Bot availability during full sync', async () => {
+  it.each(['full', 'directory'])('waits for nodes before requesting Bot availability during %s sync', async mode => {
     const store = useHubConnectionStore.getState()
     const added = store.addOrUpdateProfile({ displayName: 'Hub A', endpointUrl: preview.hubA.baseUrl })
     if (!added.ok) throw Error('profile failed')
@@ -1004,16 +1004,25 @@ describe('useHubConnectionStore end-to-end against isolated loopback Hub protoco
     store.disconnectActive() // isolate the explicit sync from WebSocket reconnects
     const gate = new Promise<[]>(resolve => { release = () => resolve([]) })
     const nodes = vi.spyOn(hubClient, 'fetchExecutionNodes').mockReturnValueOnce(gate)
+    const previews = vi.spyOn(hubClient, 'fetchConversationPreviews')
     const bots = vi.spyOn(hubClient, 'fetchDirectoryBots')
     try {
-      const sync = store.syncActiveHub()
+      const sync = mode === 'full' ? store.syncActiveHub() : store.applyLiveWsEventForTest('hub-work-a', 'work', {
+        conversationId: 'config', opaqueCursor: 'cursor',
+        event: {
+          eventId: 'config-1', conversationId: 'config', visibleSeq: 1, type: 'config.changed',
+          actorId: 'work', occurredAtMs: Date.now(), payload: { domain: 'bot' }
+        }
+      })
       await vi.waitFor(() => expect(nodes).toHaveBeenCalledOnce())
+      expect(previews).toHaveBeenCalledTimes(mode === 'full' ? 1 : 0)
       expect(bots).not.toHaveBeenCalled()
       release()
       await sync
-      expect(bots).toHaveBeenCalledOnce()
+      await vi.waitFor(() => expect(bots).toHaveBeenCalledOnce())
     } finally {
       release()
+      previews.mockRestore()
       nodes.mockRestore()
       bots.mockRestore()
     }

@@ -8,13 +8,17 @@ const params: PostExecutionNodeStatusParams = {
   accessToken: 'synthetic', displayName: 'node', exposedBotKeys: ['hub::meta-muse::acct::bot']
 }
 
-function setup(execute: IsolatedExecutor, cancel = false, accountId = 'acct') {
-  vi.useFakeTimers()
-  const lease = {
+function makeLease(accountId = 'acct') {
+  return {
     leaseId: 'njl_001', dedupKey: 'a'.repeat(64), includesFullHistory: false, isolatedSessionMode: 'fresh_session',
     targetRoute: { hubId: 'hub', accountId, botId: 'bot', providerId: 'meta-muse' },
     leaseExpiresAtMs: Date.now() + 35000, timeoutMs: 60000, turnIndex: 1
   }
+}
+
+function setup(execute: IsolatedExecutor, cancel = false, accountId = 'acct') {
+  vi.useFakeTimers()
+  const lease = makeLease(accountId)
   const post = vi.fn<typeof postCollabJob>(async (_, action, body) => {
     if (action === 'claim') return { leases: [lease] }
     return { cancelRequested: cancel && body.phase === 'streaming' }
@@ -367,5 +371,111 @@ it('continues polling with the rotated token after a successful retry', async ()
   await vi.advanceTimersByTimeAsync(2001)
   expect(post.mock.calls.map(([p]) => p.accessToken)).toEqual([params.accessToken, 'new', 'new'])
   expect(worker.isRunning()).toBe(true)
+  worker.stop()
+})
+
+function managedRelay(post: typeof postCollabJob, execute = vi.fn<IsolatedExecutor>()) {
+  const profile = { endpointUrl: params.endpointUrl, trustedCertPinSha256: 'pin' }
+  const secret = { accessToken: 'original', deviceId: 'device' }
+  const manager = new LocalExecutionNodeManager({
+    relay: new LocalRelayWorker(new Map([['meta-muse', execute]]), post),
+    store: {
+      getProfile: () => profile,
+      readSessionSecretForMain: async () => ({ ...secret })
+    } as never,
+    postStatus: async p => ({
+      ok: true, latencyMs: 1,
+      node: {
+        hubId: 'hub', accountId: 'acct', tenantId: 'tenant', ownerId: 'owner',
+        nodeId: p.nodeId, displayName: p.displayName, platform: p.platform, status: p.status,
+        exposedBotKeys: [...p.exposedBotKeys], lastHeartbeatAtMs: Date.now()
+      }
+    })
+  })
+  const configure = (exposedBotKeys: string[]) => manager.configure({
+    hubId: 'hub', accountId: 'acct', enabled: true, exposedBotKeys
+  })
+  return { manager, profile, secret, configure }
+}
+
+const [bot] = params.exposedBotKeys
+const other = 'hub::meta-muse::acct::other'
+it.each([
+  { change: 'add', before: [bot], after: [bot, other] },
+  { change: 'remove', before: [bot, other], after: [bot] },
+  { change: 'reorder', before: [bot, other], after: [other, bot] }
+])('keeps active replies through a directory $change', async ({ change, before, after }) => {
+  vi.useFakeTimers()
+  let finish!: () => void
+  const execute = vi.fn<IsolatedExecutor>(() => new Promise(resolve => {
+    finish = () => resolve({ outcome: 'completed', replyText: 'reply', providerSessionId: 'isolated' })
+  }))
+  const post = vi.fn<typeof postCollabJob>().mockResolvedValueOnce({ leases: [makeLease()] })
+    .mockImplementation(async (_, action) => action === 'claim' ? new Promise(() => {}) : {})
+  const { configure, manager } = managedRelay(post, execute)
+  await configure(before)
+  await vi.advanceTimersByTimeAsync(10)
+  const claims = () => post.mock.calls.filter(call => call[1] === 'claim')
+  expect(claims()).toHaveLength(2)
+  await configure(after)
+  expect(claims()[1][4]?.aborted).toBe(change !== 'reorder')
+  expect(claims()).toHaveLength(change === 'reorder' ? 2 : 3)
+  expect(execute.mock.calls[0][1].aborted).toBe(false)
+  finish()
+  await vi.advanceTimersByTimeAsync(10)
+  expect(post).toHaveBeenCalledWith(expect.anything(), 'complete', expect.objectContaining({ replyText: 'reply' }), 'njl_001')
+  await manager.stop()
+})
+
+it('throttles fast batches containing only invalid, unauthorized or expired leases', async () => {
+  vi.useFakeTimers()
+  const lease = makeLease()
+  const post = vi.fn<typeof postCollabJob>().mockResolvedValue({ leases: [
+    { ...lease, leaseId: 'invalid' }, { ...lease, leaseExpiresAtMs: Date.now() },
+    { ...lease, targetRoute: { ...lease.targetRoute, botId: 'unauthorized' } }
+  ] })
+  const execute = vi.fn<IsolatedExecutor>()
+  const worker = new LocalRelayWorker(new Map([['meta-muse', execute]]), post)
+  worker.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(3999)
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(execute).not.toHaveBeenCalled()
+  worker.stop()
+})
+
+it.each(['deviceId', 'endpointUrl', 'trustedCertPinSha256'] as const)('rejects a rotated token after %s changes', async field => {
+  vi.useFakeTimers()
+  let reject!: (error: Error) => void
+  const post = vi.fn<typeof postCollabJob>(() => new Promise((_, fail) => { reject = fail }))
+  const { manager, configure, profile, secret } = managedRelay(post)
+  await configure([bot])
+  secret.accessToken = 'rotated'
+  if (field === 'deviceId') secret.deviceId = 'other'
+  else profile[field] = 'changed'
+  reject(new DesktopHubTransportError('relay_rejected', 'unauthorized', 401))
+  await vi.advanceTimersByTimeAsync(1)
+  expect(post).toHaveBeenCalledOnce()
+  expect(post.mock.calls[0][4]?.aborted).toBe(true)
+  await manager.stop()
+})
+
+it.each(['newest', params.accessToken])('preserves heartbeat config and token %s across a pending 401 read', async accessToken => {
+  vi.useFakeTimers()
+  const post = vi.fn<typeof postCollabJob>()
+    .mockRejectedValueOnce(new DesktopHubTransportError('relay_rejected', 'unauthorized', 401))
+    .mockResolvedValue({ leases: [] })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', vi.fn<IsolatedExecutor>()]]), post)
+  let release!: () => void
+  worker.start(params, 'hub', 'acct', 'device', () => new Promise(resolve => { release = () => resolve('rotated') }))
+  await vi.advanceTimersByTimeAsync(1)
+  worker.start({ ...params, accessToken, legacyLanOptInConfirmed: true }, 'hub', 'acct', 'device')
+  release()
+  await vi.advanceTimersByTimeAsync(2001)
+  expect(post).toHaveBeenCalledTimes(3)
+  for (const [sent] of post.mock.calls.slice(1)) {
+    expect(sent).toMatchObject({
+      accessToken: accessToken === params.accessToken ? 'rotated' : 'newest', legacyLanOptInConfirmed: true
+    })
+  }
   worker.stop()
 })

@@ -2754,8 +2754,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     snapshot = { key, epoch, domains }
     try {
       const [bots, policy, nodes, groups, connectors] = await runAuthed(async (auth, profile) => {
+        const nodes = knownNodes ? Promise.resolve(knownNodes) : fetchExecutionNodes(auth)
         const [items, rules, statuses, cloud] = await Promise.all([
-          fetchDirectoryBots(auth), fetchAccountPolicy(auth), knownNodes ?? fetchExecutionNodes(auth),
+          nodes.then(() => fetchDirectoryBots(auth)), fetchAccountPolicy(auth), nodes,
           includeConnectors ? listHubCloudConnectors(auth, true).catch(() => undefined) : undefined
         ])
         const groups = profile.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)
