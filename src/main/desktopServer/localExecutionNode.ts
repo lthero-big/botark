@@ -421,6 +421,9 @@ export class LocalRelayWorker {
   private accountId?: string
   private deviceId?: string
   private claiming = false
+  private claimFailures = 0
+  private retryAfter = 0
+  private generation = 0
 
   constructor(
     private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
@@ -455,6 +458,8 @@ export class LocalRelayWorker {
   stop(): void {
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
+    this.generation++
+    this.claimFailures = this.retryAfter = 0
     this.params = undefined
     this.hubId = undefined
     this.accountId = undefined
@@ -467,10 +472,11 @@ export class LocalRelayWorker {
   }
 
   private async poll(): Promise<void> {
-    if (this.claiming || !this.params || !this.hubId || !this.accountId) return
+    if (Date.now() < this.retryAfter || this.claiming || !this.params || !this.hubId || !this.accountId) return
     const freeSlots = MAX_CONCURRENT_RELAY_JOBS - this.activeRouteSlots.size
     if (freeSlots <= 0) return
     this.claiming = true
+    const generation = this.generation
     const params = this.params
     const hub = this.hubId
     const account = this.accountId
@@ -486,6 +492,8 @@ export class LocalRelayWorker {
         claimBody['directDmBotKeys'] = params.directDmBotKeys
       }
       const res = await this.post(params, 'claim', claimBody)
+      if (generation !== this.generation) return
+      this.claimFailures = this.retryAfter = 0
       const leases = Array.isArray(res['leases']) ? (res['leases'] as LocalNodeCollabJobLease[]) : []
       if (!leases.length || !this.timer) return
 
@@ -501,7 +509,7 @@ export class LocalRelayWorker {
         const task = prevChain
           .catch(() => undefined)
           .then(async () => {
-            if (!this.timer) return
+            if (!this.timer || generation !== this.generation) return
             this.activeRouteSlots.add(slotKey)
             const controller = new AbortController()
             this.activeControllers.add(controller)
@@ -522,7 +530,10 @@ export class LocalRelayWorker {
         })
       }
     } catch {
-      /* transient claim errors retry on next poll or wake */
+      if (generation === this.generation) {
+        this.claimFailures = Math.min(5, this.claimFailures + 1)
+        this.retryAfter = Date.now() + Math.min(60_000, 2000 * 2 ** this.claimFailures)
+      }
     } finally {
       this.claiming = false
     }

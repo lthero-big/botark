@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { useBotGroupLinksVersion } from '@/lib/botGroupLinks'
 import { useBotPinsVersion } from '@/lib/botPins'
 import { clearBotSettingsBaseline } from '@/lib/botSettingsBaseline'
@@ -55,15 +55,10 @@ export function useLocalDirectory() {
   // so explicit local deletions or sub-account switches emit a single targeted tombstone.
   const trackedRoutesRef = useRef<{ scopeKey: string; map: Map<string, string> } | null>(null)
 
-  useEffect(() => {
-    const bridge = globalThis.window?.botark?.executionNode
-    if (!connected || !bridge || !scope) return
-    void bridge.getStatus().then(node => {
-      if (node.hubId === scope.hubId && node.accountId === scope.accountId && node.enabled &&
-          node.status === 'online') return bridge.heartbeatNow()
-      return undefined
-    }).catch(() => undefined)
-  }, [scope?.hubId, scope?.accountId, connected])
+  // The main process owns the heartbeat timer. WS reconnects are not node registration events.
+  const botsSignature = useMemo(() => JSON.stringify(scope?.bots), [scope?.bots])
+  const groupsSignature = useMemo(() => JSON.stringify(scope?.botGroups), [scope?.botGroups])
+  const policySignature = useMemo(() => JSON.stringify(scope?.policy), [scope?.policy])
 
   const signature = useBotStore(s => JSON.stringify(s.bots.map(b => {
     const g = localGrant(b, s.accounts[b.activeAccountId])
@@ -112,7 +107,7 @@ export function useLocalDirectory() {
     const reconcile = async () => {
       const hub = useHubConnectionStore.getState()
       const liveScope = hub.getActiveScopedData()
-      if (!liveScope || liveScope.bots !== scope.bots) return
+      if (!liveScope || hub.getActiveScopeKey() !== scopeKey || JSON.stringify(liveScope.bots) !== botsSignature) return
       const { bots, accounts } = useBotStore.getState()
       const grants = bots.map(b => localGrant(b, accounts[b.activeAccountId]))
 
@@ -165,7 +160,7 @@ export function useLocalDirectory() {
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [scope?.bots, scope?.botGroups, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
+  }, [botsSignature, groupsSignature, policySignature, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
 
   // Bot pins. Also repeated, since a write that failed leaves nothing that would start another pass.
   const chatPins = JSON.stringify(scope?.previews.filter(p => p.kind === 'dm').map(p => [p.conversationId, p.pinned]))
@@ -177,14 +172,14 @@ export function useLocalDirectory() {
     const timer = setTimeout(() => void syncBotPins(deviceId), 250)
     const retry = setInterval(() => void syncBotPins(deviceId), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [scope?.bots, scope?.hubId, scope?.accountId, chatPins, botPins, pinsVersion, directoryLoaded, groupsRead, session?.deviceId, connected, crossDeviceSyncEnabled])
+  }, [botsSignature, scope?.hubId, scope?.accountId, chatPins, botPins, pinsVersion, directoryLoaded, groupsRead, session?.deviceId, connected, crossDeviceSyncEnabled])
 
   // The web has no local Bots; it only uploads groups its conversations already used.
   useEffect(() => {
     if (!connected || !directoryLoaded || !groupsRead || !crossDeviceSyncEnabled || !session?.deviceId || window.botark?.executionNode) return
     const timer = setTimeout(() => void syncBotGroups(session.deviceId), 250)
     return () => clearTimeout(timer)
-  }, [scope?.bots, scope?.botGroups, directoryLoaded, groupsRead, groupLinksVersion, conversationPrefsVersion, session?.deviceId, connected, crossDeviceSyncEnabled])
+  }, [botsSignature, groupsSignature, directoryLoaded, groupsRead, groupLinksVersion, conversationPrefsVersion, session?.deviceId, connected, crossDeviceSyncEnabled])
 
   useEffect(() => {
     if (!scope?.nodes.length || !connected) return
@@ -198,7 +193,7 @@ export function useLocalDirectory() {
       if (!key || !live || live.nodes !== scope.nodes) return
       // Invalidate memoized candidates even if the network refresh fails.
       useHubConnectionStore.setState({ scopedData: { ...hub.scopedData, [key]: { ...live, nodes: [...live.nodes] } } })
-      void hub.syncActiveHub()
+      void hub.refreshNodes()
     }, Math.max(1, Math.min(...expires) - Date.now()))
     return () => clearTimeout(timer)
   }, [scope?.nodes, connected])

@@ -608,9 +608,15 @@ export class HubClientError extends Error {
     super(message)
     this.name = 'HubClientError'
     this.status = status
-    this.code = code
+    // A reachable Hub also uses 50x for connector and OAuth failures. Keep their codes intact.
+    const gatewayFailure = [502, 503, 504].includes(status) && (
+      !code.trim() || code.toUpperCase() === `HTTP_${status}` ||
+      ['invalid_json_response', 'BAD_GATEWAY', 'SERVICE_UNAVAILABLE', 'GATEWAY_TIMEOUT'].includes(code)
+    )
+    const transportFailure = status !== 401 && (code === 'timeout' || code === 'network_error')
+    this.code = gatewayFailure || transportFailure ? 'NETWORK_ERROR' : code
     this.details = details
-    this.friendlyMessage = humanizeHubError(code, message, status)
+    this.friendlyMessage = humanizeHubError(this.code, message, status)
   }
 }
 
@@ -623,13 +629,7 @@ export function desktopAuthFailure(failure: {
   readonly errorCode: string
   readonly errorMessage: string
 }): HubClientError {
-  const offline =
-    !failure.statusCode && (failure.errorCode === 'network_error' || failure.errorCode === 'timeout')
-  return new HubClientError(
-    failure.statusCode ?? 0,
-    offline ? 'NETWORK_ERROR' : failure.errorCode,
-    failure.errorMessage
-  )
+  return new HubClientError(failure.statusCode ?? 0, failure.errorCode, failure.errorMessage)
 }
 
 export function humanizeHubError(code: string, rawMessage: string, status: number): string {
