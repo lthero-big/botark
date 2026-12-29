@@ -778,7 +778,7 @@ pub fn resolve_hub_bot_availability(
             .or_else(|| bot.execution_node_id.clone()),
         node_display_name: catalog_node.map(|n| n.display_name.clone()),
         node_offline_reason: catalog_node.and_then(|n| n.offline_reason.clone()),
-        last_heartbeat_at_ms: catalog_node.map(|n| n.last_heartbeat_at_ms),
+        last_heartbeat_at_ms: catalog_node.map(|n| n.heartbeat_ms()),
         heartbeat_timeout_ms: Some(DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS),
         now_ms: Some(now),
         error_code,
@@ -803,8 +803,8 @@ pub fn resolve_hub_bot_availability(
                 "unconnected".to_string()
             };
         } else if let Some(dn) = direct_dm_node {
-            let dn_fresh = now - dn.last_heartbeat_at_ms <= DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS
-                && dn.last_heartbeat_at_ms - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS;
+            let dn_fresh = now - dn.heartbeat_ms() <= DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS
+                && dn.heartbeat_ms() - now <= MAX_FUTURE_HEARTBEAT_SKEW_MS;
             if dn.status == "online" && dn_fresh {
                 res.direct_dm_available = true;
                 res.direct_dm_state = "local_online".to_string();

@@ -98,11 +98,21 @@ pub struct UserNameEdit<'a> {
 pub struct ProtectedBotNames(Vec<ProtectedBotName>);
 
 impl ProtectedBotNames {
+    pub(super) fn restore(&mut self, bot: BotKey<'_>, old: Option<ProtectedBotName>) {
+        if let Some(i) = self.0.iter().position(|r| r.is_for(bot)) {
+            if let Some(value) = old {
+                self.0[i] = value;
+            } else {
+                self.0.remove(i);
+            }
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
-    fn find(&self, bot: BotKey<'_>) -> Option<&ProtectedBotName> {
+    pub(super) fn find(&self, bot: BotKey<'_>) -> Option<&ProtectedBotName> {
         self.0.iter().find(|r| r.is_for(bot))
     }
 

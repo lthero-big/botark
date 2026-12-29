@@ -663,8 +663,43 @@ async fn security_and_cors_middleware(
         }
     }
 
-    let resp = next.run(req).await;
+    let resp = if matches!(*req.method(), Method::GET | Method::HEAD) {
+        next.run(req).await
+    } else {
+        run_mutation(next.run(req)).await
+    };
     attach_cors_headers(resp, allowed_origin.as_deref())
+}
+
+// Poll mutations on the blocking pool: each synchronous transaction, including
+// compensation and fsync, runs intact. Pending body/network/Notify waits hold
+// no blocking thread. Dropping the request stops further polls.
+async fn run_mutation(
+    future: impl std::future::Future<Output = Response> + Send + 'static,
+) -> Response {
+    use std::task::{Context, Poll, Wake, Waker};
+    struct Resume(tokio::sync::Notify);
+    impl Wake for Resume {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+    let resume = Arc::new(Resume(tokio::sync::Notify::new()));
+    let mut task = Box::pin(future);
+    loop {
+        let waker = Waker::from(resume.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let poll = task.as_mut().poll(&mut Context::from_waker(&waker));
+            (task, poll)
+        })
+        .await;
+        match result {
+            Ok((_, Poll::Ready(response))) => return response,
+            Ok((pending, Poll::Pending)) => task = pending,
+            Err(_) => return HubError::internal("Mutation worker failed").into_response(),
+        }
+        resume.0.notified().await;
+    }
 }
 
 fn attach_cors_headers(mut resp: Response, allowed_origin: Option<&str>) -> Response {
@@ -4838,17 +4873,21 @@ async fn handle_relay(
                 .update_job(&ctx, node, lease, &body, uri.path().ends_with("/complete"))?;
         return Ok(json_ok(StatusCode::OK, result));
     }
-    let deadline = now_ms() + body["waitMs"].as_i64().unwrap_or(20000).clamp(0, 25000);
-    loop {
-        let leases = state.hub.claim(&ctx, node, &body)?;
-        if !leases.is_empty() || now_ms() >= deadline {
-            return Ok(json_ok(
-                StatusCode::OK,
-                json!({"ok":true,"serverTimeMs":now_ms(),"leases":leases}),
-            ));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let wait = body["waitMs"].as_i64().unwrap_or(20_000).clamp(0, 25_000);
+    // Register before inspecting either queue so notify_waiters cannot race the check.
+    let signal = state.hub.relay_signal(&ctx.tenant_id);
+    let changed = signal.notified();
+    let mut leases = state.hub.claim(&ctx, node, &body)?;
+    if leases.is_empty() && wait > 0 {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait as u64), changed).await;
+        // Recheck expiry, token rotation, scope and device binding before issuing a lease.
+        let (_, current) = auth_device(&state.hub, &headers, "sync:write")?;
+        leases = state.hub.claim(&current, node, &body)?;
     }
+    Ok(json_ok(
+        StatusCode::OK,
+        json!({"ok":true,"serverTimeMs":now_ms(),"leases":leases}),
+    ))
 }
 
 async fn handle_relay_fetch_attachment(

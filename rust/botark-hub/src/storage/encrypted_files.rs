@@ -1,4 +1,4 @@
-//! Atomic `0600` AES-256-GCM (`botark-hub-enc-v1`) 5-file storage backend.
+//! Atomic `0600` AES-256-GCM (`botark-hub-enc-v1`) legacy + replay storage backend.
 //!
 //! Byte-compatible with TS Hub Prototype files under `data_dir` (`0700`):
 //! - `event-log.json` (master key)
@@ -9,7 +9,7 @@
 
 use crate::crypto::{
     decode_master_key, decrypt_at_rest, decrypt_attachment_blob, derive_attachment_key_base64url,
-    derive_tz2b_vault_key_base64url, encrypt_at_rest, encrypt_attachment_blob, random_hex,
+    derive_tz2b_vault_key_base64url, encrypt_buffer, encrypt_attachment_blob, random_hex,
 };
 use crate::error::{HubError, HubResult};
 use crate::models::{
@@ -96,9 +96,9 @@ impl EncryptedFileStorageBackend {
 
     fn save_encrypted<T: Serialize>(&self, filename: &str, value: &T, key: &str) -> HubResult<()> {
         ensure_dir_0700(&self.dir_path)?;
-        let plaintext = serde_json::to_string_pretty(value)
+        let plaintext = serde_json::to_vec(value)
             .map_err(|e| HubError::internal(format!("Failed to serialize {}: {}", filename, e)))?;
-        let encrypted = encrypt_at_rest(&plaintext, key)?;
+        let encrypted = encrypt_buffer(plaintext, key, rand::random())?;
         let path = self.dir_path.join(filename);
         write_atomic_0600(&path, encrypted.as_bytes())
     }
@@ -164,6 +164,12 @@ pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> HubResult<()> {
         )));
     }
     enforce_file_0600(path);
+    #[cfg(unix)]
+    if path.ends_with("replay-state.json") {
+        fs::File::open(path.parent().unwrap())
+            .and_then(|f| f.sync_all())
+            .map_err(|e| HubError::internal(format!("Replay directory sync failed: {e}")))?;
+    }
     Ok(())
 }
 
@@ -189,7 +195,27 @@ impl StorageBackend for EncryptedFileStorageBackend {
     }
 
     fn load_security_state(&self) -> HubResult<Option<SecurityStateSnapshot>> {
-        self.load_encrypted(FILE_SECURITY_STATE, self.master_key.as_str())
+        let mut cold: Option<SecurityStateSnapshot> =
+            self.load_encrypted(FILE_SECURITY_STATE, self.master_key.as_str())?;
+        let hot: Option<crate::replay::ReplaySnapshot> =
+            self.load_encrypted("replay-state.json", self.master_key.as_str())?;
+        if cold.is_none() && hot.is_some() {
+            return Err(HubError::internal("Missing security-state.json"));
+        }
+        if let Some(c) = cold.as_mut() {
+            if let Some(h) = hot {
+                h.merge(c)?;
+            } else if c.replay_split {
+                return Err(HubError::internal("Missing replay-state.json"));
+            }
+            c.replay_split = false; // portable snapshot for export to integrated backends
+        }
+        Ok(cold)
+    }
+
+    fn save_replay(&self, snapshot: &crate::replay::ReplaySnapshot) -> HubResult<bool> {
+        self.save_encrypted("replay-state.json", snapshot, self.master_key.as_str())?;
+        Ok(true)
     }
 
     fn save_security_state(&self, snapshot: &SecurityStateSnapshot) -> HubResult<()> {

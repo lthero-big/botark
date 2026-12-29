@@ -647,6 +647,8 @@ pub struct PersistedDelegationApproval {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecurityStateSnapshot {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replay_split: bool,
     pub schema_version: u32,
     pub cursor_secret_base64_url: String,
     #[serde(default)]
@@ -677,6 +679,7 @@ impl SecurityStateSnapshot {
     pub fn new_with_secret(secret_b64url: String) -> Self {
         Self {
             schema_version: 1,
+            replay_split: false,
             cursor_secret_base64_url: secret_b64url,
             devices: Vec::new(),
             pairing_challenges: Vec::new(),
@@ -1714,12 +1717,24 @@ pub struct HubExecutionNodeStatus {
     #[serde(default)]
     pub catalog_bot_keys: Vec<String>,
     pub last_heartbeat_at_ms: i64,
+    /// Volatile renewals never extend a node lease across Hub restart.
+    #[serde(skip)]
+    pub(crate) live_heartbeat: std::sync::Arc<std::sync::atomic::AtomicI64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offline_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authorized_workspaces: Vec<AuthorizedNodeWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_media_capabilities: Option<RelayMediaCapabilities>,
+}
+
+impl HubExecutionNodeStatus {
+    pub fn heartbeat_ms(&self) -> i64 {
+        self.last_heartbeat_at_ms.max(
+            self.live_heartbeat
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

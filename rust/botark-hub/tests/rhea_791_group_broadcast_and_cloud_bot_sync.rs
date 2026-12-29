@@ -1875,11 +1875,11 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
     )
     .await;
     assert_eq!(st1, 500);
-    // 1 auth_device + 1 replay + 1 forward idempotency + 1 compensating rollback = +4
+    // Read-only auth + integrated replay + forward idempotency + compensating rollback = +3
     assert_eq!(
         backing_store.security_save_count.load(Ordering::SeqCst),
-        sec_saves_before_step1 + 4,
-        "expected auth_device + replay + forward idempotency + compensating rollback security_state saves"
+        sec_saves_before_step1 + 3,
+        "expected replay + forward idempotency + compensating rollback security_state saves"
     );
     assert_ws_barrier_clean(&mut ws_web, "no WS on create event_log failure").await;
 

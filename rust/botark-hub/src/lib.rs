@@ -15,6 +15,7 @@ pub mod models;
 pub mod oauth;
 pub mod prompt_templates;
 pub mod relay_caps;
+pub mod replay;
 pub mod security;
 pub mod server;
 pub mod storage;

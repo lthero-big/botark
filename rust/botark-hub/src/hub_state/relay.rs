@@ -92,7 +92,7 @@ impl HubEngine {
                 && node.is_none_or(|id| id == n.node_id)
                 && pinned.is_none_or(|id| id == n.node_id)
                 && n.exposed_bot_keys.contains(&key)
-                && now_ms() - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
+                && now_ms() - n.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
                 && Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &n.device_id, true)
                     .is_ok()
         })
@@ -177,7 +177,7 @@ impl HubEngine {
                     && n.status == "online"
                     && pinned.is_none_or(|id| id == n.node_id)
                     && n.exposed_bot_keys.contains(&key)
-                    && now - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
+                    && now - n.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
                     && Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &n.device_id, true)
                         .is_ok()
             })
@@ -258,6 +258,7 @@ impl HubEngine {
                 attachments,
             },
         );
+        self.relay_signal(&ctx.tenant_id).notify_waiters();
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let mut jobs = self.relay.lock().unwrap();
@@ -696,7 +697,7 @@ impl HubEngine {
                     StatusCode::FORBIDDEN,
                 ))
             } else if node.status != "online"
-                || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+                || now - node.heartbeat_ms() > DEFAULT_DESKTOP_NODE_TTL_MS
                 || !node.exposed_bot_keys.contains(&grant.target_route_key)
             {
                 Err((
@@ -969,7 +970,7 @@ impl HubEngine {
             .find(|n| n.tenant_id == ctx.tenant_id && n.node_id == nid)
             .unwrap();
         if node.status != "online"
-            || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+            || now - node.heartbeat_ms() > DEFAULT_DESKTOP_NODE_TTL_MS
             || !node.exposed_bot_keys.contains(&r.target_route_key)
             || ctx.account_id != r.target_route.account_id
         {
@@ -1624,7 +1625,7 @@ impl HubEngine {
         let online_node = matched_node
             .filter(|n| {
                 n.status == "online"
-                    && now - n.last_heartbeat_at_ms <= DEFAULT_DESKTOP_NODE_TTL_MS
+                    && now - n.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
                     && (n.device_id.is_empty()
                         || Self::ensure_device_active_locked(inner, &ctx.tenant_id, &n.device_id, true)
                             .is_ok())
@@ -1812,6 +1813,7 @@ impl HubEngine {
             completed_at_ms: None,
         };
         inner.event_log.group_relay_jobs.push(job.clone());
+        self.relay_signal(&ctx.tenant_id).notify_waiters();
         let ev = Self::append_group_relay_job_event_locked(inner, &job, &ctx.device_id, now);
         Ok((job, Some(ev)))
     }
@@ -2076,11 +2078,18 @@ impl HubEngine {
         limit: usize,
     ) -> HubResult<Vec<Value>> {
         let now = now_ms();
-        if node.status != "online" || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
-        {
+        if node.status != "online" || now - node.heartbeat_ms() > DEFAULT_DESKTOP_NODE_TTL_MS {
             return Ok(Vec::new());
         }
 
+        {
+            let inner = self.inner.read().unwrap();
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+            if !inner.event_log.group_relay_jobs.iter().any(|j| j.tenant_id == ctx.tenant_id
+                && matches!(j.state, GroupRelayJobState::Queued | GroupRelayJobState::QueuedOffline)) {
+                return Ok(Vec::new());
+            }
+        }
         let mut inner = self.inner.write().unwrap();
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
 
@@ -2436,7 +2445,7 @@ impl HubEngine {
                 }
             };
             if node.status != "online"
-                || now - node.last_heartbeat_at_ms > DEFAULT_DESKTOP_NODE_TTL_MS
+                || now - node.heartbeat_ms() > DEFAULT_DESKTOP_NODE_TTL_MS
                 || !node_still_exposes_bot
             {
                 return Err(denied("NODE_LEASE_MISMATCH"));

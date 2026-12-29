@@ -8,7 +8,7 @@
 
 use crate::error::{HubError, HubResult};
 use crate::models::{BoundCursorPayload, SealedRecordSecret, SignedSyncEnvelope};
-use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
 use base64::Engine;
@@ -339,27 +339,31 @@ pub fn encrypt_at_rest_with_iv(
     key_base64url: &str,
     iv: &[u8; 12],
 ) -> HubResult<String> {
+    encrypt_buffer(plaintext.as_bytes().to_vec(), key_base64url, *iv)
+}
+
+pub(crate) fn encrypt_buffer(
+    mut bytes: Vec<u8>,
+    key_base64url: &str,
+    iv: [u8; 12],
+) -> HubResult<String> {
     let key = decode_master_key(key_base64url)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_slice())
         .map_err(|_| HubError::internal("Failed to initialize AES-256-GCM cipher"))?;
-
-    let nonce = Nonce::from_slice(iv);
-
-    // aes-gcm appends the 16-byte GCM tag directly after the ciphertext, matching Node's `[iv, ciphertext, tag]`.
-    let ct_and_tag = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+    cipher
+        .encrypt_in_place(Nonce::from_slice(&iv), &[], &mut bytes)
         .map_err(|_| HubError::internal("AES-256-GCM encryption failed"))?;
-
-    let mut combined = Vec::with_capacity(12 + ct_and_tag.len());
-    combined.extend_from_slice(iv);
-    combined.extend_from_slice(&ct_and_tag);
-
+    // 12-byte IV ends at a base64 quantum boundary.
+    let mut payload = String::with_capacity(16 + bytes.len().div_ceil(3) * 4);
+    BASE64_STD.encode_string(iv, &mut payload);
+    BASE64_STD.encode_string(&bytes, &mut payload);
+    drop(bytes);
     let envelope = EncryptedEnvelopeV1 {
         format: ENVELOPE_FORMAT_V1.to_string(),
         cipher: ENVELOPE_CIPHER_AES_256_GCM.to_string(),
-        payload: BASE64_STD.encode(&combined),
+        payload,
     };
-    serde_json::to_string_pretty(&envelope)
+    serde_json::to_string(&envelope)
         .map_err(|e| HubError::internal(format!("Envelope serialization failed: {e}")))
 }
 
