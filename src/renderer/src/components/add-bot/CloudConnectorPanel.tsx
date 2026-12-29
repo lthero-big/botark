@@ -316,6 +316,9 @@ export function WebCloudConnectorStep({
   const submitIdempotencyKeyRef = useRef<string>(createIdempotencyKey(`conn_${platformId}`))
   const [editingConnectorId, setEditingConnectorId] = useState<string | null>(null)
   /** What the form showed when this edit started. */
+  /** For answers that arrive later: the form may show another Bot by then. */
+  const editingIdRef = useRef(editingConnectorId)
+  editingIdRef.current = editingConnectorId
   const [editBase, setEditBase] = useState<{ connector: HubCloudConnectorView; form: ConnectorForm } | null>(null)
   const [conflict, setConflict] = useState<ConnectorConflict | null>(null)
   /** A model list loaded during this edit. */
@@ -538,10 +541,13 @@ export function WebCloudConnectorStep({
     void refreshConnectors()
   }, [refreshConnectors])
 
-  const handleLoadProviderModels = async (overrideConnectorId?: string) => {
+  /** From the list, `saved` is that Bot: its form was only just opened, so the input here is still the old one. */
+  const handleLoadProviderModels = async (saved?: HubCloudConnectorView) => {
     if (!profile || !session || loadingModels || !isT1ApiKey) return
-    const targetConnectorId = overrideConnectorId ?? editingConnectorId ?? undefined
-    if (!secret.trim() && !targetConnectorId) {
+    const targetConnectorId = saved?.connectorId ?? editingConnectorId ?? undefined
+    const newKey = saved ? '' : secret.trim()
+    const stillShown = () => (editingIdRef.current ?? undefined) === targetConnectorId
+    if (!newKey && !targetConnectorId) {
       setError(`请先输入 ${platform.name} API Key，或选择已保存的连接器以验证并拉取模型列表。`)
       return
     }
@@ -559,12 +565,17 @@ export function WebCloudConnectorStep({
         {
           providerId: platformId,
           connectorId: targetConnectorId,
-          apiKey: secret.trim() || undefined,
-          baseUrl: isGemini ? endpointUrl.trim() || undefined : undefined,
-          region: platformId === 'qwen' ? region : undefined,
-          model: model.trim() || undefined
+          // Left out for a saved Bot, so that the Hub uses what it has.
+          apiKey: newKey || undefined,
+          baseUrl: isGemini && !saved ? endpointUrl.trim() || undefined : undefined,
+          region: platformId === 'qwen' && !saved ? region : undefined,
+          model: saved ? undefined : model.trim() || undefined
         }
       )
+      if (!stillShown()) {
+        if (targetConnectorId) await refreshConnectors()
+        return
+      }
       const fetched = [...res.models]
       setProviderModels(fetched)
       setFetchedModels(fetched)
@@ -572,8 +583,8 @@ export function WebCloudConnectorStep({
       setModelListNotice(res.notice ?? null)
       setModelsFetchedAtMs(res.fetchedAtMs)
       // While editing, keep the saved model unless the list belongs to a newly entered key.
-      if ((!editBase || secret.trim()) && fetched.length > 0 && !fetched.some((m) => m.id === model)) {
-        setModel(fetched[0]!.id)
+      if ((!targetConnectorId || newKey) && fetched.length > 0) {
+        setModel((current) => (fetched.some((m) => m.id === current) ? current : fetched[0]!.id))
       }
       setResultMsg(
         res.modelListMode === 'dynamic'
@@ -584,6 +595,7 @@ export function WebCloudConnectorStep({
         await refreshConnectors()
       }
     } catch (err) {
+      if (!stillShown()) return
       const msg =
         err instanceof HubClientError
           ? err.friendlyMessage
@@ -800,7 +812,7 @@ export function WebCloudConnectorStep({
         connectorId
       )
       if (res.ok) {
-        if (Array.isArray(res.models) && res.models.length > 0 && editingConnectorId === connectorId) {
+        if (Array.isArray(res.models) && res.models.length > 0 && editingIdRef.current === connectorId) {
           setProviderModels([...res.models])
         }
         setResultMsg(
@@ -1325,7 +1337,7 @@ export function WebCloudConnectorStep({
                             data-testid={`refresh-models-btn-${conn.connectorId}`}
                             onClick={() => {
                               loadConnectorIntoForm(conn)
-                              void handleLoadProviderModels(conn.connectorId)
+                              void handleLoadProviderModels(conn)
                             }}
                           >
                             <Sparkles className="size-3" aria-hidden />

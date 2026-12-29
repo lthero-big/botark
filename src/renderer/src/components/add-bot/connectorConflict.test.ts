@@ -27,7 +27,10 @@ async function setup() {
     hasCredential: true, keyFingerprint: 'fp-old', configVersion: 5, updatedAtMs: 1,
     config: { baseUrl: 'https://one.invalid', model: 'm1', systemInstruction: 'Old', temperature: 0.5 } as Config
   }
+  const other = { ...connector, id: 'c2', connectorId: 'c2', botId: 'bot-d', alias: 'Other', config: { ...connector.config, model: 'm2' } }
   const patches: Patch[] = []
+  const modelRequests: { url: string; body: Record<string, unknown> }[] = []
+  let modelGate: Promise<void> | undefined
   const apply = ({ alias, secret, config }: Patch) => {
     connector = {
       ...connector, configVersion: connector.configVersion + 1, updatedAtMs: connector.updatedAtMs + 1,
@@ -45,7 +48,13 @@ async function setup() {
       apply(body)
       return Response.json({ connector })
     }
-    if (/\/connectors(\?|$)/.test(String(url))) return Response.json({ connectors: [connector] })
+    if (/\/connectors(\?|$)/.test(String(url))) return Response.json({ connectors: [connector, other] })
+    if (init.method === 'POST' && String(url).endsWith('/models')) {
+      modelRequests.push({ url: String(url), body: JSON.parse(String(init.body)) })
+      await modelGate
+      return Response.json({ ok: true, providerId: 'gemini', baseUrl: 'https://one.invalid', modelListMode: 'dynamic', fetchedAtMs: 1,
+        models: [{ id: 'first', label: 'First' }] })
+    }
     return otherRequests(url, init)
   })
   const bot = { ...base.item, route, routeKey: `${HUB}::gemini::${ACCOUNT}::${BOT}`, executionNodeId: undefined, configVersion: 5 }
@@ -53,7 +62,16 @@ async function setup() {
     notice: null, syncActiveHub: async () => {},
     scopedData: { ...s.scopedData, [SCOPE]: { ...s.scopedData[SCOPE]!, bots: [bot] } }
   }))
-  return { patches, elsewhere: apply, get connector() { return connector } }
+  return {
+    patches, modelRequests, elsewhere: apply,
+    /** Hold back the model list until the returned function is called. */
+    holdModels() {
+      let release = () => {}
+      modelGate = new Promise((resolve) => { release = resolve })
+      return release
+    },
+    get connector() { return connector }
+  }
 }
 
 const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)) })
@@ -138,6 +156,34 @@ describe('the cloud Bot form', () => {
     expect(has('connector-save-conflict')).toBe(false)
     expect(hub.connector.alias).toBe(expected)
     expect(valueOf(NAME)).toBe(expected)
+  })
+
+  it('loading models from the list keeps the saved model, and uses nothing typed for another Bot', async () => {
+    const hub = await open()
+    await click('edit-connector-btn-c2')
+    await type(KEY, 'typed-for-other')
+    await type('gemini-base-url-input', 'https://typed-for-other.invalid')
+    await click('refresh-models-btn-c1')
+    expect(hub.modelRequests).toHaveLength(1)
+    expect(JSON.stringify(hub.modelRequests)).not.toContain('typed-for-other')
+    await type(NAME, 'Renamed')
+    await submit()
+    expect(hub.patches).toHaveLength(1)
+    expect(hub.patches[0]!.config).not.toHaveProperty('model')
+    expect(hub.connector).toMatchObject({ alias: 'Renamed', config: { model: 'm1' } })
+  })
+
+  it('a model list that arrives after another Bot was opened is not put into its form', async () => {
+    const hub = await open()
+    const release = hub.holdModels()
+    await click('refresh-models-btn-c2')
+    await click('edit-connector-btn-c1')
+    release()
+    await settle()
+    expect(container.textContent).not.toContain('已从上游实时拉取')
+    await type(NAME, 'Renamed')
+    await submit()
+    expect(hub.patches).toEqual([{ displayName: 'Renamed', alias: 'Renamed', expectedConfigVersion: 5 }])
   })
 
   it('asks before replacing a key that was replaced elsewhere, without showing either', async () => {
