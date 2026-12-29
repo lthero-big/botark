@@ -1,4 +1,5 @@
 import { clearBotGroupLinks } from '@/lib/botGroupLinks'
+import { clearBotPins } from '@/lib/botPins'
 import { rosterAvatarPatch } from '@/lib/rosterAvatar'
 import { localRevision, localSource } from '@/lib/localQuote'
 import { thoughtTools } from '@adapters/gemini/adapter'
@@ -234,7 +235,8 @@ export interface BotHubState {
   /** Its Bots move to `receivingId`, or to the first other group. */
   removeGroup: (groupId: string, receivingId?: string) => void
   moveBotToGroup: (botId: string, groupId: string) => void
-  togglePinBot: (botId: string) => void
+  /** Use `setBotPin` for a user's choice, which also reaches other devices. */
+  setBotPinned: (botId: string, pinned: boolean, onAccount: boolean) => void
   /** Local drag-reorder: place `botId` before `beforeId` (or at end) inside `groupId`. */
   reorderBot: (botId: string, groupId: string, beforeId: string | null) => void
   toggleInfoPanel: () => void
@@ -1621,8 +1623,8 @@ export const useBotStore = create<BotHubState>()(
         }
       }),
 
-    togglePinBot: (botId) =>
-      set((state) => ({ bots: state.bots.map((b) => (b.id === botId ? { ...b, pinned: !b.pinned } : b)) })),
+    setBotPinned: (botId, pinned, onAccount) =>
+      set((state) => ({ bots: state.bots.map((b) => (b.id === botId ? { ...b, pinned, pinOnAccount: onAccount || undefined } : b)) })),
 
     reorderBot: (botId, groupId, beforeId) =>
       set((state) => {
@@ -4227,6 +4229,7 @@ export const useBotStore = create<BotHubState>()(
         collapsedGroups: {}
       })
       clearBotGroupLinks()
+      clearBotPins()
       flushWorkspacePersistence()
     }
   }

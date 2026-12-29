@@ -16,12 +16,14 @@ import {
   type GroupEdits
 } from '@/lib/botGroupLinks'
 import { forgetAgreedBotGroups, getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
+import { forgetPendingPins } from '@/lib/botPins'
 import { getLocalHubConversationGroupIds, setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { useHubConnectionStore, type ScopedHubData } from '@/store/hubConnectionStore'
 import type { BotGroup } from '@/types'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
+import { describePinEdits } from './botPinSync'
 import { findOwnLocalHubBot } from './botSettingsSync'
 import {
   BOT_GROUP_SYNC_CAPABILITY, createHubBotGroup, deleteHubBotGroup, fetchHubBotGroups, HubClientError, patchLocalBot,
@@ -66,6 +68,10 @@ export function sharedGroupTarget(): GroupTarget | undefined {
 
 const isOnline = (scopeKey: string) =>
   sharedGroupTarget()?.scopeKey === scopeKey && useHubConnectionStore.getState().wsStatus === 'connected'
+
+/** The Bots, chats and groups were all read on the current connection. One sync stores all three. */
+export const isFreshlyRead = (scopeKey: string) =>
+  isOnline(scopeKey) && useHubConnectionStore.getState().botGroupsReadFor === scopeKey
 
 export function notifyGroups(text: string, kind: 'info' | 'warning' = 'warning') {
   useHubConnectionStore.setState({ notice: { id: Date.now(), kind, text } })
@@ -227,13 +233,14 @@ export function describeGroupEdits({ movedBots, renamedGroups, reordered }: Grou
 let lostNotice = ''
 
 /**
- * Another account's names, order and Bot group assignments must not look like edits made for this one, nor may
+ * Another account's names, order, Bot group assignments and unsent pins must not look like edits made for this one, nor may
  * edits made here be compared with them later. So they go as soon as the account changes, even while offline.
  */
 function leaveOtherAccounts(scopeKey: string) {
   const lost = forgetAgreedGroupValues((key) => key !== scopeKey)
   forgetAgreedBotGroups((key) => key !== scopeKey)
-  if (lost) lostNotice = describeGroupEdits(lost)
+  const pins = forgetPendingPins((key) => key !== scopeKey)
+  if (lost || pins.length) lostNotice = [lost && describeGroupEdits(lost), describePinEdits(pins)].filter(Boolean).join('、')
 }
 
 let lastScopeKey: string | null = null
