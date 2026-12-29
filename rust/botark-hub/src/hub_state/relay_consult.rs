@@ -28,7 +28,8 @@ const RUN_KEY_PREFIX: &str = "hub-relay-consult:";
 const RUN_CORRELATION_PREFIX: &str = "corr_";
 const RESULT_UNKNOWN: &str = "CONSULT_RESULT_UNKNOWN";
 const MAX_REPLY_CHARS: usize = 12_000;
-/// Consultations a tenant may have in flight; further named requests stay queued.
+/// Consultations a tenant may have in flight, however they were started. Above it a named request
+/// stays queued, and a directive, whose lease is already used up, waits in the consulting stage.
 pub(super) const MAX_ACTIVE_CONSULTS: usize = 4;
 /// Queued turns planned per claim. The rest are planned once these leave the queue.
 const MAX_PLANNED_PER_CLAIM: usize = 16;
@@ -265,6 +266,7 @@ fn definitely_not_accepted(run: &FriendCollabRun) -> bool {
                         | "UPSTREAM_HTTP_429"
                         | "CONNECTOR_NOT_ENROLLED"
                         | "PROVIDER_UNSUPPORTED_ATTACHMENT"
+                        | "DISPATCH_NOT_SENT"
                 )
             ))
 }
@@ -298,6 +300,49 @@ fn same_account_friends(
         .collect())
 }
 
+/// The user asks which bots there are, wants one asked, or wants something checked. Being wrong
+/// costs an ordinary turn its preview, so "请问", "问题" and "May I ask" do not count.
+fn talks_about_bots(prompt: &str) -> bool {
+    static RES: OnceLock<(Regex, Regex)> = OnceLock::new();
+    let (polite, asks) = RES.get_or_init(|| {
+        // ASCII word boundaries, because Chinese text has no spaces around English words.
+        const ZH: &str = r"(?:(?-u:\b)(?:ai|agents?|bots?)(?-u:\b)|模型|助手|智能体|伙伴|机器人)";
+        const EN: &str = r"(?:ais?|agents?|assistants?|models?|bots?)";
+        let asks = [
+            r"(?-u:\b)(?:chat)?bots?(?-u:\b)|机器人|好友|(?-u:\b)friends?(?-u:\b)".to_string(),
+            r"咨询|核实|核对|求证|验证|确认|对比|比较一下|意见|看法|协作|委派".to_string(),
+            r"(?-u:\b)(?:ask|consult|verify|double-check|compare|opinions?|delegate)(?-u:\b)".to_string(),
+            // Someone else is to be asked: 问一下, 去问, 帮我问, 问问其他.
+            r"问(?:一下|下|一问|问(?:[^题]|$))|(?:去|帮我|帮忙|替我|代我|再|先)问(?:[^题答]|$)|问(?:它|他|她|别人|其他|其它|别的|谁)".to_string(),
+            format!(r"(?:其他|其它|别的|另外|几个|多个|各个).{{0,4}}{ZH}"),
+            // Which ones are there, visible, reachable or usable.
+            format!(r"(?:看到|看见|联系|找|调用|访问|使用|用|连接|请教)(?:得?到|上)?.{{0,4}}(?:哪些|哪几个|什么|多少).{{0,6}}{ZH}"),
+            format!(r"(?:哪些|哪几个|什么|多少个?).{{0,6}}{ZH}.{{0,6}}(?:可用|能用|可以用|可以使用|在线|(?:能|可以)(?:看到|联系|找|调用|访问|协作))"),
+            format!(r"有(?:哪些|哪几个|什么|几个|多少个?)(?:可用的?|能用的?)?\s*{ZH}\s*(?:吗|呢|可|能|[？?。！!,，]|$)"),
+            format!(r"(?-u:\b)(?:which|what|who|list|show)(?-u:\b).{{0,30}}(?-u:\b){EN}(?-u:\b).{{0,30}}(?-u:\b)(?:reach|contact|available|access|see|use|talk|connect|call|online|there|have)(?-u:\b)"),
+            format!(r"(?-u:\b)(?:other|another|available)\s+{EN}(?-u:\b)"),
+        ]
+        .join("|");
+        (
+            Regex::new(r"(?i)(?:请|想)问(?:一下|下|问)?|(?-u:\b)(?:(?:may|can|could) i|let me|(?:want|like) to) ask(?-u:\b)").unwrap(),
+            Regex::new(&format!("(?is){asks}")).unwrap(),
+        )
+    });
+    asks.is_match(&polite.replace_all(prompt, " "))
+}
+
+/// A name inside a longer English word does not count: "dotted" is not about Dot.
+fn mentions_name(prompt: &str, name: &str) -> bool {
+    let (text, name) = (prompt.to_lowercase(), name.trim().to_lowercase());
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphabetic());
+    let (first, last) = (letter(name.chars().next()), letter(name.chars().last()));
+    !name.is_empty()
+        && text.match_indices(&name).any(|(i, _)| {
+            !(first && letter(text[..i].chars().last()))
+                && !(last && letter(text[i + name.len()..].chars().next()))
+        })
+}
+
 fn build_plan(
     friends: &[Value],
     job: &GroupRelayJobRecord,
@@ -322,20 +367,11 @@ fn build_plan(
             Some("dm"),
         )
     };
-    let lower = job.prompt.to_lowercase();
-    let asks_about_friends = [
-        "bot", "机器人", "好友", "friend", "助手", "问", "咨询", "ask", "consult", "核实", "核对",
-        "求证", "验证", "确认", "对比", "比较", "意见", "看法", "协作", "委派", "verify",
-        "double-check", "compare", "opinion", "delegate",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
+    let asks_about_friends = talks_about_bots(&job.prompt)
         || friends.iter().any(|f| {
-            ["displayName", "providerId"].iter().any(|k| {
-                f[*k]
-                    .as_str()
-                    .is_some_and(|n| !n.is_empty() && lower.contains(&n.to_lowercase()))
-            })
+            ["displayName", "providerId"]
+                .iter()
+                .any(|k| f[*k].as_str().is_some_and(|n| mentions_name(&job.prompt, n)))
         });
     let note = (named.is_empty() && !ambiguous.is_empty()).then(|| {
         format!(
@@ -385,16 +421,62 @@ impl HubEngine {
             })
     }
 
-    /// Grok turns of a conversation that has carried a friend directory may contain directives.
-    pub(super) fn directory_seen_locked(inner: &HubInner, job: &GroupRelayJobRecord) -> bool {
-        is_grok_direct_dm(job)
-            && (job.consultation.is_some()
-                || inner.event_log.group_relay_jobs.iter().any(|j| {
-                    j.consultation.is_some()
-                        && j.tenant_id == job.tenant_id
-                        && j.conversation_id == job.conversation_id
-                        && j.target_route_key == job.target_route_key
-                }))
+    /// The one rule for control text in a Grok turn: when true, only phases are reported while it
+    /// streams and a directive in its reply is obeyed; when false, neither happens.
+    ///
+    /// It holds when a friend directory was given to this turn, or to an earlier turn of the chat
+    /// whose session this one may resume. Events are the evidence, because a Hub rolled back to an
+    /// older release drops `consultation` from jobs but keeps event payloads. A resumed session
+    /// whose earlier turns are not all on record counts as well.
+    ///
+    /// Only what happened before this turn was leased matters, so the answer cannot change between
+    /// its first preview and its reply.
+    pub(super) fn directives_expected_locked(inner: &HubInner, job: &GroupRelayJobRecord) -> bool {
+        if !is_grok_direct_dm(job) {
+            return false;
+        }
+        if job.consultation.is_some() {
+            return true;
+        }
+        let mut leases_on_record = std::collections::HashSet::new();
+        for e in &inner.event_log.events {
+            if e.event_type != "group_relay.job_updated"
+                || e.conversation_id != job.conversation_id
+                || e.tenant_id != job.tenant_id
+                || e.payload.get("targetRouteKey").and_then(Value::as_str)
+                    != Some(job.target_route_key.as_str())
+            {
+                continue;
+            }
+            if e.payload.get("consultation").is_some_and(|c| !c.is_null()) {
+                return true;
+            }
+            if let Some(id) = e.payload.get("leaseId").and_then(Value::as_str) {
+                if job.lease_id.as_deref() == Some(id) {
+                    break;
+                }
+                leases_on_record.insert(id);
+            }
+        }
+        let Some(session) = job.provider_session_id.as_deref() else {
+            return false;
+        };
+        let mut session_on_record = false;
+        for j in &inner.event_log.group_relay_jobs {
+            if j.tenant_id != job.tenant_id
+                || j.conversation_id != job.conversation_id
+                || j.target_route_key != job.target_route_key
+                || j.claimed_at_ms.is_none()
+                || j.claimed_at_ms >= job.claimed_at_ms
+            {
+                continue;
+            }
+            if !j.lease_id.as_deref().is_some_and(|id| leases_on_record.contains(id)) {
+                return true;
+            }
+            session_on_record |= j.provider_session_id.as_deref() == Some(session);
+        }
+        !session_on_record
     }
 
     pub(super) fn active_consults_locked(inner: &HubInner, tenant_id: &str) -> usize {
@@ -502,8 +584,14 @@ impl HubEngine {
             tokio::spawn(async move {
                 let job = item.job.clone();
                 let hub2 = Arc::clone(&hub);
-                let result =
-                    tokio::spawn(async move { run_consult(&hub2, &delegation, item).await }).await;
+                let result = tokio::spawn(async move {
+                    // Held until the hand-off is saved, so the next one starts after this ends.
+                    match hub2.wait_for_consult_slot(&item.job).await? {
+                        Some(_slot) => run_consult(&hub2, &delegation, item).await,
+                        None => Ok(()),
+                    }
+                })
+                .await;
                 let failure = match result {
                     Ok(Ok(())) => return,
                     Ok(Err(e)) => (e.code, e.message),
@@ -520,6 +608,34 @@ impl HubEngine {
                     wait = (wait * 2).min(Duration::from_secs(5));
                 }
             });
+        }
+    }
+
+    /// First come, first served. `None` when the turn ended while it waited. A restart fails a
+    /// waiting turn like any other interrupted one, and the user can retry it.
+    async fn wait_for_consult_slot(
+        &self,
+        job: &GroupRelayJobRecord,
+    ) -> HubResult<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let slots = Arc::clone(
+            self.consult_slots
+                .lock()
+                .unwrap()
+                .entry(job.tenant_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CONSULTS))),
+        );
+        let slot = slots.acquire_owned();
+        tokio::pin!(slot);
+        loop {
+            tokio::select! {
+                s = &mut slot => return Ok(s.ok().filter(|_| self.consult_still_active(job))),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                    self.enforce_consult_state(job)?;
+                    if !self.consult_still_active(job) {
+                        return Ok(None);
+                    }
+                }
+            }
         }
     }
 
@@ -1234,6 +1350,31 @@ mod tests {
         assert_eq!(scrub_control_text(&format!("a {{ b\n{JSON}"), true), "a { b");
         assert_eq!(scrub_control_text(&format!("前{open}{JSON}{close}后"), true), "前后");
         assert!(displayable_reply(open, true).contains("未能生成"));
+    }
+
+    #[test]
+    fn only_talk_about_bots_brings_the_directory() {
+        for yes in [
+            "你能看到哪些 AI", "你能看到哪些AI？", "有哪些模型可用", "现在有哪些模型可以用？", "你有哪些助手",
+            "你可以联系哪些智能体？", "你能联系到什么模型", "Which assistants can you reach?",
+            "What models are available?", "list the agents you can contact", "Who can you ask?",
+            "show me available bots", "which AIs can you talk to", "有哪些好友 Bot", "你能联系哪些 Bot？",
+            "帮我问一下别的模型", "去问问其他 AI 的看法", "问一下它们", "让几个模型各自回答", "帮忙核实 1+1",
+            "Can you consult another model?", "多少个 AI 在线", "问bot吧",
+        ] {
+            assert!(talks_about_bots(yes), "{yes}");
+        }
+        for no in [
+            "这个问题怎么解决", "请问今天天气怎么样", "请问一下明天几点日出", "我想问一下明天的天气",
+            "有个问题想问你", "学问和疑问有什么区别", "访问量怎么统计", "今天比较冷", "帮我写一段代码",
+            "May I ask what time it is?", "I want to ask about the weather", "Finish this task in a basket",
+            "both robots.txt lines", "解释一下线性回归模型", "什么是大语言模型", "Which model of car is red?",
+            "再问题目二", "你好",
+        ] {
+            assert!(!talks_about_bots(no), "{no}");
+        }
+        assert!(mentions_name("让gemini看看", "Gemini") && mentions_name("ask Dot.", "dot"));
+        assert!(!mentions_name("a dotted line", "dot") && !mentions_name("anything", " "));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicU16, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -39,7 +39,10 @@ type Ws = tokio_tungstenite::WebSocketStream<
 struct Stub {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
+    /// Lowering it also releases the calls that are already waiting.
     delay_ms: Arc<AtomicU64>,
+    /// Calls being answered right now, and the most there ever were.
+    load: Arc<(AtomicUsize, AtomicUsize)>,
     /// 0 answers normally, otherwise this HTTP status is returned.
     fail: Arc<AtomicU16>,
     marker: String,
@@ -49,6 +52,8 @@ async fn spawn_gemini() -> Stub {
     let requests: Arc<Mutex<Vec<Value>>> = Default::default();
     let delay_ms = Arc::new(AtomicU64::new(0));
     let fail = Arc::new(AtomicU16::new(0));
+    let load: Arc<(AtomicUsize, AtomicUsize)> = Default::default();
+    let ld = load.clone();
     let marker = format!("MARK-{}", random_hex(8));
     let (r, d, f, m) = (requests.clone(), delay_ms.clone(), fail.clone(), marker.clone());
     let app = Router::new()
@@ -61,10 +66,15 @@ async fn spawn_gemini() -> Stub {
         .route(
             "/v1beta/models/{action}",
             post(move |Json(body): Json<Value>| {
-                let (r, d, f, m) = (r.clone(), d.clone(), f.clone(), m.clone());
+                let (r, d, f, m, ld) = (r.clone(), d.clone(), f.clone(), m.clone(), ld.clone());
                 async move {
+                    ld.1.fetch_max(ld.0.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
                     r.lock().unwrap().push(body);
-                    tokio::time::sleep(Duration::from_millis(d.load(Ordering::SeqCst))).await;
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_millis(d.load(Ordering::SeqCst)) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    ld.0.fetch_sub(1, Ordering::SeqCst);
                     let status = f.load(Ordering::SeqCst);
                     if status != 0 {
                         return (http::StatusCode::from_u16(status).unwrap(), Json(json!({"error":{"message":"no"}})));
@@ -80,22 +90,30 @@ async fn spawn_gemini() -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
-    Stub { url, requests, delay_ms, fail, marker }
+    Stub { url, requests, delay_ms, load, fail, marker }
 }
 
 type Hook = Box<dyn Fn(&EventLogSnapshot) -> bool + Send + Sync>;
 
-/// The real encrypted file storage, except that a hook may refuse to save an event log.
+#[derive(Default)]
+struct Faults {
+    /// Returns true to refuse an event log.
+    log: Mutex<Option<Hook>>,
+    /// Refuses message texts, which are saved before the log.
+    texts: AtomicBool,
+}
+
+/// The real encrypted file storage, except that it may refuse to save.
 struct FaultyStorage {
     files: EncryptedFileStorageBackend,
-    refuse: Arc<Mutex<Option<Hook>>>,
+    refuse: Arc<Faults>,
 }
 
 type R<T> = botark_hub::error::HubResult<T>;
 
 impl StorageBackend for FaultyStorage {
     fn save_event_log(&self, s: &EventLogSnapshot) -> R<()> {
-        if self.refuse.lock().unwrap().as_ref().is_some_and(|f| f(s)) {
+        if self.refuse.log.lock().unwrap().as_ref().is_some_and(|f| f(s)) {
             return Err(botark_hub::error::HubError::internal("injected write failure"));
         }
         self.files.save_event_log(s)
@@ -104,7 +122,12 @@ impl StorageBackend for FaultyStorage {
     fn save_replay(&self, s: &botark_hub::replay::ReplaySnapshot) -> R<bool> { self.files.save_replay(s) }
     fn load_event_log(&self) -> R<Option<EventLogSnapshot>> { self.files.load_event_log() }
     fn load_content_slots(&self) -> R<Option<ContentSlotsSnapshot>> { self.files.load_content_slots() }
-    fn save_content_slots(&self, s: &ContentSlotsSnapshot) -> R<()> { self.files.save_content_slots(s) }
+    fn save_content_slots(&self, s: &ContentSlotsSnapshot) -> R<()> {
+        if self.refuse.texts.load(Ordering::SeqCst) {
+            return Err(botark_hub::error::HubError::internal("injected text write failure"));
+        }
+        self.files.save_content_slots(s)
+    }
     fn load_security_state(&self) -> R<Option<SecurityStateSnapshot>> { self.files.load_security_state() }
     fn save_security_state(&self, s: &SecurityStateSnapshot) -> R<()> { self.files.save_security_state(s) }
     fn load_users_state(&self) -> R<Option<UserAuthStateSnapshot>> { self.files.load_users_state() }
@@ -126,7 +149,7 @@ struct Env {
     hub: Option<Arc<HubEngine>>,
     /// Every server and background task of the running Hub instance lives here.
     runtime: Option<tokio::runtime::Runtime>,
-    refuse: Arc<Mutex<Option<Hook>>>,
+    refuse: Arc<Faults>,
     dir: PathBuf,
     master: String,
     gemini: Stub,
@@ -148,7 +171,7 @@ impl Drop for Env {
 async fn serve(
     dir: &PathBuf,
     master: &str,
-    refuse: Arc<Mutex<Option<Hook>>>,
+    refuse: Arc<Faults>,
 ) -> (String, Arc<HubEngine>, tokio::runtime::Runtime) {
     let files = EncryptedFileStorageBackend::new(dir, master, HUB).unwrap();
     let cfg = HubConfig {
@@ -191,7 +214,7 @@ impl Env {
         let dir = std::env::temp_dir().join(format!("botark-r861-{}", random_hex(8)));
         std::fs::create_dir_all(&dir).unwrap();
         let master = generate_master_key_base64url();
-        let refuse: Arc<Mutex<Option<Hook>>> = Default::default();
+        let refuse: Arc<Faults> = Default::default();
         let (base, hub, runtime) = serve(&dir, &master, refuse.clone()).await;
         hub.create_user("owner_r861", "OwnerPass!861", Some("Owner"), Some("default"), Some(ACCT), None, Some("owner")).unwrap();
         let mut env = Env {
@@ -253,11 +276,12 @@ impl Env {
     }
 
     fn refuse_saves(&self, f: impl Fn(&EventLogSnapshot) -> bool + Send + Sync + 'static) {
-        *self.refuse.lock().unwrap() = Some(Box::new(f));
+        *self.refuse.log.lock().unwrap() = Some(Box::new(f));
     }
 
     fn allow_saves(&self) {
-        *self.refuse.lock().unwrap() = None;
+        *self.refuse.log.lock().unwrap() = None;
+        self.refuse.texts.store(false, Ordering::SeqCst);
     }
 
     fn log(&self) -> Value {
@@ -266,17 +290,29 @@ impl Env {
 
     /// Memory must match the file, and event numbers must have no gaps or repeats.
     fn assert_log_is_durable(&self) {
-        let mem = self.log();
+        let mut mem = self.log();
         let files = EncryptedFileStorageBackend::new(&self.dir, &self.master, HUB).unwrap();
-        let disk = serde_json::to_value(files.load_event_log().unwrap().unwrap()).unwrap();
+        let mut disk = serde_json::to_value(files.load_event_log().unwrap().unwrap()).unwrap();
+        // The token audit of a compiled prompt is deliberately left for the run's next save.
+        for log in [&mut mem, &mut disk] {
+            for run in log["collabRuns"].as_array_mut().into_iter().flatten() {
+                run.as_object_mut().unwrap().remove("contextAudit");
+            }
+        }
         // Node heartbeats are deliberately not saved, so compare what a turn writes.
-        for key in ["events", "latestLogSeq", "groupRelayJobs", "collabRuns", "collabRunInternals", "botCursors", "messagesByConversation"] {
-            assert!(!mem[key].is_null(), "{key}");
+        for key in ["events", "latestLogSeq", "groupRelayJobs", "collabRuns", "collabRunInternals", "collabThreads", "collabDedupLedger", "conversations", "botCursors", "messagesByConversation"] {
             assert!(mem[key] == disk[key], "{key} differs from disk");
         }
         let seqs: Vec<u64> = mem["events"].as_array().unwrap().iter().map(|e| e["logSeq"].as_u64().unwrap()).collect();
-        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+        assert!(seqs.windows(2).all(|w| w[1] - w[0] == 1), "{seqs:?}");
         assert_eq!(seqs.last().copied(), mem["latestLogSeq"].as_u64());
+        // Every message has its text, and memory holds no text of a message that was not saved.
+        let inner = self.hub().inner.read().unwrap();
+        let mut used: Vec<&String> = inner.event_log.messages_by_conversation.values().flatten()
+            .map(|m| &m.current_content_slot_id).collect();
+        let mut held: Vec<&String> = inner.content_slots.slots.keys().collect();
+        (used.sort(), held.sort());
+        assert_eq!(used, held);
     }
 
     async fn add_gemini(&self, id: &str, alias: &str, url: &str) {
@@ -289,6 +325,14 @@ impl Env {
         let cid = v["connector"]["connectorId"].as_str().unwrap().to_string();
         let (st, v) = self.post(&self.web, &format!("/connectors/{cid}/test"), json!({})).await;
         assert_eq!(st, 200, "{v}");
+    }
+
+    /// Calls to one friend run one after another, so parallel turns need different friends.
+    async fn add_friends(&self) {
+        for name in ["Alfa", "Bravo", "Carol"] {
+            self.add_gemini(&format!("gemini-{}", name.to_lowercase()), name, &self.gemini.url).await;
+        }
+        self.gemini.requests.lock().unwrap().clear();
     }
 
     async fn retry(&self, msg: &str) -> (u16, Value) {
@@ -715,6 +759,13 @@ async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
     let p = hop2["prompt"].as_str().unwrap();
     assert!(p.contains("\"resultUnknown\":true") && p.contains("CONSULT_RESULT_UNKNOWN"), "{p}");
     assert_eq!(env.calls(), before + 1);
+
+    // Clients read the same code from the reply's metadata, also after another restart.
+    assert_eq!(env.complete(&hop2, "结果未知。").await.0, 200);
+    env.restart().await;
+    let msgs = env.bot_messages(&env.web).await;
+    let exchange = &msgs.last().unwrap()["metadata"]["autonomousFriendCollaboration"]["friendDmExchanges"][0];
+    assert_eq!(exchange["errorCode"], "CONSULT_RESULT_UNKNOWN", "{exchange}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -919,34 +970,27 @@ async fn each_target_is_really_called_once_across_partial_failures() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_a_turn_closes_its_background_work() {
-    // Cancelled while the claim that starts it is still being saved, so before the worker runs.
+    // Cancelled before its first external call: four other turns hold every consultation slot, so
+    // this one is accepted and certainly not dispatched when the cancel is answered.
     let env = Env::new().await;
-    for i in 0..4 {
-        env.say(&format!("问一下 Gemini Main：{i}+1 等于几")).await;
-        let job = env.jobs().last().unwrap().0.clone();
-        let (saving, seen) = (Arc::new(tokio::sync::Notify::new()), AtomicU64::new(0));
-        let s = saving.clone();
-        env.refuse_saves(move |_| {
-            if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-                s.notify_one();
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            false
-        });
-        let (leases, cancelled) = tokio::join!(env.claim(0), async {
-            saving.notified().await;
-            env.cancel(&job).await
-        });
-        env.allow_saves();
-        assert!(leases.is_empty());
-        assert_eq!(cancelled.0, 200);
-        env.wait_until("runs to close", |e| e.runs().iter().all(|r| r.state.is_terminal())).await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        assert_eq!(env.jobs().last().unwrap().1, GroupRelayJobState::Cancelled);
-        let sent = env.runs().iter().filter(|r| r.outbound_message_id.is_some()).count();
-        assert!(env.calls() <= sent, "every external call belongs to a recorded run");
+    env.add_friends().await;
+    env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+    for name in ["Gemini Main", "Alfa", "Bravo", "Carol"] {
+        env.say(&format!("问一下 {name}：1+1 等于几")).await;
     }
-    assert!(env.claim(0).await.is_empty());
+    env.say("帮忙核实一件事").await;
+    let hop1 = env.claim(0).await.remove(0);
+    env.wait_until("four calls", |e| e.calls() == 4).await;
+    let (st, v) = env.complete(&hop1, &directive(json!(["Gemini Main"]), "CANCELLED_861")).await;
+    assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
+    let job = env.jobs()[4].0.clone();
+    assert_eq!(env.cancel(&job).await.0, 200);
+    env.gemini.delay_ms.store(0, Ordering::SeqCst);
+    env.wait_until("the other turns", |e| e.jobs().len() == 9).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(env.jobs()[4].1, GroupRelayJobState::Cancelled);
+    let calls = env.gemini.requests.lock().unwrap().iter().filter(|r| r.to_string().contains("CANCELLED_861")).count();
+    assert_eq!((calls, env.calls(), env.runs().len()), (0, 4, 4));
 
     // Cancelled mid-call and retried at once: the friend already has the question.
     let env = Env::new().await;
@@ -1201,4 +1245,388 @@ async fn a_failed_synthesis_stays_retryable_after_an_older_release_saved_the_log
     // Once answered, the same message is not run again.
     assert_eq!(env.retry(&msg).await.0, 200);
     assert!(env.claim(0).await.is_empty());
+}
+
+/// A reply is either fully saved and announced, or it does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_and_its_finished_job_are_one_commit() {
+    let mut env = Env::new().await;
+    let mut ws = env.ws(&env.web).await;
+    let msg = env.say("你好").await;
+    let l = env.lease().await;
+    drain(&mut ws, 200).await;
+
+    // The text save fails, then the log save fails.
+    for texts in [true, false] {
+        let before = env.log();
+        if texts {
+            env.refuse.texts.store(true, Ordering::SeqCst);
+        } else {
+            env.refuse_saves(|_| true);
+        }
+        assert_eq!(env.complete(&l, "你好！").await.0, 500);
+        assert!(env.log() == before);
+        assert!(drain(&mut ws, 200).await.is_empty(), "nothing may be announced");
+        env.allow_saves();
+        env.assert_log_is_durable();
+    }
+
+    // The Hub stops right after the failed save; the user then retries, under a new job id.
+    env.refuse_saves(|_| true);
+    assert_eq!(env.complete(&l, "你好！").await.0, 500);
+    env.allow_saves();
+    env.restart().await;
+    assert_eq!(env.jobs()[0].1, GroupRelayJobState::Failed);
+    assert!(env.bot_messages(&env.web).await.is_empty());
+    assert_eq!(env.retry(&msg).await.0, 200);
+    let again = env.lease().await;
+    assert_ne!(again["jobId"], l["jobId"]);
+
+    // No saved log may ever contain the reply without the finished job, or the reverse.
+    let half = Arc::new(AtomicBool::new(false));
+    let h = half.clone();
+    env.refuse_saves(move |s| {
+        let replies = s.messages_by_conversation.values().flatten().filter(|m| m.author_kind == "bot").count();
+        let done = s.group_relay_jobs.iter().filter(|j| j.reply_message_id.is_some()).count();
+        let bound = s.bot_cursors.values().filter(|c| c.last_processed_message_id.is_some()).count();
+        if replies != done || done != bound {
+            h.store(true, Ordering::SeqCst);
+        }
+        false
+    });
+    let mut ws = env.ws(&env.web).await;
+    let (st, v) = env.complete(&again, "你好！").await;
+    assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+    assert!(!half.load(Ordering::SeqCst));
+    env.allow_saves();
+    let frames = drain(&mut ws, 300).await;
+    let kinds: Vec<&str> = frames.iter().filter_map(|f| f["event"]["type"].as_str()).collect();
+    assert_eq!(kinds, ["message.created", "group_relay.job_updated"], "{frames:?}");
+    assert_eq!(created_ids(&frames), [v["replyMessageId"].as_str().unwrap()]);
+    assert_eq!(env.bot_messages(&env.web).await.len(), 1);
+    env.assert_log_is_durable();
+
+    // Saved, but the answer to the desktop was lost: neither its repeat nor a retry after a
+    // restart posts again.
+    assert_eq!(env.complete(&again, "你好！").await.0, 409);
+    env.restart().await;
+    assert_eq!(env.retry(&msg).await.0, 200);
+    assert!(env.claim(0).await.is_empty());
+    assert_eq!(env.bot_messages(&env.web).await.len(), 1);
+}
+
+/// Revocation and offline reports that arrive while a reply is being saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ending_a_turn_and_answering_it_never_mix() {
+    for case in ["cancel", "revoke", "offline"] {
+        for reply_first in [true, false] {
+            let env = Env::new().await;
+            env.say("你好").await;
+            let l = env.lease().await;
+            let job = env.jobs()[0].0.clone();
+            // The first save is held until the other request is waiting for the state lock.
+            let (saving, seen) = (Arc::new(tokio::sync::Notify::new()), AtomicU64::new(0));
+            let s = saving.clone();
+            env.refuse_saves(move |_| {
+                if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                    s.notify_one();
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                false
+            });
+            let stop = async {
+                match case {
+                    "cancel" => drop(env.cancel(&job).await),
+                    "revoke" => {
+                        let key = env.grok.replace(':', "%3A");
+                        env.post(&env.web, &format!("/directory/bots/{key}/revoke"), json!({})).await;
+                    }
+                    _ => env.node("offline").await,
+                }
+            };
+            let answer = env.complete(&l, "你好！");
+            let (st, _) = if reply_first {
+                tokio::join!(answer, async { saving.notified().await; stop.await }).0
+            } else {
+                tokio::join!(async { saving.notified().await; answer.await }, stop).0
+            };
+            env.allow_saves();
+            let (jobs, messages) = (env.jobs(), env.bot_messages(&env.mac).await);
+            let state = jobs[0].1.clone();
+            let expected = match (reply_first, case) {
+                (true, _) => GroupRelayJobState::Completed,
+                (_, "cancel") => GroupRelayJobState::Cancelled,
+                (_, "revoke") => GroupRelayJobState::RevokedCancelled,
+                _ => GroupRelayJobState::NodeOffline,
+            };
+            assert_eq!((state, st == 200, messages.len()), (expected, reply_first, usize::from(reply_first)), "{case} {reply_first}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_was_not_saved_was_not_sent() {
+    // Creating the run, storing its request message, and the step right before the call.
+    type Case = (&'static str, fn(&botark_hub::models::FriendCollabRun) -> bool);
+    let cases: [Case; 3] = [
+        ("create", |_| true),
+        ("outbound", |r| r.outbound_message_id.is_some()),
+        ("waiting", |r| r.state == FriendCollabRunState::WaitingReply),
+    ];
+    for (name, refused) in cases {
+        for texts in [false, true] {
+            if texts && name != "outbound" {
+                continue;
+            }
+            let env = Env::new().await;
+            let msg = env.say("问一下 Gemini Main：1+1 等于几").await;
+            let hits = Arc::new(AtomicU64::new(0));
+            let h = hits.clone();
+            env.refuse_saves(move |s| {
+                let hit = !texts && s.collab_runs.iter().any(|r| r.state.is_active() && refused(r));
+                h.fetch_add(u64::from(hit), Ordering::SeqCst);
+                hit
+            });
+            env.refuse.texts.store(texts, Ordering::SeqCst);
+            assert!(env.claim(0).await.is_empty());
+            env.wait_until("hand-off", |e| e.jobs().len() == 2).await;
+            assert!(texts || hits.load(Ordering::SeqCst) > 0, "{name}");
+            env.allow_saves();
+            assert_eq!(env.calls(), 0, "{name}: nothing may leave the Hub");
+            assert!(env.runs().iter().all(|r| r.state.is_terminal()), "{name}: {:?}", env.runs());
+            assert_eq!(env.runs().len(), usize::from(name != "create"), "{name}");
+            env.assert_log_is_durable();
+            let hop2 = env.lease().await;
+            let p = hop2["prompt"].as_str().unwrap();
+            assert!(!p.contains("CONSULT_RESULT_UNKNOWN") && !p.contains("\"resultUnknown\":true"), "{name}: {p}");
+            assert_eq!(env.update(&hop2, "complete", json!({"outcome":"failed","errorMessage":"x"})).await.0, 200);
+
+            assert_eq!(env.retry(&msg).await.0, 200);
+            let hop2 = env.lease().await;
+            assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker), "{name}: {hop2}");
+            assert_eq!(env.calls(), 1, "{name}");
+            env.assert_log_is_durable();
+        }
+    }
+}
+
+/// Adds SideBot, a Grok bot on the same desktop. Returns both route keys.
+async fn add_side_bot(env: &Env) -> Value {
+    let side = format!("{HUB}::grok::{ACCT}::grok-side");
+    let (st, v) = env.post(&env.mac, "/directory/bots/batch", json!({"atomic": true, "bots": [{
+        "providerId": "grok", "botId": "grok-side", "displayName": "SideBot",
+        "locality": "desktop_local_node", "executionNodeId": NODE,
+        "visibilityScope": "owner_only", "connectorState": "ready",
+        "acceptsDelegation": true, "capabilities": ["chat"]
+    }]})).await;
+    assert_eq!(st, 201, "{v}");
+    let keys = json!([env.grok, side]);
+    let (st, v) = env.post(&env.mac, "/nodes/status", json!({
+        "nodeId": NODE, "displayName": "Owner Mac", "platform": "mac", "status": "online",
+        "exposedBotKeys": keys, "directDmBotKeys": keys
+    })).await;
+    assert_eq!(st, 200, "{v}");
+    keys
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawing_one_bot_does_not_end_the_poll_for_the_others() {
+    let env = Env::new().await;
+    let keys = add_side_bot(&env).await;
+    let body = json!({"waitMs": 15_000, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
+    let path = format!("/nodes/{NODE}/collab-jobs/claim");
+    let ((st, v), _) = tokio::join!(env.post(&env.mac, &path, body.clone()), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let side = keys[1].as_str().unwrap().replace(':', "%3A");
+        let (st, v) = env.post(&env.web, &format!("/directory/bots/{side}/revoke"), json!({})).await;
+        assert_eq!(st, 200, "{v}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        env.say("你好").await;
+    });
+    assert_eq!((st, v["leases"][0]["targetRouteKey"].as_str()), (200, Some(env.grok.as_str())), "{v}");
+    // A new request for the withdrawn bot is still refused.
+    assert_eq!(env.post(&env.mac, &path, body).await.0, 403);
+}
+
+/// The desktop gave up on a poll, but its connection is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abandoned_poll_does_not_take_the_job_from_a_newer_one() {
+    let env = Env::new().await;
+    for _ in 0..5 {
+        let ((old, new), _) = tokio::join!(
+            async {
+                tokio::join!(env.claim(15_000), async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    env.claim(15_000).await
+                })
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                env.say("你好").await;
+            }
+        );
+        assert_eq!((old.len(), new.len()), (0, 1));
+        assert_eq!(env.complete(&new[0], "你好！").await.0, 200);
+    }
+}
+
+/// The consulted friend runs on the desktop, so the Hub sends by leasing the run to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_lease_that_was_not_saved_stays_claimable() {
+    let env = Env::new().await;
+    let keys = add_side_bot(&env).await;
+    let claim = |jobs: u64| env.post(&env.mac, "/nodes/node-r861-mac/collab-jobs/claim", json!({
+        "waitMs": 0, "maxJobs": jobs, "exposedBotKeys": keys, "directDmBotKeys": keys
+    }));
+    let ready = |e: &Env| e.runs().last().is_some_and(|r| r.state == FriendCollabRunState::CompilingContext);
+
+    env.say("问一下 SideBot：1+1 等于几").await;
+    assert_eq!(claim(4).await.1["leases"], json!([]));
+    env.wait_until("the run", ready).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = env.log();
+    let run_id = env.runs()[0].run_id.clone();
+    for texts in [true, false] {
+        let id = run_id.clone();
+        env.refuse.texts.store(texts, Ordering::SeqCst);
+        env.refuse_saves(move |s| s.collab_run_internals[&id].lease_binding.is_some());
+        assert_eq!(claim(4).await.0, 500);
+        env.allow_saves();
+        assert!(env.log() == before);
+        env.assert_log_is_durable();
+    }
+    // The next poll gets it, and exactly once.
+    let (_, v) = claim(4).await;
+    let leases = v["leases"].as_array().unwrap();
+    assert_eq!((leases.len(), leases[0]["runId"].as_str()), (1, Some(run_id.as_str())), "{v}");
+    assert_eq!(claim(4).await.1["leases"], json!([]));
+    let run = env.runs()[0].clone();
+    assert_eq!(run.state, FriendCollabRunState::Dispatching);
+    let lease = leases[0].clone();
+
+    // A lease that is already saved still reaches the node when a later one in the poll fails.
+    env.say("你好").await;
+    env.say("今天天气怎么样").await;
+    for phase in ["accepted_by_platform", "streaming"] {
+        assert_eq!(env.update(&lease, "heartbeat", json!({"phase": phase})).await.0, 200);
+    }
+    let (st, v) = env.update(&lease, "complete", json!({
+        "outcome": "completed", "replyText": "SIDE_861 是 2", "providerSessionId": "side-session"
+    })).await;
+    assert_eq!(st, 200, "{v}");
+    env.wait_until("hand-off", |e| e.jobs().iter().any(|j| j.3.is_some())).await;
+    let (_, v) = claim(4).await;
+    let hop2 = v["leases"].as_array().unwrap().iter().find(|l| l["prompt"].to_string().contains("SIDE_861"));
+    assert!(hop2.is_some(), "{v}");
+    env.assert_log_is_durable();
+}
+
+/// What a session was told outlives the job fields that said so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_and_directive_follow_one_rule_after_an_older_release_saved_the_log() {
+    let d = directive(json!(["Gemini Main"]), "QUESTION_861 1+1=?");
+    let long = format!("{}{{\"targets\":[\"Gemini Main\"],\"question\":\"QUESTION_861 {}", "前".repeat(300), "x".repeat(150));
+    // `history` is what is left of the first turn: its events, or nothing but the session.
+    for history in [true, false] {
+        let mut env = Env::new().await;
+        env.say("有哪些好友 Bot").await;
+        let l = env.lease().await;
+        assert!(l["prompt"].as_str().unwrap().contains("Gemini Main"));
+        assert_eq!(env.complete(&l, "有 Gemini Main。").await.0, 200);
+        env.restart_after(|e| {
+            let files = EncryptedFileStorageBackend::new(&e.dir, &e.master, HUB).unwrap();
+            let mut log = files.load_event_log().unwrap().unwrap();
+            for j in &mut log.group_relay_jobs {
+                (j.consultation, j.continuation_of_job_id) = (None, None);
+            }
+            if !history {
+                log.events.retain(|e| e.event_type != "group_relay.job_updated");
+            }
+            files.save_event_log(&log).unwrap();
+        }).await;
+        let mut ws = env.ws(&env.web).await;
+        env.say("今天天气怎么样").await;
+        let l = env.lease().await;
+        assert_eq!((l["prompt"].as_str(), l["providerSessionId"].as_str()), (Some("今天天气怎么样"), Some("grok-session-1")));
+        // The desktop sends the last 200 characters, which may hold no marker at all.
+        for text in [&d, &long] {
+            let tail: String = text.chars().skip(text.chars().count().saturating_sub(200)).collect();
+            let (st, v) = env.update(&l, "heartbeat", json!({
+                "phase": "streaming", "progressPreview": tail, "progressPhase": "streaming"
+            })).await;
+            assert_eq!(st, 200, "{v}");
+            assert!(v["progressPreview"].is_null() && v["progressPhase"] == "streaming", "{v}");
+            tokio::time::sleep(Duration::from_millis(510)).await;
+        }
+        let (st, v) = env.complete(&l, &d).await;
+        assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
+        let hop2 = env.lease().await;
+        assert_eq!(env.complete(&hop2, "是 2。").await.0, 200);
+        assert_eq!(env.calls(), 1);
+        let frames = json!(drain(&mut ws, 300).await).to_string();
+        assert!(frames.contains("\"progressPhase\":\"streaming\""), "{frames}");
+        for leak in ["BOTARK_F", "[[", "QUESTION_861", "\\\"question", "progressPreview", "xxx"] {
+            assert!(!frames.contains(leak), "{leak}: {frames}");
+        }
+    }
+
+    // Without a directory: rounds 1 and 2 of one session show their preview, and since they do,
+    // the reply is never obeyed, even if another turn brings a directory in the meantime.
+    let env = Env::new().await;
+    for round in 0..2 {
+        env.say("今天天气怎么样").await;
+        let l = env.lease().await;
+        assert_eq!(l["providerSessionId"].is_null(), round == 0);
+        if round == 1 {
+            env.say("有哪些好友 Bot").await;
+            assert!(env.lease().await["prompt"].as_str().unwrap().contains("Gemini Main"));
+        }
+        let (_, v) = env.update(&l, "heartbeat", json!({"phase":"streaming","progressPreview":"晴天"})).await;
+        assert_eq!(v["progressPreview"], "晴天", "round {round}");
+        let (st, v) = env.complete(&l, &format!("晴天。{d}")).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+        assert_eq!(v["replyMessage"]["text"], "晴天。");
+    }
+    assert_eq!((env.calls(), env.runs().len()), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_requests_and_directives_share_one_limit() {
+    let env = Env::new().await;
+    env.add_friends().await;
+    env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+    for _ in 0..6 {
+        env.say("帮忙核实一件事").await;
+    }
+    let mut hop1 = env.claim(0).await;
+    hop1.extend(env.claim(0).await);
+    assert_eq!(hop1.len(), 6);
+    for name in ["Bravo", "Carol", "Gemini Main"] {
+        env.say(&format!("问一下 {name}：1+1 等于几")).await;
+    }
+    // Two directives, then as many named requests as fit, then the other directives.
+    for (l, name) in hop1.iter().zip(["Gemini Main", "Alfa"]) {
+        assert_eq!(env.complete(l, &directive(json!([name]), "1+1=?")).await.0, 200);
+    }
+    assert!(env.claim(0).await.is_empty());
+    env.wait_until("four calls", |e| e.calls() == 4).await;
+    let queued = |e: &Env| e.jobs().iter().filter(|j| j.1 == GroupRelayJobState::Queued).count();
+    assert_eq!(queued(&env), 1, "the third named request waits in the queue");
+    for (l, name) in hop1[2..].iter().zip(["Alfa", "Bravo", "Carol", "Gemini Main"]) {
+        let (st, v) = env.complete(l, &directive(json!([name]), "1+1=?")).await;
+        assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!((env.calls(), queued(&env)), (4, 1), "nothing may start above the limit");
+
+    env.gemini.delay_ms.store(100, Ordering::SeqCst);
+    let mut hop2 = Vec::new();
+    for _ in 0..40 {
+        hop2.extend(env.claim(500).await);
+        if hop2.len() == 9 {
+            break;
+        }
+    }
+    assert_eq!((hop2.len(), env.calls()), (9, 9), "{:?}", env.jobs());
+    assert_eq!(env.gemini.load.1.load(Ordering::SeqCst), 4, "peak of parallel consultations");
 }

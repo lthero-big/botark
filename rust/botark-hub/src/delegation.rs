@@ -3221,25 +3221,43 @@ impl DelegationEngine {
         };
 
         // 5. Dispatching -> WaitingReply
-        if hub
-            .transition_collab_run_state(
-                &tenant_id,
-                &run_id,
-                &device_id,
-                FriendCollabRunState::WaitingReply,
-                &format!("等待 {} 回复", prepared.permission.target_display_name),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?
-            .is_none()
-        {
-            let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
-                .unwrap_or(prepared.run);
-            return Ok((latest, None));
+        let waiting = hub.transition_collab_run_state(
+            &tenant_id,
+            &run_id,
+            &device_id,
+            FriendCollabRunState::WaitingReply,
+            &format!("等待 {} 回复", prepared.permission.target_display_name),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        match waiting {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
+                    .unwrap_or(prepared.run);
+                return Ok((latest, None));
+            }
+            Err(e) => {
+                // The request message is stored but was never sent, so asking again is safe.
+                let _ = hub.transition_collab_run_state(
+                    &tenant_id,
+                    &run_id,
+                    &device_id,
+                    FriendCollabRunState::Failed,
+                    "未发送",
+                    Some("DISPATCH_NOT_SENT".to_string()),
+                    None,
+                    Some(true),
+                    Some("retry_turn".to_string()),
+                    None,
+                    None,
+                );
+                return Err(e);
+            }
         }
 
         // 6. Execute upstream call (enrolled connector OR lab synthetic relay) inside cancellable select!

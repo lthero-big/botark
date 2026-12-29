@@ -4884,19 +4884,32 @@ async fn handle_relay(
     let wait = body["waitMs"].as_i64().unwrap_or(20_000).clamp(0, 25_000);
     // Register before inspecting either queue so notify_waiters cannot race the check.
     let signal = state.hub.relay_signal(&ctx.tenant_id);
-    let changed = signal.notified();
-    let claim = |ctx: &RequestContext| {
-        let plans = state.hub.plan_relay_consults(&state.delegation, ctx, node, &body);
-        let leases = state.hub.claim(ctx, node, &body, &plans);
+    let mut changed = Box::pin(signal.notified());
+    let claim = |ctx: &RequestContext, body: &Value| {
+        let plans = state.hub.plan_relay_consults(&state.delegation, ctx, node, body);
+        let leases = state.hub.claim(ctx, node, body, &plans);
         state.hub.spawn_pending_relay_consults(&state.delegation);
         leases
     };
-    let mut leases = claim(&ctx)?;
-    if leases.is_empty() && wait > 0 {
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait as u64), changed).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
+    let turn = state.hub.begin_relay_claim(&ctx, node);
+    let mut leases = claim(&ctx, &body)?;
+    let mut expired = wait == 0;
+    while leases.is_empty() && !expired {
+        expired = tokio::time::timeout_at(deadline, &mut changed).await.is_err();
+        changed = Box::pin(signal.notified());
         // Recheck expiry, token rotation, scope and device binding before issuing a lease.
         let (_, current) = auth_device(&state.hub, &headers, "sync:write")?;
-        leases = claim(&current)?;
+        if !state.hub.is_newest_relay_claim(&current, node, turn) {
+            break;
+        }
+        // Withdrawing one bot must not refuse this request for the others. Keep waiting, because
+        // the node would only repeat it with the old list until its next heartbeat.
+        let offered = state.hub.still_offered(&current, node, &body);
+        leases = claim(&current, &offered)?;
+        if offered == body {
+            break;
+        }
     }
     Ok(json_ok(
         StatusCode::OK,
