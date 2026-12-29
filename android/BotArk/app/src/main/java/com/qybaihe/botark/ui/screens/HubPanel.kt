@@ -699,7 +699,7 @@ internal fun HubPanel(
                 val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
                 var streaming by remember(room) { mutableStateOf(false) }
                 if (online) Text(if (streaming) "实时推送" else "正在连接推送 · HTTP 同步可用")
-                current.nodeNotice?.let { Text(it) }
+                current.nodeNotice?.let { Text(tr(it)) }
                 LaunchedEffect(current, lifecycle, room, state.grant.deviceId, state.mustChangePassword) {
                     lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
                         // Subscription lifetime follows the selected grant. A failed
@@ -952,7 +952,7 @@ internal fun HubPanel(
                                                 current.sync(target)
                                                 runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                                 reconcile(target)
-                                                current.nodeNotice ?: tr("已提交可取消离线队列任务")
+                                                current.nodeNotice?.let(::tr) ?: tr("已提交可取消离线队列任务")
                                             }
                                         }
                                     ) { Text(tr("加入离线队列（15 分钟）")) }
@@ -1090,7 +1090,7 @@ internal fun HubPanel(
                             current.sync(target)
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
-                            if (current.state.blocked) "需升级，保留待发" else current.nodeNotice ?: "已同步"
+                            if (current.state.blocked) tr("需升级，保留待发") else current.nodeNotice?.let(::tr) ?: tr("已同步")
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
                 }

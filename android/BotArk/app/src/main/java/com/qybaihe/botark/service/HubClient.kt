@@ -221,7 +221,7 @@ internal fun describeRelayJobStatus(job: RelayJobSnapshot): String = when (job.s
     else -> tr("执行状态更新中…")
 }
 
-internal fun describeRelayEnqueueFailure(errorCode: String?): String = tr(
+private fun describeRelayEnqueueFailureZh(errorCode: String?): String =
     when (errorCode?.trim()?.uppercase()) {
         "COLLAB_PERMISSION_REVOKED", "BOT_REVOKED", "BOT_DISABLED" ->
             "该 Bot 已禁用或授权已撤销，本地执行未启动。"
@@ -238,7 +238,8 @@ internal fun describeRelayEnqueueFailure(errorCode: String?): String = tr(
         else ->
             "本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。"
     }
-)
+
+internal fun describeRelayEnqueueFailure(errorCode: String?): String = tr(describeRelayEnqueueFailureZh(errorCode))
 
 internal fun truncateUtf8Bytes(raw: String, maxBytes: Int): String {
     if (maxBytes <= 0 || raw.isEmpty()) return ""
@@ -322,7 +323,8 @@ internal class HttpsHub(
             "DELETE" -> if (body != null) {
                 builder.delete(body.toString().toRequestBody(jsonMediaType))
             } else {
-                builder.delete()
+                // OkHttp 4.x's 0-arg delete() attaches Util.EMPTY_REQUEST; method("DELETE", null) keeps body truly null.
+                builder.method("DELETE", null)
             }
             "PATCH" -> builder.patch((body ?: buildJsonObject {}).toString().toRequestBody(jsonMediaType))
             "PUT" -> builder.put((body ?: buildJsonObject {}).toString().toRequestBody(jsonMediaType))
@@ -1660,10 +1662,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             when {
                 hasQueuedOffline -> {
                     offlinePromptsByRoom.remove(msg.room)
-                    nodeNotice = tr("桌面本地执行节点离线，已加入离线等待队列（最长 15 分钟），节点上线后将自动执行，可随时取消。")
+                    nodeNotice = NODE_NOTICE + "已加入离线等待队列（最长 15 分钟），节点上线后将自动执行，可随时取消。"
                 }
                 queueableReceipt != null -> {
-                    val hint = tr("桌面节点离线，确认后可加入可取消离线队列（最长 15 分钟，仅含文本）。")
+                    val hint = "桌面节点离线，确认后可加入可取消离线队列（最长 15 分钟，仅含文本）。"
                     offlinePromptsByRoom[msg.room] = OfflineQueuePrompt(
                         room = msg.room,
                         text = msg.text,
@@ -1673,13 +1675,13 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                         hint = hint,
                         errorCode = queueableReceipt.string("errorCode")
                     )
-                    nodeNotice = tr("桌面本地执行节点离线，消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。")
+                    nodeNotice = NODE_NOTICE + "消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。"
                 }
                 capabilityRestrictedReceipt != null -> {
-                    nodeNotice = tr("消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。")
+                    nodeNotice = "消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"
                 }
                 failedReceipt != null -> {
-                    nodeNotice = tr("消息已提交，但") + describeRelayEnqueueFailure(failedReceipt.string("errorCode"))
+                    nodeNotice = "消息已提交，但${describeRelayEnqueueFailureZh(failedReceipt.string("errorCode"))}"
                 }
                 relayJobs.isNotEmpty() -> {
                     offlinePromptsByRoom.remove(msg.room)

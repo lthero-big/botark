@@ -1125,12 +1125,12 @@ class HubBotsTest {
         client.refreshBots()
 
         val failureCases = listOf(
-            "COLLAB_PERMISSION_REVOKED" to tr("该 Bot 已禁用或授权已撤销，本地执行未启动。"),
-            "CONNECTOR_NOT_READY" to tr("本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"),
-            "PROVIDER_AUTH_EXPIRED" to tr("本机平台登录态已失效，请在桌面端重新登录后重试。"),
-            "EXECUTION_NODE_OFFLINE" to tr("桌面本地执行节点离线，本地执行未启动。"),
-            "DIRECT_DM_AUTOMATION_FORBIDDEN" to tr("该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"),
-            "UNEXPECTED_INTERNAL_ERR" to tr("本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。")
+            "COLLAB_PERMISSION_REVOKED" to "该 Bot 已禁用或授权已撤销，本地执行未启动。",
+            "CONNECTOR_NOT_READY" to "本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。",
+            "PROVIDER_AUTH_EXPIRED" to "本机平台登录态已失效，请在桌面端重新登录后重试。",
+            "EXECUTION_NODE_OFFLINE" to "桌面本地执行节点离线，本地执行未启动。",
+            "DIRECT_DM_AUTOMATION_FORBIDDEN" to "该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。",
+            "UNEXPECTED_INTERNAL_ERR" to "本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。"
         )
         for ((errCode, expectedSubstr) in failureCases) {
             messageReceiptOverride = {
@@ -1148,7 +1148,8 @@ class HubBotsTest {
             client.enqueue("room-sanitize", "ping $errCode")
             client.sync("room-sanitize")
             val notice = client.nodeNotice.orEmpty()
-            assertTrue("Expected '$expectedSubstr' in '$notice'", notice.contains(expectedSubstr))
+            assertEquals("消息已提交，但$expectedSubstr", notice)
+            assertTrue("Expected EN localization for $notice", UiText.tr(notice, AppLanguage.EN) != notice)
             assertFalse("Must not leak route_key in '$notice'", notice.contains("::"))
             assertFalse("Must not leak account in '$notice'", notice.contains("acct"))
             assertFalse("Must not leak raw English in '$notice'", notice.contains("Internal failure"))
@@ -1168,11 +1169,12 @@ class HubBotsTest {
         client.enqueue("room-sanitize", "restricted ping")
         client.sync("room-sanitize")
         assertEquals(
-            tr("消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"),
+            "消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。",
             client.nodeNotice.orEmpty()
         )
+        assertTrue(UiText.tr(client.nodeNotice!!, AppLanguage.EN) != client.nodeNotice!!)
 
-        // node_offline_queueable notice clarifies text-only resubmit without contradictory "请勿重复发送".
+        // node_offline_queueable notice preserves cloud-bot availability and clarifies text-only resubmit.
         messageReceiptOverride = {
             buildJsonObject {
                 putJsonArray("routingReceipts") {
@@ -1189,9 +1191,11 @@ class HubBotsTest {
         val offlineNotice = client.nodeNotice.orEmpty()
         assertFalse(offlineNotice.contains("请勿重复发送"))
         assertEquals(
-            tr("桌面本地执行节点离线，消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。"),
+            NODE_NOTICE + "消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。",
             offlineNotice
         )
+        assertTrue(offlineNotice.contains("云端"))
+        assertTrue(UiText.tr(offlineNotice, AppLanguage.EN) != offlineNotice)
     }
 
     @Test fun relayJobTerminalMonotonicityActiveOrderingAndConflatedRoomDirtyCoalescing() {
