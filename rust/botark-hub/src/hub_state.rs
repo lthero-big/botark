@@ -13665,6 +13665,7 @@ impl HubEngine {
         // the exclusive lock on any difference (including ownership/capability).
         if status == "online" {
             let inner = self.inner.read().unwrap();
+            let now = now_ms();
             if !inner.pending_compensation.vault_rollback_pending
                 && !inner.pending_compensation.security_state_rollback_pending
             {
@@ -13672,6 +13673,9 @@ impl HubEngine {
                     n.tenant_id == ctx.tenant_id && n.node_id == nid
                     && n.hub_id == self.config.hub_id && n.account_id == ctx.account_id
                     && n.owner_id == ctx.actor_id && n.device_id == ctx.device_id
+                    // A stale node becoming reachable must publish config.changed
+                    // and wake queued claims, including after a cold restart.
+                    && now.saturating_sub(n.heartbeat_ms()) <= DEFAULT_DESKTOP_NODE_TTL_MS
                     && n.status == status && n.display_name == dname && n.platform == platform
                     && n.offline_reason == offline_reason
                     && n.catalog_bot_keys == deduped_catalog_keys
@@ -13681,7 +13685,7 @@ impl HubEngine {
                     && (relay_media_capabilities_opt.is_none() || n.relay_media_capabilities == relay_media_capabilities_opt))
                 {
                     Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
-                    n.live_heartbeat.fetch_max(now_ms(), Ordering::Relaxed);
+                    n.live_heartbeat.fetch_max(now, Ordering::Relaxed);
                     let mut view = n.clone();
                     view.last_heartbeat_at_ms = n.heartbeat_ms();
                     return Ok(view);

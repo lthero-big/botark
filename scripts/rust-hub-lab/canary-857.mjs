@@ -15,6 +15,8 @@ import {
   mkdirSync,
   statSync,
   watch,
+  renameSync,
+  rmdirSync,
 } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -34,6 +36,7 @@ function limits() {
     "memory.high": 192 << 20,
     "memory.max": 256 << 20,
     "memory.swap.max": 0,
+    "pids.max": 64,
   })) {
     assert.equal(read(join(cg, file)), String(value));
   }
@@ -56,9 +59,15 @@ const headers = () => ({
   "X-Hub-Timestamp": String(Date.now()),
   "X-Hub-Nonce": randomUUID(),
 });
-async function request(path, body, extra = headers(), expected = 200) {
+async function request(
+  path,
+  body,
+  extra = headers(),
+  expected = 200,
+  method = body ? "POST" : "GET",
+) {
   const res = await fetch(api + path, {
-    method: body ? "POST" : "GET",
+    method,
     redirect: "error",
     headers: {
       ...extra,
@@ -142,6 +151,7 @@ function sample() {
   const field = (s, k) =>
     Number(s.match(new RegExp("^" + k + ":\\s+(\\d+)", "m"))[1]);
   return {
+    threads: field(mem, "Threads"),
     rssKiB: field(mem, "VmRSS"),
     anonKiB: field(mem, "RssAnon"),
     writeCalls: field(io, "syscw"),
@@ -233,7 +243,65 @@ try {
   await start();
   const rejection = await request(claim, empty, replay, 401);
   assert(JSON.stringify(rejection).includes("REPLAY_DETECTED"));
-  let ws = await connect();
+  const bots = Array.from({ length: 9 }, (_, i) => ({
+    providerId: "grok",
+    botId: "lab-" + i,
+    displayName: "Lab " + i,
+    executionNodeId: node.nodeId,
+    locality: "desktop_local_node",
+    visibilityScope: "owner_only",
+    connectorState: "ready",
+    acceptsDelegation: false,
+  }));
+  const registered = await request(
+    "/directory/bots/batch",
+    { bots, atomic: true },
+    headers(),
+    201,
+  );
+  const routes = registered.bots.map((b) => b.routeKey);
+  assert.equal(routes.length, 9);
+  node.directDmBotKeys = routes;
+  await request("/nodes/status", node);
+
+  const patch = (route, displayName, status = 200) =>
+    request(
+      "/directory/bots/" + encodeURIComponent(route),
+      { displayName, userEdit: true },
+      headers(),
+      status,
+      "PATCH",
+    );
+  const lookup = async () =>
+    (await request("/directory/bots")).bots.find(
+      (b) => b.routeKey === routes[0],
+    );
+  const before = await lookup();
+  // Force the atomic rename to fail even as root, only in our own synthetic directory.
+  const log = join(dir, "event-log.json");
+  renameSync(log, log + ".saved");
+  mkdirSync(log);
+  try {
+    await patch(routes[0], "Must rollback", 500);
+    const after = await lookup();
+    assert.equal(after.displayName, before.displayName);
+    assert.equal(after.configVersion, before.configVersion);
+  } finally {
+    rmdirSync(log);
+    renameSync(log + ".saved", log);
+  }
+  assert.equal(
+    (await patch(routes[0], "Recovered")).bot.displayName,
+    "Recovered",
+  );
+  console.log(
+    JSON.stringify({
+      rollback: true,
+      backupRestore: true,
+      crashReplayRejected: true,
+    }),
+  );
+
   const sizes = () =>
     Object.fromEntries(
       readdirSync(dir)
@@ -249,119 +317,282 @@ try {
     }
   });
   watcher.unref();
-  const startMs = Date.now(),
-    end = startMs + (smoke ? 6500 : 3600000);
-  const times = [],
-    baseline = sample();
-  let heartbeat = 0,
-    directory = 0,
-    nextSample = 0,
-    claims = 0,
-    refresh = startMs + (smoke ? 1000 : 720000);
-  console.log(
-    JSON.stringify({
-      smoke,
-      sizes: sizes(),
-      backupRestore: true,
-      crashReplayRejected: true,
-      baseline,
-    }),
-  );
-  await Promise.all([
-    (async () => {
-      while (Date.now() < end) {
-        const before = performance.now();
-        await request("/health");
-        times.push(performance.now() - before);
-        if (Date.now() >= nextSample) {
-          console.log(
-            JSON.stringify({
-              elapsed: Date.now() - startMs,
-              ...sample(),
-              writes,
-              healthP99Ms: p99(times),
-              claims,
-            }),
+  // Active time excludes controlled downtime. Budgets include startup headroom
+  // for two measured phases, and up to one real DM transaction every 5 min.
+  const duration = smoke ? 12000 : 3600000;
+  const times = [];
+  let claims = 0,
+    bursts = 0,
+    reads = 0,
+    jobs = 0,
+    refreshes = 0;
+  const budget = {
+    p99Ms: 250,
+    anonKiB: 128 * 1024,
+    growthKiB: 16 * 1024,
+    threads: 32,
+    peak: 192 << 20,
+    businessWrites: smoke ? 40 : 200,
+    businessBytes: (smoke ? 32 : 640) * 2 ** 20,
+  };
+  function checkCgroup() {
+    if (!cg) return null;
+    limits();
+    const events = Object.fromEntries(
+      read(join(cg, "memory.events"))
+        .split("\n")
+        .map((line) => line.split(" ")),
+    );
+    const peak = Number(read(join(cg, "memory.peak")));
+    assert(peak < budget.peak, "memory.peak=" + peak);
+    for (const k of ["high", "max", "oom", "oom_kill"])
+      assert.equal(Number(events[k]), 0, "memory.events." + k);
+    assert(
+      read(join(cg, "cgroup.procs")).split("\n").includes(String(child.pid)),
+    );
+    return { peak, events };
+  }
+  function checkWrites() {
+    let count = 0,
+      bytes = 0;
+    for (const [name, row] of Object.entries(writes)) {
+      if (name === "replay-state.json") continue;
+      count += row.renames;
+      bytes += row.bytes;
+    }
+    assert(count <= budget.businessWrites, "business writes=" + count);
+    assert(bytes <= budget.businessBytes, "business bytes=" + bytes);
+    return { count, bytes };
+  }
+  async function work() {
+    const route = routes[jobs % routes.length];
+    const label = "Canary " + jobs;
+    assert.equal((await patch(route, label)).bot.displayName, label);
+    const dm = await request(
+      "/conversations/direct",
+      { targetRouteKey: route },
+      headers(),
+      jobs < routes.length ? 201 : 200,
+    );
+    const cid = dm.conversation.conversationId;
+    let settled = false;
+    const inode = statSync(join(dir, "replay-state.json")).ino;
+    const pending = request(claim, {
+      directDmBotKeys: [route],
+      waitMs: 20000,
+    }).finally(() => {
+      settled = true;
+    });
+    // Wait for the replay commit before posting the job, and require early delivery.
+    pending.catch(() => {});
+    for (
+      let i = 0;
+      i < 200 && statSync(join(dir, "replay-state.json")).ino === inode;
+      i++
+    )
+      await sleep(10);
+    assert.notEqual(statSync(join(dir, "replay-state.json")).ino, inode);
+    await sleep(150);
+    assert(!settled, "claim returned before enqueue");
+    const start = performance.now();
+    const msg = await request(
+      "/conversations/" + cid + "/messages",
+      { text: "Synthetic " + jobs },
+      headers(),
+      201,
+    );
+    const { leases } = await pending;
+    const wakeMs = performance.now() - start;
+    assert(wakeMs < 5000, "claim wake latency=" + wakeMs);
+    assert.equal(leases.length, 1);
+    const lease = leases[0];
+    assert.equal(lease.jobId, msg.relayJobs[0].jobId);
+    assert.equal(lease.conversationId, cid);
+    assert.equal(lease.jobPurpose, "direct_dm");
+    await request("/nodes/node857/collab-jobs/" + lease.leaseId + "/complete", {
+      outcome: "completed",
+      providerSessionId: "canary-" + cid,
+      replyText: "Synthetic reply",
+      acceptedAtMs: Date.now(),
+    });
+    jobs++;
+    console.log(JSON.stringify({ jobs, wakeMs }));
+  }
+  const paths = [
+    "/nodes/status",
+    "/auth/devices",
+    "/directory/bots",
+    "/conversations/previews",
+  ];
+  async function phase(index, ms) {
+    let ws = await connect();
+    const baseline = sample(),
+      start = performance.now(),
+      end = start + ms;
+    let heartbeat = 0,
+      nextJob = 0,
+      refresh = start + (smoke ? 4000 : 720000),
+      nextSample = 0;
+    let rotating = false,
+      reading = false;
+    const anon = [];
+    const beginReads = reads;
+    console.log(
+      JSON.stringify({
+        index,
+        smoke,
+        budget,
+        sizes: sizes(),
+        baseline,
+        cgroup: checkCgroup(),
+      }),
+    );
+    await Promise.all([
+      (async () => {
+        while (performance.now() < end) {
+          const t = performance.now();
+          await request("/health");
+          times.push(performance.now() - t);
+          const m = sample();
+          assert(m.threads <= budget.threads, "Threads=" + m.threads);
+          assert(m.anonKiB <= budget.anonKiB, "RssAnon=" + m.anonKiB);
+          if (t - start >= (smoke ? 0 : 180000)) anon.push(m.anonKiB);
+          if (t >= nextSample) {
+            console.log(
+              JSON.stringify({
+                index,
+                elapsed: t - start,
+                ...m,
+                cgroup: checkCgroup(),
+                writes,
+                business: checkWrites(),
+                healthP99Ms: p99(times),
+                claims,
+                reads,
+                bursts,
+              }),
+            );
+            nextSample = t + (smoke ? 2000 : 10000);
+          }
+          await sleep(
+            Math.max(0, (smoke ? 250 : 1000) - (performance.now() - t)),
           );
-          nextSample = Date.now() + (smoke ? 2000 : 10000);
         }
-        await sleep(Math.max(0, 1000 - (performance.now() - before)));
-      }
-    })(),
-    (async () => {
-      while (Date.now() < end) {
-        const now = Date.now();
-        assert.equal(ws.readyState, WebSocket.OPEN);
-        if (now >= heartbeat) {
-          ws.send(JSON.stringify({ type: "ping" }));
-          await request("/nodes/status", node);
-          await Promise.all(
-            [
-              "/nodes/status",
-              "/auth/devices",
-              "/directory/bots",
-              "/conversations/previews",
-            ].map((p) => request(p)),
-          );
-          heartbeat = now + (smoke ? 3000 : 30000);
+      })(),
+      (async () => {
+        while (performance.now() < end) {
+          const now = performance.now();
+          if (rotating) {
+            await sleep(20);
+            continue;
+          }
+          reading = true;
+          assert.equal(ws.readyState, WebSocket.OPEN);
+          if (now >= heartbeat) {
+            ws.send(JSON.stringify({ type: "ping" }));
+            await request("/nodes/status", node);
+            await Promise.all(
+              Array.from({ length: 13 }, (_, i) =>
+                request(paths[i % paths.length]),
+              ),
+            );
+            bursts++;
+            reads += 13;
+            heartbeat = now + (smoke ? 3000 : 30000);
+          }
+          await request(paths[reads % paths.length]);
+          reads++;
+          reading = false;
+          await sleep(Math.max(0, 200 - (performance.now() - now)));
         }
-        if (now >= directory) {
-          const bots = Array.from({ length: 9 }, (_, i) => ({
-            providerId: "grok",
-            botId: "lab-" + i,
-            displayName: "Lab " + i + " " + now,
-            executionNodeId: node.nodeId,
-            locality: "desktop_local_node",
-            visibilityScope: "owner_only",
-            connectorState: "ready",
-            acceptsDelegation: false,
-          }));
-          await request(
-            "/directory/bots/batch",
-            { bots, atomic: true },
-            headers(),
-            201,
-          );
-          directory = now + 120000;
+      })(),
+      (async () => {
+        while (performance.now() < end) {
+          const now = performance.now();
+          if (now >= refresh) {
+            rotating = true;
+            while (reading) await sleep(20);
+            const old = ws;
+            auth = await request("/auth/refresh", {
+              deviceId: auth.device.deviceId,
+              refreshToken: auth.refreshToken,
+            });
+            ws = await connect();
+            old.close();
+            rotating = false;
+            refresh = now + 720000;
+            refreshes++;
+          }
+          if (now >= nextJob) {
+            await work();
+            nextJob = now + 300000;
+          } else {
+            const waitMs = Math.min(
+              smoke ? 1000 : 20000,
+              Math.max(0, Math.floor(end - now)),
+            );
+            const data = await request(claim, { ...empty, waitMs });
+            assert.deepEqual(data.leases, []);
+            claims++;
+          }
         }
-        await sleep(500);
-      }
-    })(),
-    (async () => {
-      while (Date.now() < end) {
-        if (Date.now() >= refresh) {
-          auth = await request("/auth/refresh", {
-            deviceId: auth.device.deviceId,
-            refreshToken: auth.refreshToken,
-          });
-          const old = ws;
-          ws = await connect();
-          old.close();
-          refresh = Date.now() + 720000;
-        }
-        const data = await request(claim, {
-          ...empty,
-          waitMs: Math.min(smoke ? 2000 : 20000, Math.max(0, end - Date.now())),
-        });
-        assert.deepEqual(data.leases, []);
-        claims++;
-      }
-    })(),
-  ]);
-  ws.close();
+      })(),
+    ]);
+    ws.close();
+    const window = smoke ? 3 : 60;
+    assert(anon.length >= 2 * window, "insufficient memory samples");
+    const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+    const growthKiB = mean(anon.slice(-window)) - mean(anon.slice(0, window));
+    const final = sample();
+    console.log(
+      JSON.stringify({
+        index,
+        growthKiB,
+        final,
+        cgroup: checkCgroup(),
+        business: checkWrites(),
+        writeCalls: final.writeCalls - baseline.writeCalls,
+        diskBytes: final.diskBytes - baseline.diskBytes,
+      }),
+    );
+    assert(growthKiB <= budget.growthKiB, "RssAnon trend=" + growthKiB);
+    assert(
+      reads - beginReads >= (ms / 60000) * 250,
+      "insufficient GET density",
+    );
+  }
+  await phase(1, (duration * 2) / 3);
+  const late = headers();
+  await request(claim, empty, late);
+  await stop();
+  await start();
+  const blocked = await request(claim, empty, late, 401);
+  assert.equal(blocked.code, "REPLAY_DETECTED");
+  await request("/nodes/status", node);
+  await phase(2, duration / 3);
   watcher.close();
-  const final = sample();
+  assert(jobs >= 2 && bursts >= 2 && refreshes >= 1 && claims >= 2);
+  assert(
+    writes["event-log.json"]?.renames >= jobs &&
+      writes["replay-state.json"]?.renames >= claims,
+  );
+  const healthP99Ms = p99(times);
+  assert(healthP99Ms <= budget.p99Ms, "healthP99Ms=" + healthP99Ms);
   console.log(
     JSON.stringify({
       smoke,
-      elapsed: Date.now() - startMs,
-      claims,
+      activeMs: duration,
+      lateReplayRejected: true,
+      healthP99Ms,
       healthSamples: times.length,
-      healthP99Ms: p99(times),
-      final,
+      reads,
+      bursts,
+      claims,
+      jobs,
+      refreshes,
       writes,
-      writeCalls: final.writeCalls - baseline.writeCalls,
-      diskBytes: final.diskBytes - baseline.diskBytes,
+      business: checkWrites(),
+      cgroup: checkCgroup(),
     }),
   );
 } finally {

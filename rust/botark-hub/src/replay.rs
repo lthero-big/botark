@@ -44,7 +44,7 @@ impl ReplaySnapshot {
                 let top = w.highest_seq.max(hot.highest_seq);
                 let align = |v: &ReplayWindowState| -> HubResult<u64> {
                     let bits = u64::from_str_radix(&v.window_bitmap_hex, 16)
-                        .map_err(|_| HubError::internal("Invalid replay bitmap"))?;
+                        .map_err(|_| HubError::internal("Invalid replay window bitmap (expected hexadecimal u64). Restore matching security-state.json and replay-state.json from a verified backup"))?;
                     let shift = top - v.highest_seq;
                     Ok(if shift >= 64 { 0 } else { bits << shift })
                 };

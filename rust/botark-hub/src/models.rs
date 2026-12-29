@@ -1717,7 +1717,7 @@ pub struct HubExecutionNodeStatus {
     #[serde(default)]
     pub catalog_bot_keys: Vec<String>,
     pub last_heartbeat_at_ms: i64,
-    /// Volatile renewals never extend a node lease across Hub restart.
+    /// Volatile renewals are checkpointed only on the next business write.
     #[serde(skip)]
     pub(crate) live_heartbeat: std::sync::Arc<std::sync::atomic::AtomicI64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1726,6 +1726,27 @@ pub struct HubExecutionNodeStatus {
     pub authorized_workspaces: Vec<AuthorizedNodeWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_media_capabilities: Option<RelayMediaCapabilities>,
+}
+
+// Piggyback the latest observed heartbeat on an existing event-log write.
+// Stream one node at a time without allocating another event-log snapshot.
+fn serialize_execution_nodes<S: serde::Serializer>(
+    nodes: &[HubExecutionNodeStatus],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(nodes.len()))?;
+    for node in nodes {
+        let heartbeat = node.heartbeat_ms();
+        if heartbeat == node.last_heartbeat_at_ms {
+            seq.serialize_element(node)?;
+        } else {
+            let mut view = node.clone();
+            view.last_heartbeat_at_ms = heartbeat;
+            seq.serialize_element(&view)?;
+        }
+    }
+    seq.end()
 }
 
 impl HubExecutionNodeStatus {
@@ -3219,7 +3240,7 @@ pub struct EventLogSnapshot {
     pub account_policies: Vec<HubAccountCollaborationPolicy>,
     #[serde(default)]
     pub bots: Vec<HubBotDirectoryItem>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "serialize_execution_nodes")]
     pub execution_nodes: Vec<HubExecutionNodeStatus>,
     #[serde(default)]
     pub delegations: Vec<HubDelegationRecord>,

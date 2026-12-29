@@ -203,8 +203,20 @@ fn build_backend(
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // TasksMax=64: main + up to 6 async workers + 16 blocking threads
+    // leaves at least 41 slots for system/library threads and headroom.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get().min(6));
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .enable_all()
+        .build()
+        .expect("initialize bounded Hub runtime")
+        .block_on(run());
+}
+
+async fn run() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

@@ -5,6 +5,10 @@
 # - Hard guard: NEVER writes to `/srv/botark-hub-lab/**` (live TS lab is strictly untouched).
 set -euo pipefail
 umask 0077
+if ! command -v node >/dev/null 2>&1; then
+  echo "[rust-backup] FATAL: Node.js is required for encrypted envelope validation. Check PATH." >&2
+  exit 1
+fi
 
 LAB_DIR="${BOTARK_RUST_HUB_LAB_DIR:-/srv/botark-rust-hub-lab}"
 DATA_DIR="${1:-${BOTARK_RUST_HUB_DATA_DIR:-${LAB_DIR}/data}}"

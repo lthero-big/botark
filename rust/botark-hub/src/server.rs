@@ -663,18 +663,23 @@ async fn security_and_cors_middleware(
         }
     }
 
-    let resp = if matches!(*req.method(), Method::GET | Method::HEAD) {
+    // Even authenticated GET/HEAD handlers take synchronous read locks.
+    // Keep health independent of both the lock and the bounded blocking pool.
+    let direct = matches!(*req.method(), Method::GET | Method::HEAD)
+        && matches!(req.uri().path(), "/health" | "/api/hub/v1/health"
+            | "/api/hub/v1/handshake");
+    let resp = if direct {
         next.run(req).await
     } else {
-        run_mutation(next.run(req)).await
+        run_blocking_handler(next.run(req)).await
     };
     attach_cors_headers(resp, allowed_origin.as_deref())
 }
 
-// Poll mutations on the blocking pool: each synchronous transaction, including
+// Poll lock-taking handlers on the blocking pool: each synchronous transaction, including
 // compensation and fsync, runs intact. Pending body/network/Notify waits hold
 // no blocking thread. Dropping the request stops further polls.
-async fn run_mutation(
+async fn run_blocking_handler(
     future: impl std::future::Future<Output = Response> + Send + 'static,
 ) -> Response {
     use std::task::{Context, Poll, Wake, Waker};
@@ -696,7 +701,7 @@ async fn run_mutation(
         match result {
             Ok((_, Poll::Ready(response))) => return response,
             Ok((pending, Poll::Pending)) => task = pending,
-            Err(_) => return HubError::internal("Mutation worker failed").into_response(),
+            Err(_) => return HubError::internal("Hub handler worker failed").into_response(),
         }
         resume.0.notified().await;
     }
@@ -2851,7 +2856,9 @@ async fn run_ws_connection(
         }
     }
 
-    state.hub.unregister_ws_session(&ws_id);
+    // Closing a socket during token rotation can queue behind a durable writer.
+    let hub = state.hub;
+    let _ = tokio::task::spawn_blocking(move || hub.unregister_ws_session(&ws_id)).await;
     send_task.abort();
 }
 
