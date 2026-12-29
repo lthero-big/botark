@@ -395,7 +395,7 @@ class AndroidLoopbackHubInstance {
       if (pathname.endsWith('/availability')) {
         const items = visibleBots.map((bot) => {
           const isLocal = bot.locality === 'desktop_local_node'
-          const verifiedLocal = ['gemini-web', 'grok', 'meta-muse'].includes(bot.providerId)
+          const verifiedLocal = ['gemini-web', 'grok', 'meta-muse'].includes(bot.route.providerId)
           const cap = !isLocal ? 'cloud_direct' : (verifiedLocal ? 'remote_isolated_relay' : 'catalog_only_manual_bridge')
           const node = isLocal ? this.state.nodes[`${bot.route.accountId}::${bot.executionNodeId}`] : null
           const nodeOnline = !isLocal || (node && node.status === 'online')
@@ -520,7 +520,7 @@ class AndroidLoopbackHubInstance {
         }
       }
       const isLocal = bot.locality === 'desktop_local_node'
-      const verifiedLocal = ['gemini-web', 'grok', 'meta-muse'].includes(bot.providerId)
+      const verifiedLocal = ['gemini-web', 'grok', 'meta-muse'].includes(bot.route.providerId)
       const directDmCapability = !isLocal ? 'cloud_direct' : (verifiedLocal ? 'remote_isolated_relay' : 'catalog_only_manual_bridge')
       let existing = Object.values(this.state.conversations).find(
         (c) => c.accountId === dev.accountId && c.kind === 'dm' && c.primaryBotRoute && routeKeyOf(c.primaryBotRoute) === routeKey

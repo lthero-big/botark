@@ -857,6 +857,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         idempotencyKey: String? = null
     ): DirectDmResult {
         ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+        }
         require(route.hub == profile.hubId)
         val knownBot = state.botList?.bots?.firstOrNull { it.route == route }
         if (knownBot != null && knownBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE) {
@@ -867,9 +871,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         if (offsetMs == null) probe()
         check(!state.blocked && state.grant != null)
-        if (state.grant?.syncWrite == false) {
-            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
-        }
         val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val body = buildJsonObject {
             put("targetRouteKey", route.wireKey)
@@ -959,13 +960,14 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     @Synchronized fun cancelRelayJob(conversationId: String, jobId: String): RelayJobSnapshot {
         ensurePasswordReady()
-        if (offsetMs == null) probe()
         check(!state.blocked && state.grant != null)
         if (state.grant?.syncWrite == false) {
             throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
         }
         require(conversationId.matches(SAFE_PATH_ID) && jobId.matches(SAFE_PATH_ID))
         require(state.previews.any { it.jsonObject.field("conversationId") == conversationId })
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
         val response = call(
             path = "conversations/$conversationId/relay-jobs/$jobId/cancel",
             token = token(),
