@@ -68,6 +68,8 @@ export function directoryStatus(bot: HubBotDirectoryItem, nodes: readonly HubExe
   const shared = bot.visibilityScope === 'shared_workspace' || (bot.locality === 'cloud_bot' &&
     bot.visibilityScope !== 'owner_only' && bot.collaborationMode === 'shared_workspace' && !!bot.workspaceId)
   return {
+    nodeName: local ? node?.displayName ?? bot.nodeDisplayName : undefined,
+    health: local ? health : undefined,
     node: local ? [node?.displayName ?? '桌面', bot.executionNodeId?.slice(-6), health].filter(Boolean).join(' · ') : undefined,
     connector: local ? login[bot.connectorState ?? 'unknown'] :
       bot.executionCapability === 'private_gateway' || bot.effectiveLocality === 'hub_private_gateway' ? '私有网关' : '云端直连',

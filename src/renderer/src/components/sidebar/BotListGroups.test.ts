@@ -3,6 +3,9 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clickNode, findByTestId, stage4aLocalStorage, testDoc } from '@/components/chat/_stage4aTestDom'
 import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
+import { setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
+import { setBotGroupLink, forgetAgreedGroupValues, getBotGroupLinks } from '@/lib/botGroupLinks'
+import { setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { ACCOUNT, HUB, SCOPE, createTestHub } from '@/services/_botSettingsTestHub'
 import { useBotStore } from '@/store/botStore'
 import { createEmptyScopedHubData, useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -35,7 +38,7 @@ const preview = (conversationId: string, kind: 'dm' | 'group', title: string, un
   ...(botId ? { primaryBotRoute: route(botId) } : {})
 })
 
-async function render(input: { capabilities?: string[]; sidebarCollapsed?: boolean } = {}) {
+async function render(input: { capabilities?: string[]; sidebarCollapsed?: boolean; talked?: Partial<HubBotDirectoryItem> } = {}) {
   const base = await createTestHub({ capabilities: input.capabilities ?? ['bot-group-sync-v1'], desktop: false })
   const bot = (botId: string, displayName: string, groupId?: string) => ({
     ...base.item, route: route(botId), routeKey: key(botId), displayName, groupId, locality: 'cloud_bot', executionNodeId: undefined
@@ -51,7 +54,7 @@ async function render(input: { capabilities?: string[]; sidebarCollapsed?: boole
       [SCOPE]: {
         ...createEmptyScopedHubData(HUB, ACCOUNT),
         botGroups: [{ groupId: 'g1', name: 'One', sortOrder: 0 }, { groupId: 'g2', name: 'Two', sortOrder: 1 }],
-        bots: [bot('talked', 'Talked', 'g2'), bot('silent', 'Silent', 'g2'), bot('loose', 'Loose')],
+        bots: [{ ...bot('talked', 'Talked', 'g2'), ...input.talked }, bot('silent', 'Silent', 'g2'), bot('loose', 'Loose')],
         previews: [preview('dm-1', 'dm', 'Talked', 3, 'talked'), preview('dm-x', 'dm', 'Unknown', 0, 'gone'), preview('room', 'group', 'Room', 5)]
       } as never
     }
@@ -106,6 +109,24 @@ describe('sidebar with shared groups', () => {
     expect(has(section('g2'), 'hub-conv-row-dm-1')).toBe(true)
   })
 
+  it('shows Bots with a problem on a collapsed group, unless only the Hub connection is lost', async () => {
+    await render({ talked: { onlineStatus: 'error' } })
+    await act(async () => useBotStore.setState({ collapsedGroups: { g1: true, g2: true } }))
+    expect(findByTestId(container, 'section-exception-g2')?.textContent).toBe('1')
+    expect(findByTestId(container, 'section-exception-g1')).toBeUndefined()
+    await act(async () => useHubConnectionStore.setState({ wsStatus: 'disconnected' }))
+    expect(findByTestId(container, 'section-exception-g2')).toBeUndefined()
+  })
+
+  it('lists group chats without repeating group names, and offers no move that would show nothing', async () => {
+    await render()
+    await act(async () => setLocalHubConversationGroupId(SCOPE, 'room', 'g2'))
+    const chats = findByTestId(container, 'sidebar-hub-conversations')!
+    expect(has(findByTestId(chats, 'sidebar-hub-default-list'), 'hub-conv-row-room')).toBe(true)
+    expect(findByTestId(container, 'sidebar-hub-group-g2')).toBeUndefined()
+    expect(findByTestId(container, 'hub-conv-move-group-g1-room')).toBeUndefined()
+  })
+
   it('moves a cloud Bot by changing its group in the directory', async () => {
     await render()
     await clickNode(findByTestId(container, 'hub-conv-move-group-g1-dm-1')!)
@@ -155,5 +176,34 @@ describe('sidebar with shared groups', () => {
       targetRoute: route('silent'),
       targetRouteKey: key('silent')
     })
+  })
+})
+
+describe('unsynced group edits on the Mac', () => {
+  async function renderMac() {
+    const hub = await createTestHub({ capabilities: ['bot-group-sync-v1'] })
+    useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB, ACCOUNT, true)
+    useBotStore.setState({ groups: [{ id: 'g-work', name: 'Workspace' }, { id: 'g-home', name: 'Home' }], collapsedGroups: {}, sidebarCollapsed: false })
+    setBotGroupLink(SCOPE, 'g-work', { hubId: 'h1', name: 'Workspace' })
+    setBotGroupLink(SCOPE, 'g-home', { hubId: 'h2', name: 'Home' })
+    setBotSettingsBaseline(SCOPE, hub.routeKey, { group: 'h1' })
+    container = testDoc.createElement('div')
+    testDoc.body.appendChild(container)
+    root = createRoot(container as unknown as Element)
+    await act(async () => { root!.render(createElement(BotList)) })
+  }
+
+  it('says what is not synced while offline, and what was replaced after coming back', async () => {
+    await renderMac()
+    expect(findByTestId(container, 'sidebar-unsent-group-edits')).toBeUndefined()
+    await act(async () => useHubConnectionStore.setState({ wsStatus: 'disconnected' }))
+    await act(async () => useBotStore.getState().moveBotToGroup('local-a', 'g-home'))
+    await vi.waitFor(() => expect(getBotGroupLinks(SCOPE).unsent?.movedBots).toEqual(['local-a']))
+    expect(findByTestId(container, 'sidebar-unsent-group-edits')?.textContent).toContain('移动「A」')
+
+    await act(async () => { forgetAgreedGroupValues(() => true); useHubConnectionStore.setState({ wsStatus: 'connected' }) })
+    expect(findByTestId(container, 'sidebar-lost-group-edits')?.textContent).toContain('移动「A」')
+    await clickNode(findByTestId(container, 'sidebar-lost-group-edits-dismiss')!)
+    expect(findByTestId(container, 'sidebar-lost-group-edits')).toBeUndefined()
   })
 })

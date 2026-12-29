@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stage4aLocalStorage } from '@/components/chat/_stage4aTestDom'
-import { getBotGroupLinks } from '@/lib/botGroupLinks'
+import { dismissLostGroupEdits, getBotGroupLinks, setUnsentGroupEdits } from '@/lib/botGroupLinks'
 import { getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
 import { getLocalHubConversationGroupId, setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
@@ -10,7 +10,7 @@ import type { BotAccount } from '@/types'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { addBotGroup, moveHubBotToGroup, receivingGroup, removeBotGroup, renameBotGroup, reorderBotGroup, type BotGroupsView } from './botGroups'
-import { sharedGroupTarget, syncBotGroups } from './botGroupSync'
+import { describeGroupEdits, findUnsentGroupEdits, sharedGroupTarget, syncBotGroups } from './botGroupSync'
 import { BOT_GROUP_SYNC_CAPABILITY } from './hubClient'
 import { ACCOUNT, DEVICE, HUB, SCOPE, createTestHub, localBot, signOut } from './_botSettingsTestHub'
 
@@ -21,7 +21,7 @@ vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
 
 /** Follows the contract of `rust/botark-hub/src/hub_state/bot_groups.rs`. Every value here is synthetic. */
 class FakeHub {
-  groups: { groupId: string; name: string; sortOrder: number; configVersion: number }[] = []
+  groups: { groupId: string; name: string; sortOrder: number; configVersion: number; creationKey?: string }[] = []
   bots: HubBotDirectoryItem[] = []
   previews: Record<string, unknown>[] = []
   writes: string[] = []
@@ -98,6 +98,7 @@ class FakeHub {
       }
       const groupId = this.group(body.name)
       this.keys.set(body.creationKey, groupId)
+      this.groups.at(-1)!.creationKey = body.creationKey
       return Response.json({ group: this.groups.at(-1) }, { status: 201 })
     }
     if (method === 'PUT') {
@@ -447,6 +448,22 @@ describe('changes in both directions', () => {
     expect(localNames()).toEqual(['Work', 'Home', 'Third'])
   })
 
+  it.each([true, false])('a group deleted here before its upload was answered is never created as a placeholder (arrived: %s)', async (arrived) => {
+    await start()
+    await addBotGroup('Oops')
+    hub.onWrite = () => { if (!arrived) throw new TypeError('offline'); return true }
+    await pass()
+    hub.onWrite = undefined
+    await removeBotGroup(localId('Oops'))
+    hub.writes = []
+    // No refresh first: the list read before the upload must not be what decides.
+    await syncBotGroups(DEVICE)
+    expect(hub.writes).toEqual(arrived ? ['DELETE bot-groups'] : [])
+    expect(hub.names()).toEqual(['Work', 'Home', 'Third'])
+    expect(localNames()).toEqual(['Work', 'Home', 'Third'])
+    expect(Object.values(getBotGroupLinks(SCOPE).groups).every((link) => link.hubId && !link.deleting)).toBe(true)
+  })
+
   it('a remote deletion moves Bots that only exist here, too', async () => {
     await start()
     hub.bots = hub.bots.filter((b) => b.routeKey !== keys.b)
@@ -692,6 +709,82 @@ describe('accounts and older Hubs', () => {
     expect(hub.names()).toEqual(['Work', 'Home'])
     expect(hub.groupOf(keys.a!)).toBe('Work')
     expect(groupOf('a')).toBe('Work')
+  })
+})
+
+describe('edits made offline before the account changes', () => {
+  const routeOf = (map: Record<string, string>) => (id: string) => map[id]
+  /** What the sidebar does whenever something changed. */
+  const remember = () => setUnsentGroupEdits(SCOPE, findUnsentGroupEdits(SCOPE, routeOf(keys)))
+  async function editOffline() {
+    await setup()
+    setGroups('Work', 'Home', 'Third')
+    put({ b: 'Home', c: 'Third' })
+    await pass()
+    remember()
+    expect(getBotGroupLinks(SCOPE).unsent).toBeUndefined()
+    useHubConnectionStore.setState({ wsStatus: 'disconnected' })
+    useBotStore.getState().moveBotToGroup('a', 'l-Home')
+    await renameBotGroup('l-Third', 'Private to A')
+    remember()
+    hub.writes = []
+  }
+  const edits = { movedBots: ['a'], renamedGroups: ['l-Third'], reordered: false }
+
+  it('are sent, not reported, when the same account reconnects', async () => {
+    await editOffline()
+    expect(getBotGroupLinks(SCOPE).unsent).toEqual(edits)
+    useHubConnectionStore.setState({ wsStatus: 'connected' })
+    await pass()
+    remember()
+    expect(hub.groupOf(keys.a!)).toBe('Home')
+    expect(hub.names()).toContain('Private to A')
+    expect(getBotGroupLinks(SCOPE)).not.toHaveProperty('unsent')
+    expect(getBotGroupLinks(SCOPE)).not.toHaveProperty('lost')
+  })
+
+  it('are named after a switch, and never replayed on the old account', async () => {
+    await editOffline()
+    hubB.group('Theirs')
+    use('b')
+    useHubConnectionStore.setState({ wsStatus: 'connected' })
+    await pass()
+    expect(useHubConnectionStore.getState().notice?.text).toContain('移动「a」')
+    expect(JSON.stringify(getBotGroupLinks(SCOPE_B))).not.toContain('lost')
+    expect(hub.writes).toEqual([])
+
+    use('a')
+    await pass()
+    expect(hub.writes).toEqual([])
+    expect([groupOf('a'), hub.groupOf(keys.a!)]).toEqual(['Work', 'Work'])
+    expect(getBotGroupLinks(SCOPE).lost).toEqual(edits)
+    expect(describeGroupEdits(edits)).toBe('移动「a」、分组改名「Third」')
+    dismissLostGroupEdits(SCOPE)
+    expect(getBotGroupLinks(SCOPE)).not.toHaveProperty('lost')
+  })
+
+  it('are still listed after signing out and in again', async () => {
+    await editOffline()
+    const { scopedData } = useHubConnectionStore.getState()
+    signOut()
+    useHubConnectionStore.setState({ activeAccountId: ACCOUNT, wsStatus: 'connected', scopedData })
+    await pass()
+    expect(hub.writes).toEqual([])
+    expect(groupOf('a')).toBe('Work')
+    expect(getBotGroupLinks(SCOPE).lost).toEqual(edits)
+  })
+
+  it('a new order counts, but Bots moved by a pending deletion do not', async () => {
+    await setup()
+    setGroups('Work', 'Home', 'Third')
+    put({ b: 'Home', c: 'Third' })
+    await pass()
+    useHubConnectionStore.setState({ wsStatus: 'disconnected' })
+    await removeBotGroup('l-Home')
+    const find = () => findUnsentGroupEdits(SCOPE, routeOf(keys))
+    expect(find()).toEqual({ movedBots: [], renamedGroups: [], reordered: false })
+    await reorderBotGroup('l-Third', 'l-Work')
+    expect(find()).toEqual({ movedBots: [], renamedGroups: [], reordered: true })
   })
 })
 
