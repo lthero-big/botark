@@ -712,7 +712,7 @@ private fun EditorialBotRow(
                 }
                 if (lastMsg != null && lastMsg.createdAt > 0) {
                     Text(
-                        text = formatShortTime(lastMsg.createdAt),
+                        text = formatListTime(lastMsg.createdAt),
                         fontSize = 10.5.sp,
                         fontFamily = ArkMonoFamily,
                         color = palette.textTertiary
@@ -757,7 +757,7 @@ internal fun cleanPreview(raw: String?): String? {
     return raw.replace("**", "").replace("`", "").replace("\n", " ")
 }
 
-internal fun formatShortTime(ms: Double): String {
+internal fun formatListTime(ms: Double): String {
     val date = Date(ms.toLong())
     val nowCal = Calendar.getInstance()
     val cal = Calendar.getInstance().apply { time = date }

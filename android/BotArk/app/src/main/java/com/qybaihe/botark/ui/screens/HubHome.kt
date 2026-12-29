@@ -142,7 +142,7 @@ private suspend fun follow(client: HubClient, show: (HubHomeState) -> Unit) = co
 private fun failureNotice(client: HubClient, error: Exception): String {
     val reason = describeHubFailure(error, client)
     val saved = client.state.botList ?: return reason
-    return tr("读取失败，显示的是 ${formatShortTime(saved.readAt.toDouble())} 的列表。") + reason
+    return tr("读取失败，显示的是 ${formatListTime(saved.readAt.toDouble())} 的列表。") + reason
 }
 
 @Composable
@@ -358,7 +358,7 @@ private fun BotRow(row: HomeRow, onClick: () -> Unit) {
                         maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                     PlatformPill(row.item)
                 }
-                if (row.at > 0) Text(formatShortTime(row.at), fontSize = 10.5.sp, fontFamily = ArkMonoFamily,
+                if (row.at > 0) Text(formatListTime(row.at), fontSize = 10.5.sp, fontFamily = ArkMonoFamily,
                     color = palette.textTertiary)
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
