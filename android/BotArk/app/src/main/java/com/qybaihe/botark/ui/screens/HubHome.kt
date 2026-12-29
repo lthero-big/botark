@@ -81,39 +81,55 @@ internal fun rememberHubHome(visible: Boolean, active: Boolean): HubHomeState {
                     selectedHub(HubDirectory.load(vault), vault.prefs.getString(ACTIVE_HUB, null))
                 }.getOrNull()
             }
-            if (client == null || client.state.grant == null) {
-                result = HubHomeState(loaded = true)
+            initialHubHomeState(client)?.let {
+                result = it
                 return@repeatOnLifecycle
             }
-            if (result.hub?.profile?.key != client.state.profile.key) result = HubHomeState(true, client.state)
-            follow(client) { result = it }
+            val activeClient = client!!
+            if (result.hub?.profile?.key != activeClient.state.profile.key) result = HubHomeState(true, activeClient.state)
+            followHubHome(activeClient, { result = it })
         }
     }
     return result
 }
 
-private suspend fun follow(client: HubClient, show: (HubHomeState) -> Unit) = coroutineScope {
+internal fun initialHubHomeState(client: HubClient?): HubHomeState? = when {
+    client == null || client.state.grant == null -> HubHomeState(loaded = true)
+    client.state.mustChangePassword -> HubHomeState(
+        loaded = true,
+        notice = describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
+    )
+    else -> null
+}
+
+internal suspend fun followHubHome(
+    client: HubClient,
+    show: (HubHomeState) -> Unit,
+    openStream: (HubClient, (StreamSignal) -> Unit) -> AutoCloseable = { c, onSignal -> c.listen(null, onSignal) },
+    sleep: suspend (Long) -> Unit = { delay(it) },
+    pollTimeoutMs: Long = 15_000L
+) = coroutineScope {
     var failures = 0
-    while (isActive && client.state.grant != null) {
+    while (isActive && client.state.grant != null && !client.state.mustChangePassword) {
         val signals = Channel<StreamSignal>(Channel.CONFLATED)
-        var stream: HubStream? = null
+        var stream: AutoCloseable? = null
         try {
             withContext(Dispatchers.IO) {
                 client.refreshBots()
                 // Another screen may own the stream by now. Opening one here would close it.
                 ensureActive()
-                if (!client.state.blocked) {
-                    stream = client.listen(null) {
+                if (!client.state.blocked && client.state.grant != null && !client.state.mustChangePassword) {
+                    stream = openStream(client) {
                         if (it != StreamSignal.PONG) signals.trySend(it)
                     }
                 }
             }
             var rounds = 0
-            while (!client.state.blocked && client.state.grant != null) {
+            while (!client.state.blocked && client.state.grant != null && !client.state.mustChangePassword) {
                 failures = 0
                 show(HubHomeState(true, client.state))
-                var signal = withTimeoutOrNull(15_000) { signals.receive() }
-                while (signal == StreamSignal.READY) signal = withTimeoutOrNull(15_000) { signals.receive() }
+                var signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
+                while (signal == StreamSignal.READY) signal = withTimeoutOrNull(pollTimeoutMs) { signals.receive() }
                 if (signal != null && signal != StreamSignal.CONFIG_CHANGED && signal != StreamSignal.EVENT) break
                 rounds++
                 withContext(Dispatchers.IO) {
@@ -128,15 +144,24 @@ private suspend fun follow(client: HubClient, show: (HubHomeState) -> Unit) = co
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (client.state.grant == null || client.state.mustChangePassword) break
             failures++
             show(HubHomeState(true, client.state, failureNotice(client, e), stale = true))
         } finally {
             stream?.close()
             signals.close()
         }
-        delay(3_000L shl minOf(failures, 4))
+        if (client.state.grant == null || client.state.mustChangePassword) break
+        sleep(3_000L shl minOf(failures, 4))
     }
-    if (isActive) show(HubHomeState(loaded = true, notice = revocationBannerText(client.lastRevokedReason)))
+    if (isActive) {
+        val notice = if (client.state.mustChangePassword) {
+            describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary
+        } else {
+            revocationBannerText(client.lastRevokedReason)
+        }
+        show(HubHomeState(loaded = true, notice = notice))
+    }
 }
 
 private fun failureNotice(client: HubClient, error: Exception): String {
@@ -205,16 +230,51 @@ private fun homeRow(item: HomeBot, all: List<HomeBot>, hub: HubHomeState, state:
     )
 }
 
+internal fun disambiguateHubTitle(item: HomeBot, all: List<HomeBot>): String {
+    val hub = requireNotNull(item.hub)
+    val twins = all.filter { (it.hub?.name ?: it.local?.name) == hub.name && it.provider == item.provider }
+    if (twins.size < 2) return hub.name
+    fun label(bot: HomeBot): String {
+        val h = bot.hub ?: return ""
+        return listOfNotNull(
+            h.accountAlias.trim().takeIf { it.isNotEmpty() },
+            h.nodeName?.trim()?.takeIf { it.isNotEmpty() }
+        ).distinct().joinToString(" · ")
+    }
+    val where = label(item)
+    val stillTied = twins.count { label(it) == where } > 1
+    val suffix = if (stillTied) hub.route.bot.takeLast(6) else null
+    val qualifiers = listOfNotNull(where.takeIf { it.isNotEmpty() }, suffix)
+    return if (qualifiers.isEmpty()) hub.name else "${hub.name} · ${qualifiers.joinToString(" · ")}"
+}
+
+internal data class HomeSection(val key: String, val name: String, val bots: List<HomeBot>)
+
+internal fun homeSections(
+    home: HubHome,
+    allLabel: String,
+    desktopOnlyLabel: String,
+    phoneOnlyLabel: String,
+    predicate: (HomeBot) -> Boolean = { true }
+): List<HomeSection> = buildList {
+    home.groups.forEach { group ->
+        val bots = group.bots.filter(predicate)
+        if (bots.isNotEmpty()) add(HomeSection("hub_group_${group.id}", group.name ?: allLabel, bots))
+    }
+    val desktopOnly = home.desktopOnly.filter(predicate)
+    if (desktopOnly.isNotEmpty()) add(HomeSection("local_desktop_only", desktopOnlyLabel, desktopOnly))
+    val phoneOnly = home.phoneOnly.filter(predicate)
+    if (phoneOnly.isNotEmpty()) add(HomeSection("local_phone_only", phoneOnlyLabel, phoneOnly))
+}
+
 @Composable
 private fun homeTitle(item: HomeBot, all: List<HomeBot>, state: BotArkUiState): String {
-    val hub = item.hub ?: return botTitle(state, item.local!!)
+    if (item.hub == null) return botTitle(state, item.local!!)
     // An alias set on this phone stays in charge on this phone.
     item.local?.let { bot ->
         readingPrefs().getString("alias:" + state.route(bot).key, null)?.takeIf { it.isNotBlank() }?.let { return it }
     }
-    val twins = all.count { (it.hub?.name ?: it.local?.name) == hub.name && it.provider == item.provider }
-    val where = hub.nodeName?.takeIf { it.isNotBlank() } ?: hub.accountAlias
-    return if (twins < 2 || where.isBlank()) hub.name else "${hub.name} · $where"
+    return disambiguateHubTitle(item, all)
 }
 
 @Composable
@@ -229,33 +289,47 @@ internal fun HubHomeList(
     onStopLiveRun: (String) -> Unit
 ) {
     var platform by remember { mutableStateOf<PlatformId?>(null) }
-    var asking by remember { mutableStateOf<HomeBot?>(null) }
+    var askingKey by remember { mutableStateOf<String?>(null) }
     val all = home.all
-    fun List<HomeBot>.shown() = filter { platform == null || it.platform == platform }
+    val activePlatform = platform?.takeIf { selected -> all.any { it.platform == selected } }
+    LaunchedEffect(activePlatform, platform) {
+        if (platform != null && activePlatform == null) platform = null
+    }
+    val askingBot = askingKey?.let { key ->
+        all.firstOrNull { it.key == key && it.local != null && it.chat != null }
+    }
+    LaunchedEffect(askingKey, askingBot) {
+        if (askingKey != null && askingBot == null) askingKey = null
+    }
+    fun List<HomeBot>.shown() = filter { activePlatform == null || it.platform == activePlatform }
     val open: (HomeBot) -> Unit = { bot ->
         when (bot.target(canSend = bot.local?.let(state::canSend) == true)) {
             HomeTarget.LOCAL -> onOpenBot(bot.local!!.id)
             HomeTarget.HUB -> onOpenHubRoom(bot.chat!!.room)
-            HomeTarget.ASK -> asking = bot
+            HomeTarget.ASK -> askingKey = bot.key
             HomeTarget.NONE -> onNoChat()
         }
     }
-    asking?.let { bot ->
+    askingBot?.let { bot ->
         AlertDialog(
-            onDismissRequest = { asking = null },
+            onDismissRequest = { askingKey = null },
             title = { Text(tr("电脑未连接")) },
             text = { Text(tr("可以打开服务器上的对话，或查看手机里保存的电脑聊天记录。两边的记录是分开的。")) },
             confirmButton = {
-                TextButton(onClick = { asking = null; onOpenHubRoom(bot.chat!!.room) }) { Text(tr("打开服务器对话")) }
+                TextButton(onClick = { askingKey = null; onOpenHubRoom(bot.chat!!.room) }) { Text(tr("打开服务器对话")) }
             },
             dismissButton = {
-                TextButton(onClick = { asking = null; onOpenBot(bot.local!!.id) }) { Text(tr("查看电脑记录")) }
+                TextButton(onClick = { askingKey = null; onOpenBot(bot.local!!.id) }) { Text(tr("查看电脑记录")) }
             }
         )
     }
-    val sections = home.groups.map { Triple(it.id, it.name ?: tr("全部"), it.bots.shown()) } +
-        Triple("desktop-only", tr("仅在电脑上（未同步到服务器）"), home.desktopOnly.shown()) +
-        Triple("phone-only", tr("仅在本手机"), home.phoneOnly.shown())
+    val sections = homeSections(
+        home = home,
+        allLabel = tr("全部"),
+        desktopOnlyLabel = tr("仅在电脑上（未同步到服务器）"),
+        phoneOnlyLabel = tr("仅在本手机"),
+        predicate = { activePlatform == null || it.platform == activePlatform }
+    )
     val pinned = home.pinned.shown()
 
     LazyColumn(
@@ -271,7 +345,7 @@ internal fun HubHomeList(
         }
         if (all.isEmpty()) item(key = "empty") { HubNotice(tr("服务器上还没有 Bot。")) }
         else item(key = "filter") {
-            PlatformFilterRow(all.mapNotNull { it.platform }, platform) { platform = it }
+            PlatformFilterRow(all.mapNotNull { it.platform }, activePlatform, totalCount = all.size) { platform = it }
         }
         if (pinned.isNotEmpty()) item(key = "pinned") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -284,14 +358,14 @@ internal fun HubHomeList(
                 }
             }
         }
-        sections.filter { it.third.isNotEmpty() }.forEach { (id, name, bots) ->
-            item(key = "section_$id") {
+        sections.forEach { section ->
+            item(key = section.key) {
                 Column(Modifier.padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    SectionTitle(name, Modifier.padding(horizontal = 2.dp))
+                    SectionTitle(section.name, Modifier.padding(horizontal = 2.dp))
                     Column(Modifier.card(18.dp)) {
-                        bots.forEachIndexed { index, bot ->
+                        section.bots.forEachIndexed { index, bot ->
                             BotRow(homeRow(bot, all, hub, state)) { open(bot) }
-                            if (index < bots.lastIndex) HorizontalDivider(
+                            if (index < section.bots.lastIndex) HorizontalDivider(
                                 thickness = 0.6.dp,
                                 color = ArkColors.current.hairline,
                                 modifier = Modifier.padding(start = 64.dp)

@@ -190,8 +190,19 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             expanded = state.expanded - room.orEmpty(),
             history = state.history.filterKeys { it != room },
             queue = state.queue.filterNot { it.room == room },
-            botList = state.botList?.let { list -> list.copy(chats = list.chats.filterValues { it.room != room }) })
+            botList = state.botList?.let { list ->
+                list.pruneChats(profile, list.chats.filterValues { it.room != room })
+            })
         persist(state)
+    }
+
+    @Synchronized internal fun handleStreamSignal(room: String?, signal: StreamSignal) {
+        when (signal) {
+            StreamSignal.USER_DISABLED -> invalidate(reason = RevocationReason.USER_DISABLED)
+            StreamSignal.DEVICE_REVOKED -> invalidate(reason = RevocationReason.DEVICE_REVOKED)
+            StreamSignal.MEMBERSHIP_REVOKED -> invalidate(room, true)
+            else -> Unit
+        }
     }
 
     @Volatile private var snapshotFeed: CollabFeed? = null
@@ -268,12 +279,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         handle = HubStream(profile, device, room) { signal ->
             synchronized(this) {
                 if (stream !== handle || state.grant?.deviceId != device) return@synchronized
-                when (signal) {
-                    StreamSignal.USER_DISABLED -> invalidate(reason = RevocationReason.USER_DISABLED)
-                    StreamSignal.DEVICE_REVOKED -> invalidate(reason = RevocationReason.DEVICE_REVOKED)
-                    StreamSignal.MEMBERSHIP_REVOKED -> invalidate(room, true)
-                    else -> Unit
-                }
+                handleStreamSignal(room, signal)
                 notify(signal)
             }
         }
@@ -666,9 +672,14 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val history = state.history.filter { (id, value) ->
             id in ids && now() - (value["cachedAt"]?.jsonPrimitive?.longOrNull ?: 0L) in 0..86400000
         }
+        val prunedBotList = state.botList?.let { list ->
+            val known = list.bots.mapTo(mutableSetOf()) { it.route.key }
+            list.pruneChats(profile, readChats(profile, previews).filterKeys { it in known })
+        }
         save(state.copy(lastConfigSeq = seq, anchors = state.anchors.filterKeys { it in ids },
             lastReadMessageId = state.lastReadMessageId.filterKeys { it in ids }, previews = previews, history = history, cachedAt = now(),
-            expanded = state.expanded.filterKeys { it in ids }))
+            expanded = state.expanded.filterKeys { it in ids },
+            botList = prunedBotList))
         return ids
     }
 

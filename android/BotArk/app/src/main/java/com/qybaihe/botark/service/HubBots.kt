@@ -33,7 +33,14 @@ internal const val BOT_LIST_CAPABILITIES = "bot-user-fields-v1,bot-group-sync-v1
     /** By [BotRoute.key]. */
     val chats: Map<String, HubChat>,
     val readAt: Long
-)
+) {
+    /** Keeps own Bots and any other member's Bot that still has an authorized private chat. */
+    fun pruneChats(profile: HubProfile, nextChats: Map<String, HubChat>): HubBotList {
+        val keptBots = bots.filter { it.route.account == profile.accountId || it.route.key in nextChats }
+        val known = keptBots.mapTo(mutableSetOf()) { it.route.key }
+        return copy(bots = keptBots, chats = nextChats.filterKeys { it in known })
+    }
+}
 
 /** Accepts both `{routeKey, bot, availability}` entries and the older flat list. */
 internal fun readBotList(
@@ -64,18 +71,21 @@ internal fun readBotList(
             groupId = item.string("groupId").takeIf { own },
             nodeId = item.string("executionNodeId").takeIf { item.string("locality") == "desktop_local_node" },
             nodeName = item.string("nodeDisplayName")?.take(200),
-            available = if (status != null) (status["isAvailable"] as? JsonPrimitive)?.booleanOrNull == true
-                else item.string("onlineStatus") == "online",
+            available = if (status != null) {
+                (status["directDmAvailable"] as? JsonPrimitive)?.booleanOrNull
+                    ?: ((status["isAvailable"] as? JsonPrimitive)?.booleanOrNull == true)
+            } else item.string("onlineStatus") == "online",
             statusText = status?.string("compactLabel")?.take(200)
         )
     }.distinctBy { it.route.key }
     val known = read.map { it.route.key }.toSet()
-    val sections = groups?.getValue("groups")?.jsonArray.orEmpty().map { entry ->
+    val rawGroups = groups?.getValue("groups")?.jsonArray.orEmpty()
+    require(rawGroups.size <= 1000)
+    val sections = rawGroups.map { entry ->
         val group = entry.jsonObject
         require(group.id("accountId") == profile.accountId)
         SyncedGroup(group.id("groupId"), group.id("name").take(200))
     }
-    require(sections.size <= 1000)
     return HubBotList(read, sections.distinctBy { it.id }, chats.filterKeys { it in known }, now)
 }
 

@@ -488,6 +488,7 @@ internal fun buildLabel(
 internal fun PlatformFilterRow(
     platforms: List<PlatformId>,
     selected: PlatformId?,
+    totalCount: Int = platforms.size,
     onSelect: (PlatformId?) -> Unit
 ) {
     Row(
@@ -497,7 +498,7 @@ internal fun PlatformFilterRow(
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 18.dp)
     ) {
-        FilterChipPill(tr("全部"), null, platforms.size, selected == null) { onSelect(null) }
+        FilterChipPill(tr("全部"), null, totalCount, selected == null) { onSelect(null) }
         PlatformId.entries.forEach { platform ->
             val count = platforms.count { it == platform }
             if (count > 0) {
