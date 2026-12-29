@@ -608,10 +608,11 @@ export class HubClientError extends Error {
     super(message)
     this.name = 'HubClientError'
     this.status = status
-    // A reachable Hub can explicitly reject work for an offline node with HTTP 503.
-    // Preserve that decision so the composer does not silently enqueue a rejected send.
-    const nodeOffline = status === 503 && (code === 'EXECUTION_NODE_OFFLINE' || code === 'NODE_HEARTBEAT_TIMEOUT')
-    const gatewayFailure = !nodeOffline && [502, 503, 504].includes(status)
+    // A reachable Hub also uses 50x for connector and OAuth failures. Keep their codes intact.
+    const gatewayFailure = [502, 503, 504].includes(status) && (
+      !code.trim() || code.toUpperCase() === `HTTP_${status}` ||
+      ['invalid_json_response', 'BAD_GATEWAY', 'SERVICE_UNAVAILABLE', 'GATEWAY_TIMEOUT'].includes(code)
+    )
     const transportFailure = status !== 401 && (code === 'timeout' || code === 'network_error')
     this.code = gatewayFailure || transportFailure ? 'NETWORK_ERROR' : code
     this.details = details

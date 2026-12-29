@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useBotStore } from '@/store/botStore'
 import { createEmptyScopedHubData, useHubConnectionStore, wsRetryDelay } from '@/store/hubConnectionStore'
 import { setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
-import { BOT_GROUP_SYNC_CAPABILITY, desktopAuthFailure, HubClientError } from './hubClient'
+import { BOT_GROUP_SYNC_CAPABILITY, desktopAuthFailure, fetchHubBotGroups, HubClientError } from './hubClient'
 import { createTestHub, localBot, seedBaseline, testDoc, trackAsyncWork, ACCOUNT, HUB, SCOPE, USER_FIELDS_CAPABILITY } from './_botSettingsTestHub'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { findBotSettingsConflicts } from './botSettingsSync'
@@ -523,11 +523,26 @@ describe('RHEA-859 connection recovery', () => {
 
   it('treats gateways and desktop timeouts as transient even with an HTTP status', () => {
     for (const status of [502, 503, 504]) {
-      expect(new HubClientError(status, 'DEVICE_REVOKED', '').code).toBe('NETWORK_ERROR')
+      for (const code of ['', `HTTP_${status}`, `http_${status}`, 'invalid_json_response',
+        'BAD_GATEWAY', 'SERVICE_UNAVAILABLE', 'GATEWAY_TIMEOUT']) {
+        expect(new HubClientError(status, code, '').code).toBe('NETWORK_ERROR')
+      }
       expect(desktopAuthFailure({ statusCode: status, errorCode: 'timeout', errorMessage: '' }).code).toBe('NETWORK_ERROR')
     }
     expect(new HubClientError(0, 'network_error', '').code).toBe('NETWORK_ERROR')
     expect(new HubClientError(401, 'DEVICE_REVOKED', '').code).toBe('DEVICE_REVOKED')
+  })
+
+  it.each([
+    [503, 'CONNECTOR_NOT_ENROLLED'], [503, 'HUB_RESTART_INTERRUPTED'],
+    [504, 'CONNECTOR_TIMEOUT'], [504, 'UPSTREAM_TIMEOUT'], [502, 'UPSTREAM_HTTP_5XX']
+  ] as const)('preserves %s %s without marking the Hub offline', async (status, code) => {
+    await createTestHub({ desktop: false })
+    vi.stubGlobal('fetch', async () => Response.json({ code }, { status }))
+    const st = useHubConnectionStore.getState()
+    await expect(st.requestBotGroups(SCOPE, auth => fetchHubBotGroups(auth)))
+      .rejects.toMatchObject({ status, code })
+    expect(useHubConnectionStore.getState().getActiveProfile()?.connectionState).toBe('connected')
   })
 
   it('jitters reconnects with a bounded delay', () => {
@@ -557,7 +572,7 @@ describe('RHEA-859 connection recovery', () => {
     emit('node', 4)
     await vi.advanceTimersByTimeAsync(200)
     expect(hub.requests.map(r => new URL(r.url).pathname).sort()).toEqual([
-      '/api/hub/v1/accounts/policy', '/api/hub/v1/directory/bots/availability', '/api/hub/v1/nodes/status'
+      '/api/hub/v1/accounts/policy', '/api/hub/v1/connectors', '/api/hub/v1/directory/bots/availability', '/api/hub/v1/nodes/status'
     ])
   })
 

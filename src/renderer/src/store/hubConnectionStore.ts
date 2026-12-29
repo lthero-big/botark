@@ -1033,6 +1033,7 @@ function isReauthRequiredError(err: HubClientError): boolean {
 }
 
 function isRevokedAuthError(err: HubClientError): boolean {
+  if ([0, 502, 503, 504].includes(err.status)) return false
   if (isReauthRequiredError(err)) return false
   if (
     err.code === 'VAULT_SESSION_UNAVAILABLE' ||
@@ -2705,7 +2706,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         void st.refreshNodes()
       } else {
         directoryReads.add(scopeKey)
-        void refreshDirectory(scopeKey).finally(() => directoryReads.delete(scopeKey))
+        void refreshDirectory(scopeKey, domains.has('bot') || domains.has('directory')).finally(() => directoryReads.delete(scopeKey))
       }
     }, 150)
     configSyncDebounceTimers.set(scopeKey, timer)
@@ -2713,27 +2714,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
   // Bot visibility depends on policy and node grants. Read those together, without
   // fetching conversations, identities, devices, collaboration history or workspaces.
-  const refreshDirectory = async (key: string) => {
+  const refreshDirectory = async (key: string, includeConnectors: boolean) => {
     const session = get().getActiveSession()
     const scope = get().getActiveScopedData()
     if (!session || !scope || session.mustChangePassword || session.user?.mustChangePassword) return
     const { hubId, accountId } = scope
     const epoch = ++directoryEpoch
     try {
-      const [bots, policy, nodes, groups] = await runAuthed(async (auth, profile) => {
-        const [items, rules, statuses] = await Promise.all([
-          fetchDirectoryBots(auth), fetchAccountPolicy(auth), fetchExecutionNodes(auth)
+      const [bots, policy, nodes, groups, connectors] = await runAuthed(async (auth, profile) => {
+        const [items, rules, statuses, cloud] = await Promise.all([
+          fetchDirectoryBots(auth), fetchAccountPolicy(auth), fetchExecutionNodes(auth),
+          includeConnectors ? listHubCloudConnectors(auth, true).catch(() => undefined) : undefined
         ])
         const groups = profile.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)
           ? await fetchHubBotGroups(auth).then(r => r.groups).catch(() => undefined)
           : undefined
-        return [items, rules, statuses, groups] as const
+        return [items, rules, statuses, groups, cloud] as const
       })
       if (epoch !== directoryEpoch || get().getActiveScopeKey() !== key) return
       const visible = workspaceDirectory(bots, policy, hubId, accountId, session.tenantId)
       updateScopeData(hubId, accountId, prev => reprojectScopedDataFromDirectory({
         ...prev, bots: visible, policy, nodes: visibleNodes(nodes, visible, hubId, accountId, session.tenantId),
-        ...(groups ? { botGroups: groups } : {})
+        ...(groups ? { botGroups: groups } : {}),
+        ...(connectors ? { connectors } : {})
       }))
       set({ botGroupsReadFor: groups ? key : null })
     } catch {

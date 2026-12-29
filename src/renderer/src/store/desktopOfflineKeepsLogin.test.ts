@@ -163,6 +163,14 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     expect(refreshSession).not.toHaveBeenCalled()
   })
 
+  it.each([0, 502, 503, 504])('ignores a spurious DEVICE_REVOKED on transport status %s', async statusCode => {
+    const { issueWsTicket, clearSession } = setup(HOUR)
+    issueWsTicket.mockResolvedValue({ ...noResponse, statusCode, errorCode: 'DEVICE_REVOKED' })
+    await connect()
+    expectLoginKept(clearSession)
+    expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+  })
+
   it('token refresh: goes offline, then refreshes and asks for a ticket once the Hub is back', async () => {
     const { issueWsTicket, refreshSession, clearSession } = setup(EXPIRED)
     refreshSession.mockResolvedValue(noResponse)
