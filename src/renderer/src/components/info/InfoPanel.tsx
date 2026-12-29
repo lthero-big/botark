@@ -90,9 +90,11 @@ import { SchedulesSection } from '@/components/muse/SchedulesSection'
 import { SessionsSection } from '@/components/muse/SessionsSection'
 import { resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { mapLocalAccountToBotAvailability, resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
+import { buildBotRouteKey } from '@shared/richMessage'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
+import { HubBotAvatarDialog } from '@/components/unified-bot/HubBotAvatarDialog'
 import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
@@ -118,13 +120,26 @@ import {
 } from './platformInspector'
 import { t } from '@/lib/i18n'
 
-function findMatchedHubBot(
-  bot: Bot,
-  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>
+export function findMatchedHubBot(
+  bot: Pick<Bot, 'id' | 'platformId' | 'activeAccountId'>,
+  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>,
+  routeKey?: string
 ) {
   if (!hubScope) return undefined
+  if (routeKey) {
+    return hubScope.bots.find(
+      (entry) => entry.routeKey === routeKey || buildBotRouteKey(entry.route) === routeKey
+    )
+  }
   return (
-    hubScope.bots.find((entry) => entry.routeKey === bot.id || entry.route.botId === bot.id) ??
+    hubScope.bots.find((entry) => entry.routeKey === bot.id) ??
+    hubScope.bots.find(
+      (entry) =>
+        entry.route.botId === bot.id &&
+        entry.providerId === bot.platformId &&
+        entry.route.accountId === bot.activeAccountId
+    ) ??
+    hubScope.bots.find((entry) => entry.route.botId === bot.id && entry.providerId === bot.platformId) ??
     hubScope.bots.find(
       (entry) => entry.providerId === bot.platformId && entry.route.accountId === bot.activeAccountId
     )
@@ -162,10 +177,11 @@ export function findEditableHubBot(
 function resolveInspectorBotAvailability(
   bot: Bot,
   account: BotAccount | undefined,
-  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>
+  hubScope: ReturnType<ReturnType<typeof useHubConnectionStore.getState>['getActiveScopedData']>,
+  routeKey?: string
 ) {
   const hubNodes = hubScope?.nodes ?? []
-  const matchedHubBot = findMatchedHubBot(bot, hubScope)
+  const matchedHubBot = findMatchedHubBot(bot, hubScope, routeKey)
   if (matchedHubBot) {
     return resolveHubBotAvailability({
       bot: matchedHubBot,
@@ -196,11 +212,15 @@ function resolveInspectorBotAvailability(
 function BotHero({
   bot,
   account,
-  readOnlyRemote = false
+  readOnlyRemote = false,
+  hasLocalStoreBot = true,
+  hubRouteKey
 }: {
   bot: Bot
   account?: BotAccount
   readOnlyRemote?: boolean
+  hasLocalStoreBot?: boolean
+  hubRouteKey?: string
 }) {
   const renameBot = useBotStore((s) => s.renameBot)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
@@ -208,6 +228,7 @@ function BotHero({
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const [editing, setEditing] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
+  const matchedHubBot = !hasLocalStoreBot ? findMatchedHubBot(bot, hubScope, hubRouteKey) : undefined
   const editableHubBot = readOnlyRemote ? findEditableHubBot(bot, hubScope) : undefined
   const canRenameHubBot = useCanRenameHubBots()
   const hubConnected = useHubConnectionStore(
@@ -215,9 +236,24 @@ function BotHero({
   )
   const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
   useHubBotAppearanceVersion()
-  const look = (editableHubBot && getHubBotAppearance(hubScopeKey, editableHubBot.routeKey)) ?? bot
+  const hubAppearanceKey = !hasLocalStoreBot
+    ? (hubRouteKey ?? editableHubBot?.routeKey ?? matchedHubBot?.routeKey)
+    : undefined
+  const look = (hubAppearanceKey ? getHubBotAppearance(hubScopeKey, hubAppearanceKey) : undefined) ?? bot
+  const avatarSeed = hubAppearanceKey ?? bot.id
+  const hubAvatarEditorBot =
+    !editableHubBot && hubAppearanceKey && hubScopeKey
+      ? {
+          ...bot,
+          id: hubAppearanceKey,
+          avatar: look.avatar,
+          avatarShape: look.avatarShape,
+          avatarColor: look.avatarColor
+        }
+      : null
+  const canOpenAvatarEditor = Boolean(editableHubBot || hubAvatarEditorBot || hasLocalStoreBot)
   const inspector = getPlatformInspector(bot.platformId)
-  const availability = resolveInspectorBotAvailability(bot, account, hubScope)
+  const availability = resolveInspectorBotAvailability(bot, account, hubScope, hubRouteKey)
   const localStatus = resolveLocalAccountStatus({
     platformId: bot.platformId,
     status: account?.status ?? 'offline',
@@ -242,15 +278,19 @@ function BotHero({
     <div className="flex items-center gap-3 px-4 pb-3" data-testid="info-panel-bot-hero">
       <button
         type="button"
-        onClick={() => (editableHubBot ? setEditing(true) : setAvatarEditorOpen(true))}
+        disabled={!canOpenAvatarEditor}
+        onClick={() => {
+          if (editableHubBot) setEditing(true)
+          else if (canOpenAvatarEditor) setAvatarEditorOpen(true)
+        }}
         aria-label={t('Bot appearance')}
         title={t('Bot appearance')}
-        className="press-icon shrink-0 rounded-full"
+        className="press-icon shrink-0 rounded-full disabled:cursor-default"
       >
         <span key={`${look.avatar ?? 'mark'}:${look.avatarShape ?? ''}:${look.avatarColor ?? ''}`} className="inline-flex animate-mark-pop">
           <BotAvatar
             emoji={bot.emoji}
-            seed={editableHubBot?.routeKey ?? bot.id}
+            seed={avatarSeed}
             avatar={look.avatar}
             avatarShape={look.avatarShape}
             avatarColor={look.avatarColor}
@@ -263,7 +303,16 @@ function BotHero({
           />
         </span>
       </button>
-      <BotAvatarEditorDialog bot={bot} open={avatarEditorOpen} onOpenChange={setAvatarEditorOpen} />
+      {hubAvatarEditorBot && avatarEditorOpen && hubScopeKey && hubAppearanceKey ? (
+        <HubBotAvatarDialog
+          bot={hubAvatarEditorBot}
+          scopeKey={hubScopeKey}
+          routeKey={hubAppearanceKey}
+          onClose={() => setAvatarEditorOpen(false)}
+        />
+      ) : hasLocalStoreBot ? (
+        <BotAvatarEditorDialog bot={bot} open={avatarEditorOpen} onOpenChange={setAvatarEditorOpen} />
+      ) : null}
       <div className="min-w-0 flex-1">
         {editing && !editableHubBot ? (
           <InlineEdit
@@ -425,10 +474,12 @@ function SignInRequiredSection({
 
 export function InfoPanel({
   overrideBot,
-  overrideAccount
+  overrideAccount,
+  overrideRouteKey
 }: {
   overrideBot?: Bot
   overrideAccount?: BotAccount
+  overrideRouteKey?: string
 } = {}) {
   const storeBot = useBotStore((s) =>
     s.infoPanelOpen && !s.settingsOpen ? s.bots.find((b) => b.id === s.selectedBotId) : undefined
@@ -441,6 +492,7 @@ export function InfoPanel({
     <OpenInfoPanel
       bot={bot}
       overrideAccount={overrideAccount}
+      overrideRouteKey={overrideBot ? overrideRouteKey : undefined}
       requestedTab={requestedTab}
       setTab={setTab}
     />
@@ -450,11 +502,13 @@ export function InfoPanel({
 function OpenInfoPanel({
   bot,
   overrideAccount,
+  overrideRouteKey,
   requestedTab,
   setTab
 }: {
   bot: Bot
   overrideAccount?: BotAccount
+  overrideRouteKey?: string
   requestedTab: InspectorTabId
   setTab: (tab: InspectorTabId) => void
 }) {
@@ -471,7 +525,7 @@ function OpenInfoPanel({
   const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
-  const matchedHubBot = findMatchedHubBot(bot, hubScope)
+  const matchedHubBot = findMatchedHubBot(bot, hubScope, overrideRouteKey)
   const hideDesktopLocalControls = shouldHideDesktopLocalInfoControls({
     matchedHubLocality: matchedHubBot?.locality,
     hasLocalStoreBot
@@ -482,7 +536,7 @@ function OpenInfoPanel({
   const activeTab = hideDesktopLocalControls ? 'overview' : resolveInspectorTab(bot.platformId, requestedTab)
   const activeTabLabel = inspector.tabs.find((item) => item.id === activeTab)?.label ?? 'Overview'
   const officialUrl = getOfficialHttpsUrl(bot.platformId)
-  const availability = resolveInspectorBotAvailability(bot, activeAccount, hubScope)
+  const availability = resolveInspectorBotAvailability(bot, activeAccount, hubScope, overrideRouteKey)
   const diagnosticRoute = hubScope
     ? matchedHubBot?.route ?? {
         hubId: hubScope.hubId,
@@ -506,7 +560,14 @@ function OpenInfoPanel({
       </PaneHeader>
 
       <div className="min-h-0 flex-1 overflow-y-auto pb-4">
-        <BotHero key={bot.id} bot={bot} account={activeAccount} readOnlyRemote={hideDesktopLocalControls} />
+        <BotHero
+          key={overrideRouteKey ?? bot.id}
+          bot={bot}
+          account={activeAccount}
+          readOnlyRemote={hideDesktopLocalControls}
+          hasLocalStoreBot={hasLocalStoreBot}
+          hubRouteKey={overrideRouteKey}
+        />
         {!hideDesktopLocalControls && (
           <Tabs
             tabs={inspector.tabs}

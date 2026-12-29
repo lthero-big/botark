@@ -1,8 +1,9 @@
 import { hubRealtimeLabel } from '@/lib/hubRealtimeLabel'
 import { useCallback, useMemo, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Wifi, WifiOff } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Coffee, Globe, MonitorOff, Plus, Search, Send, Server, Sparkles, Users, Wifi, WifiOff } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import { resolveConversationSurface } from '@shared/hub/friendCollab'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
 import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
@@ -15,7 +16,12 @@ import { IconButton } from '@/components/ui/IconButton'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
-import { resolveDmPrimaryBotRoute } from '@/lib/botDisplayName'
+import { resolveDmPrimaryBotRoute, resolveLiveConversationTitle } from '@/lib/botDisplayName'
+import {
+  getLocalHubConversationRenamedTitle,
+  isHubConversationDeleted,
+  useHubConversationPrefsVersion
+} from '@/lib/hubConversationPrefs'
 import { formatConversationPreviewText } from '@/lib/hubMessageParser'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
@@ -178,13 +184,19 @@ function MultiSourceSyncOverviewCard() {
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubSession = useHubConnectionStore((s) => s.getActiveSession())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const hubScopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
   const selectHubConversation = useHubConnectionStore((s) => s.selectConversation)
+  const hubConvPrefsVersion = useHubConversationPrefsVersion()
+  void hubConvPrefsVersion
 
   const connected = Boolean(hubProfile?.hubId && hubSession && hubScope)
   const nodes = hubScope?.nodes ?? []
   const offlineNodeCount = nodes.filter((n) => n.status !== 'online').length
-  const recentSynced = (hubScope?.previews ?? []).slice(0, 4)
+  const recentSynced = (hubScope?.previews ?? [])
+    .filter((p) => resolveConversationSurface(p.kind, p.surface) === 'inbox')
+    .filter((p) => !isHubConversationDeleted(hubScopeKey, p.conversationId))
+    .slice(0, 4)
 
   const openSyncedConversation = (conversationId: string) => {
     useBotStore.setState({ settingsOpen: false, canvasOpen: false, liveRunsOpen: false })
@@ -243,7 +255,7 @@ function MultiSourceSyncOverviewCard() {
             const route = conv.kind === 'dm' ? resolveDmPrimaryBotRoute(hubScope, conv, fullConv) : null
             const routeKey = route ? buildBotRouteKey(route) : undefined
             const dirBot = routeKey
-              ? hubScope.bots.find((b) => buildBotRouteKey(b.route) === routeKey)
+              ? hubScope.bots.find((b) => b.routeKey === routeKey || buildBotRouteKey(b.route) === routeKey)
               : undefined
             const platformId: PlatformId = isKnownPlatformId(route?.providerId)
               ? route.providerId
@@ -261,24 +273,57 @@ function MultiSourceSyncOverviewCard() {
                       nodeHealth: 'offline'
                     })
                 : null
+            const avatarHealthStatus = availability
+              ? availability.dotTone === 'online'
+                ? 'online'
+                : availability.dotTone === 'attention'
+                  ? 'attention'
+                  : availability.dotTone === 'error'
+                    ? 'error'
+                    : 'offline'
+              : 'online'
+            const displayTitle = resolveLiveConversationTitle({
+              scoped: hubScope,
+              preview: conv,
+              conv: fullConv,
+              localRenamedTitle: getLocalHubConversationRenamedTitle(hubScopeKey, conv.conversationId),
+              fallbackTitle: conv.title
+            })
             return (
               <button
                 key={conv.conversationId}
                 type="button"
+                data-testid={`workspace-sync-card-${conv.conversationId}`}
                 onClick={() => openSyncedConversation(conv.conversationId)}
                 className="press flex items-center gap-2.5 rounded-xl border border-line bg-main px-3 py-2 text-left transition-colors hover:bg-hover"
               >
-                <HubBotAvatar
-                  emoji=""
-                  seed={routeKey ?? conv.conversationId}
-                  platformId={platformId}
-                  status={availability && !availability.isAvailable ? 'offline' : 'online'}
-                  size="sm"
-                  ringClassName="ring-main"
-                />
+                {conv.kind === 'dm' ? (
+                  <HubBotAvatar
+                    emoji=""
+                    seed={routeKey ?? conv.conversationId}
+                    platformId={platformId}
+                    status={avatarHealthStatus}
+                    size="sm"
+                    ringClassName="ring-main"
+                  />
+                ) : (
+                  <span
+                    className={cn(
+                      'grid size-7 shrink-0 place-items-center rounded-full text-white',
+                      conv.kind === 'delegation' ? 'bg-status-attention' : 'bg-accent-600'
+                    )}
+                    aria-hidden
+                  >
+                    {conv.kind === 'delegation' ? (
+                      <Sparkles className="size-3.5" />
+                    ) : (
+                      <Users className="size-3.5" />
+                    )}
+                  </span>
+                )}
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
-                    <span className="truncate text-[12.5px] font-semibold text-ink">{conv.title}</span>
+                    <span className="truncate text-[12.5px] font-semibold text-ink">{displayTitle}</span>
                     {availability ? (
                       <BotAvailabilityBadge
                         resolution={availability}

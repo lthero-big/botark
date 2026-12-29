@@ -31,6 +31,7 @@ import { ToastHost } from '@/components/ui/ToastHost'
 import { openSettingsFromMenu, useGlobalShortcuts } from '@/lib/shortcuts'
 import { getBridge, isElectron } from '@/lib/bridge'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
+import { resolveDmPrimaryBotRoute, resolveLiveBotDisplayName } from '@/lib/botDisplayName'
 import { HubConversationInspector } from '@/components/hub-client/HubConversationInspector'
 import { HubNewConversationDialog, HubOpsDrawer } from '@/components/hub-client/HubOpsDrawer'
 import { LunaChatPane } from '@/components/hub-client/LunaChatPane'
@@ -292,12 +293,14 @@ export default function App() {
 
   // When a Hub DM Bot is open, resolve a real Bot descriptor deterministically via
   // `localBotId ↔ routeKey` mapping (NEVER falling back to `displayName` matching — RHEA-768 P0-4).
-  const hubDmBotOverride = useMemo<{ bot: Bot; account: BotAccount } | null>(() => {
+  const hubDmBotOverride = useMemo<{ bot: Bot; account: BotAccount; routeKey?: string } | null>(() => {
     if (activeSurface !== 'hub-conversation' || activeHubConvKind !== 'dm' || !activeHubScope || !activeHubConvId) {
       return null
     }
     const botParticipant = activeHubConv?.participants.find((p) => p.kind === 'bot')
-    const targetRoute = botParticipant?.route ?? activeHubConv?.primaryBotRoute ?? activeHubPreview?.primaryBotRoute
+    const targetRoute =
+      botParticipant?.route ??
+      resolveDmPrimaryBotRoute(activeHubScope, activeHubPreview, activeHubConv)
     const targetRouteKey = targetRoute ? buildBotRouteKey(targetRoute) : undefined
     const providerId: PlatformId = isKnownPlatformId(targetRoute?.providerId)
       ? targetRoute.providerId
@@ -305,7 +308,7 @@ export default function App() {
         ? botParticipant.platformId
         : 'grok'
     const dirBot = targetRouteKey
-      ? activeHubScope.bots.find((b) => b.routeKey === targetRouteKey)
+      ? activeHubScope.bots.find((b) => b.routeKey === targetRouteKey || buildBotRouteKey(b.route) === targetRouteKey)
       : undefined
     const botId = targetRoute?.botId ?? dirBot?.route.botId ?? `hub-dm-${activeHubConvId}`
     const accountId =
@@ -332,9 +335,10 @@ export default function App() {
             ? 'busy'
             : 'online'
     }
+    const fallbackName = botParticipant?.displayName ?? activeHubConv?.title ?? activeHubPreview?.title ?? providerId
     const bot: Bot = {
       id: botId,
-      name: botParticipant?.displayName ?? activeHubConv?.title ?? activeHubPreview?.title ?? providerId,
+      name: resolveLiveBotDisplayName(activeHubScope, targetRoute, fallbackName),
       emoji: '',
       description: '',
       platformId: providerId,
@@ -346,7 +350,7 @@ export default function App() {
       createdAt: activeHubConv?.createdAtMs ?? Date.now(),
       unread: activeHubPreview?.unreadCount ?? 0
     }
-    return { bot, account }
+    return { bot, account, routeKey: targetRouteKey ?? dirBot?.routeKey }
   }, [activeSurface, activeHubConvKind, activeHubScope, activeHubConvId, activeHubConv, activeHubPreview, activeHubSession, bots, accounts, routeKeyToLocalBotId])
 
   const hubConversationSelected =
@@ -1027,6 +1031,7 @@ export default function App() {
                       <InfoPanel
                         overrideBot={hubDmBotOverride.bot}
                         overrideAccount={hubDmBotOverride.account}
+                        overrideRouteKey={hubDmBotOverride.routeKey}
                       />
                     </OnDemandMount>
                   ) : hubConversationSelected ? (
