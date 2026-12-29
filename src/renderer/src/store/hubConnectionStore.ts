@@ -1,4 +1,5 @@
 import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
+import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import {
@@ -8186,9 +8187,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             )
           }))
         }
-        const msg = err instanceof HubClientError ? err.friendlyMessage : '修改 Bot 名称失败，已回滚'
-        // The editor merges or asks about a version conflict itself.
-        if (stAfter.wsStatus !== 'revoked' && !(err instanceof HubClientError && err.status === 409)) {
+        const isDeletedConnector = isDeletedConnectorError(err)
+        const msg = isDeletedConnector
+          ? DELETED_CONNECTOR_MESSAGE
+          : err instanceof HubClientError
+            ? err.friendlyMessage
+            : '修改 Bot 名称失败，已回滚'
+        // The editor merges, asks about a version conflict, or reports deletion itself.
+        if (
+          stAfter.wsStatus !== 'revoked' &&
+          !(err instanceof HubClientError && err.status === 409) &&
+          !isDeletedConnector
+        ) {
           pushNotice('error', msg)
         }
         return { ok: false, error: msg, cause: err }

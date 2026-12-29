@@ -29,8 +29,10 @@ async function setup() {
   }
   const other = { ...connector, id: 'c2', connectorId: 'c2', botId: 'bot-d', alias: 'Other', config: { ...connector.config, model: 'm2' } }
   const patches: Patch[] = []
+  const created: Record<string, unknown>[] = []
   const modelRequests: { url: string; body: Record<string, unknown> }[] = []
   let modelGate: Promise<void> | undefined
+  let revoked = false
   const apply = ({ alias, secret, config }: Patch) => {
     connector = {
       ...connector, configVersion: connector.configVersion + 1, updatedAtMs: connector.updatedAtMs + 1,
@@ -42,13 +44,24 @@ async function setup() {
     if (init.method === 'PATCH' && String(url).endsWith('/connectors/c1/config')) {
       const body = JSON.parse(String(init.body)) as Patch
       patches.push(body)
+      if (revoked) {
+        return Response.json({ code: 'REVOKED', message: 'Connector has been revoked' }, { status: 403 })
+      }
       if (body.expectedConfigVersion !== undefined && body.expectedConfigVersion !== connector.configVersion) {
         return Response.json({ code: 'VERSION_CONFLICT', message: 'stale' }, { status: 409 })
       }
       apply(body)
       return Response.json({ connector })
     }
-    if (/\/connectors(\?|$)/.test(String(url))) return Response.json({ connectors: [connector, other] })
+    if (init.method === 'POST' && /\/connectors(\?|$)/.test(String(url))) {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>
+      created.push(body)
+      return Response.json({ connector: { ...connector, id: 'c-new', connectorId: 'c-new' } }, { status: 201 })
+    }
+    if (/\/connectors(\?|$)/.test(String(url))) {
+      const list = revoked ? [{ ...connector, revoked: true }, other] : [connector, other]
+      return Response.json({ connectors: list })
+    }
     if (init.method === 'POST' && String(url).endsWith('/models')) {
       modelRequests.push({ url: String(url), body: JSON.parse(String(init.body)) })
       await modelGate
@@ -63,7 +76,8 @@ async function setup() {
     scopedData: { ...s.scopedData, [SCOPE]: { ...s.scopedData[SCOPE]!, bots: [bot] } }
   }))
   return {
-    patches, modelRequests, elsewhere: apply,
+    patches, created, modelRequests, elsewhere: apply,
+    revokeElsewhere() { revoked = true },
     /** Hold back the model list until the returned function is called. */
     holdModels() {
       let release = () => {}
@@ -78,12 +92,20 @@ const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)
 const get = (id: string) => findByTestId(container, id)
 const has = (id: string) => Boolean(get(id))
 /** The fake DOM does not turn input events into React changes, so handlers are called directly. */
-type Props = Record<string, never> & { value?: unknown; onChange: (e: unknown) => void; onKeyUp: () => void; onSubmit?: (e: unknown) => void }
+type Props = Record<string, never> & {
+  value?: unknown
+  checked?: boolean
+  disabled?: boolean
+  onChange: (e: unknown) => void
+  onKeyUp: () => void
+  onSubmit?: (e: unknown) => void
+}
 function propsOf(node: unknown): Props {
   const record = node as Record<string, Props>
   return record[Object.keys(record).find((k) => k.startsWith('__reactProps$')) ?? ''] ?? ({} as Props)
 }
 const type = (id: string, value: string) => act(async () => propsOf(get(id)).onChange({ target: { value } }))
+const check = (id: string, checked: boolean) => act(async () => propsOf(get(id)).onChange({ target: { checked } }))
 async function click(id: string) {
   expect(has(id), id).toBe(true)
   await act(async () => clickNode(get(id)))
@@ -108,6 +130,7 @@ afterEach(async () => {
 describe('the cloud Bot form', () => {
   const NAME = 'connector-display-name-gemini'
   const KEY = 'connector-api-key-gemini'
+  const BASE_URL = 'gemini-base-url-input'
   async function submit() {
     let node = get('submit-cloud-connector-gemini') as { parentNode?: unknown } | undefined
     while (node && !propsOf(node).onSubmit) node = node.parentNode as typeof node
@@ -203,6 +226,7 @@ describe('the cloud Bot form', () => {
     await type(KEY, 'my-synthetic-key')
     await submit()
     expect(has('connector-conflict-key')).toBe(true)
+    expect(has('connector-conflict-endpoint-confirm')).toBe(false)
     const shown = get('connector-save-conflict')!.textContent
     expect(shown).not.toContain('synthetic-key')
     expect(shown).not.toContain('fp-')
@@ -210,6 +234,138 @@ describe('the cloud Bot form', () => {
     await click('connector-conflict-use-cloud')
     expect(hub.connector.keyFingerprint).toBe('fp-19')
     expect(valueOf(KEY)).toBe('')
+  })
+
+  it('shows the new cloud address and blocks saving a new key until explicitly confirmed when another device changed both address and key', async () => {
+    const hub = await open()
+    hub.elsewhere({ config: { baseUrl: 'https://two.invalid' }, secret: { apiKey: 'their-synthetic-key' } })
+    await type(KEY, 'my-synthetic-key')
+    await submit()
+
+    expect(has('connector-save-conflict')).toBe(true)
+    expect(has('connector-conflict-key-rotated')).toBe(true)
+    expect(has('connector-conflict-endpoint')).toBe(true)
+    expect(has('connector-conflict-endpoint-confirm')).toBe(true)
+
+    const shown = get('connector-save-conflict')!.textContent
+    expect(shown).toContain('https://two.invalid')
+    expect(shown).not.toContain('synthetic-key')
+    expect(shown).not.toContain('fp-')
+
+    // Confirmation starts unchecked and blocks "Keep mine" (0 additional writes).
+    expect(propsOf(get('connector-conflict-endpoint-confirm')).checked).toBe(false)
+    expect(propsOf(get('connector-conflict-keep-mine')).disabled).toBe(true)
+    await click('connector-conflict-keep-mine')
+    expect(hub.patches).toHaveLength(1)
+    expect(hub.connector.keyFingerprint).toBe('fp-19')
+    expect(hub.connector.config.baseUrl).toBe('https://two.invalid')
+
+    // After explicit confirmation, "Keep mine" submits the key to the shown cloud address.
+    await check('connector-conflict-endpoint-confirm', true)
+    expect(propsOf(get('connector-conflict-keep-mine')).disabled).toBe(false)
+    await click('connector-conflict-keep-mine')
+    expect(has('connector-save-conflict')).toBe(false)
+    expect(hub.patches).toHaveLength(2)
+    expect(hub.connector.keyFingerprint).toBe('fp-16')
+    expect(hub.connector.config.baseUrl).toBe('https://two.invalid')
+    expect(valueOf(BASE_URL)).toBe('https://two.invalid')
+  })
+
+  it('allows refusing with Use Cloud without sending W1 key when another device changed address and key', async () => {
+    const hub = await open()
+    hub.elsewhere({ config: { baseUrl: 'https://two.invalid' }, secret: { apiKey: 'their-synthetic-key' } })
+    await type(KEY, 'my-synthetic-key')
+    await submit()
+    expect(has('connector-conflict-endpoint-confirm')).toBe(true)
+    expect(propsOf(get('connector-conflict-use-cloud')).disabled).toBe(false)
+    await click('connector-conflict-use-cloud')
+    expect(has('connector-save-conflict')).toBe(false)
+    expect(hub.patches).toHaveLength(1)
+    expect(hub.connector.keyFingerprint).toBe('fp-19')
+    expect(hub.connector.config.baseUrl).toBe('https://two.invalid')
+    expect(valueOf(KEY)).toBe('')
+    expect(valueOf(BASE_URL)).toBe('https://two.invalid')
+  })
+
+  it('shows side-by-side address conflict, key rotation, and explicit target confirmation when both sides changed address and key, and resets confirmation if address changes again', async () => {
+    const hub = await open()
+    hub.elsewhere({ config: { baseUrl: 'https://two.invalid' }, secret: { apiKey: 'their-synthetic-key' } })
+    await type(BASE_URL, 'https://mine.invalid')
+    await type(KEY, 'my-synthetic-key')
+    await submit()
+
+    expect(has('connector-conflict-baseUrl')).toBe(true)
+    expect(has('connector-conflict-key-rotated')).toBe(true)
+    expect(has('connector-conflict-endpoint')).toBe(true)
+    expect(has('connector-conflict-endpoint-confirm')).toBe(true)
+    const shown = get('connector-save-conflict')!.textContent
+    expect(shown).toContain('https://two.invalid')
+    expect(shown).toContain('https://mine.invalid')
+    expect(shown).not.toContain('synthetic-key')
+    expect(shown).not.toContain('fp-')
+
+    // Blocked until confirmed
+    expect(propsOf(get('connector-conflict-keep-mine')).disabled).toBe(true)
+    await check('connector-conflict-endpoint-confirm', true)
+    expect(propsOf(get('connector-conflict-keep-mine')).disabled).toBe(false)
+
+    // Meanwhile another device updates the address again -> retry hits conflict again and confirmation MUST reset!
+    hub.elsewhere({ config: { baseUrl: 'https://three.invalid' }, secret: { apiKey: 'third-synthetic-key-xx' } })
+    await click('connector-conflict-keep-mine')
+    expect(has('connector-save-conflict')).toBe(true)
+    expect(get('connector-save-conflict')!.textContent).toContain('https://three.invalid')
+    expect(propsOf(get('connector-conflict-endpoint-confirm')).checked).toBe(false)
+    expect(propsOf(get('connector-conflict-keep-mine')).disabled).toBe(true)
+
+    // Confirm again and save to W1's explicit target address
+    await check('connector-conflict-endpoint-confirm', true)
+    await click('connector-conflict-keep-mine')
+    expect(has('connector-save-conflict')).toBe(false)
+    expect(hub.connector.config.baseUrl).toBe('https://mine.invalid')
+    expect(hub.connector.keyFingerprint).toBe('fp-16')
+  })
+
+  it('shows clear Chinese deletion notice without reauthorize hint or creating a new Bot on 403 REVOKED', async () => {
+    const hub = await open()
+    hub.revokeElsewhere()
+    await type(NAME, 'Renamed After Delete')
+    await submit()
+
+    const alert = get('connector-error-diagnosis-gemini')
+    expect(alert).toBeTruthy()
+    expect(alert!.textContent).toContain('已在另一台设备上删除')
+    expect(alert!.textContent).not.toContain('Connector has been revoked')
+    expect(alert!.textContent).not.toContain('重新授权')
+    expect(useHubConnectionStore.getState().notice).toBeNull()
+    expect(hub.created).toHaveLength(0)
+
+    // Submitting again still does not accidentally create a new Bot.
+    await submit()
+    expect(hub.created).toHaveLength(0)
+  })
+
+  it('requires explicit confirmation even when another device changed only the address without rotating the key', async () => {
+    const hub = await open()
+    hub.elsewhere({ config: { baseUrl: 'https://two.invalid' } })
+    await type(KEY, 'my-synthetic-key')
+    await submit()
+
+    expect(has('connector-save-conflict')).toBe(true)
+    expect(has('connector-conflict-key-rotated')).toBe(false)
+    expect(has('connector-conflict-endpoint')).toBe(true)
+    expect(has('connector-conflict-endpoint-confirm')).toBe(true)
+    expect(get('connector-save-conflict')!.textContent).toContain('https://two.invalid')
+    expect(propsOf(get('connector-conflict-keep-mine')).disabled).toBe(true)
+
+    await click('connector-conflict-keep-mine')
+    expect(hub.patches).toHaveLength(1)
+    expect(hub.connector.keyFingerprint).toBe('fp-old')
+
+    await check('connector-conflict-endpoint-confirm', true)
+    await click('connector-conflict-keep-mine')
+    expect(hub.patches).toHaveLength(2)
+    expect(hub.connector.keyFingerprint).toBe('fp-16')
+    expect(hub.connector.config.baseUrl).toBe('https://two.invalid')
   })
 })
 
@@ -281,5 +437,16 @@ describe('the settings beside a chat', () => {
     await act(async () => propsOf(get(TEMPERATURE)).onKeyUp())
     await settle()
     expect(hub.patches).toEqual([{ config: { temperature: 0.7 }, expectedConfigVersion: 5 }])
+  })
+
+  it('shows clear Chinese deletion notice when saving a Bot deleted elsewhere (403 REVOKED)', async () => {
+    const hub = await open()
+    await type(PROMPT, 'Prompt After Delete')
+    hub.revokeElsewhere()
+    await click(SAVE)
+    expect(container.textContent).toContain('已在另一台设备上删除')
+    expect(container.textContent).not.toContain('Connector has been revoked')
+    expect(container.textContent).not.toContain('重新授权')
+    expect(hub.created).toHaveLength(0)
   })
 })

@@ -11,23 +11,31 @@ import {
   type HubCloudConnectorView
 } from './hubClient'
 
-const ENDPOINT_FIELDS = ['baseUrl', 'gatewayUrl', 'region'] as const
+export const ENDPOINT_FIELDS = ['baseUrl', 'gatewayUrl', 'region'] as const
+export type EndpointField = (typeof ENDPOINT_FIELDS)[number]
 export type ConnectorField =
-  | 'name' | (typeof ENDPOINT_FIELDS)[number] | 'model' | 'systemInstruction' | 'temperature'
+  | 'name' | EndpointField | 'model' | 'systemInstruction' | 'temperature'
   | 'enableSearchGrounding' | 'showThinking' | 'thinkingLevel'
 export type ConnectorValue = string | number | boolean | null
 export type ConnectorChanges = Partial<Record<ConnectorField, ConnectorValue>>
 export type ConnectorSecret = NonNullable<HubCloudConnectorConfigPatchInput['secret']>
+
+export const DELETED_CONNECTOR_MESSAGE = '该 Bot 已在另一台设备上删除，未保存。'
 
 export interface ConnectorConflict {
   /** The latest copy on the Hub. */
   readonly current: HubCloudConnectorView
   readonly fields: readonly ConnectorField[]
   /**
-   * Only when the user enters a new key: it was also replaced elsewhere, or the address it would be
-   * sent to was changed elsewhere.
+   * Only when the user enters a new key: another device already replaced the key meanwhile.
+   * Evaluated independently of `keyEndpointFields` so key rotation never masks an address change.
    */
-  readonly key?: 'rotated' | 'endpoint'
+  readonly keyRotated?: boolean
+  /**
+   * Only when the user enters a new key: endpoint fields (`baseUrl` / `gatewayUrl` / `region`)
+   * that changed on the Hub since editing started.
+   */
+  readonly keyEndpointFields?: readonly EndpointField[]
 }
 
 export type SaveConnectorResult =
@@ -51,6 +59,11 @@ const same = (a: ConnectorValue | undefined, b: ConnectorValue | undefined) =>
   (typeof a === 'string' ? a.trim() : a) === (typeof b === 'string' ? b.trim() : b)
 
 const isConflictError = (error: unknown) => error instanceof HubClientError && error.status === 409
+/** Matches Hub 403 connector-revocation only; never matches account/device 401 or DEVICE_REVOKED. */
+export const isDeletedConnectorError = (error: unknown) =>
+  error instanceof HubClientError &&
+  error.status === 403 &&
+  (error.code === 'REVOKED' || error.code === 'CONNECTOR_REVOKED')
 const keysOf = (changes: ConnectorChanges) => Object.keys(changes) as ConnectorField[]
 const isEndpoint = (field: ConnectorField) => (ENDPOINT_FIELDS as readonly string[]).includes(field)
 
@@ -70,15 +83,20 @@ function toPatch(changes: ConnectorChanges, secret: ConnectorSecret | undefined,
 function findConflict(
   opened: HubCloudConnectorView, current: HubCloudConnectorView, changes: ConnectorChanges, secret?: ConnectorSecret
 ): ConnectorConflict | null {
+  const cloudMoved = (field: ConnectorField) =>
+    !same(connectorValue(current, field), connectorValue(opened, field))
   const movedElsewhere = (field: ConnectorField) =>
-    !same(connectorValue(current, field), connectorValue(opened, field)) &&
-    !same(connectorValue(current, field), changes[field])
+    cloudMoved(field) && !same(connectorValue(current, field), changes[field])
   const fields = keysOf(changes).filter(movedElsewhere)
-  const key = !secret ? undefined
-    : current.keyFingerprint !== opened.keyFingerprint ? 'rotated' as const
-    : ENDPOINT_FIELDS.some(movedElsewhere) ? 'endpoint' as const
-    : undefined
-  return fields.length > 0 || key ? { current, fields, ...(key ? { key } : {}) } : null
+  const keyRotated = Boolean(secret) && current.keyFingerprint !== opened.keyFingerprint
+  const keyEndpointFields = secret ? ENDPOINT_FIELDS.filter(cloudMoved) : []
+  if (fields.length === 0 && !keyRotated && keyEndpointFields.length === 0) return null
+  return {
+    current,
+    fields,
+    ...(keyRotated ? { keyRotated: true } : {}),
+    ...(keyEndpointFields.length > 0 ? { keyEndpointFields } : {})
+  }
 }
 
 export async function saveConnectorConfig(input: {
@@ -100,6 +118,7 @@ export async function saveConnectorConfig(input: {
     const connector = await send(models ? { ...first, config: { ...first.config, models } } : first)
     return { status: 'saved', connector, merged: false }
   } catch (error) {
+    if (isDeletedConnectorError(error)) return { status: 'missing' }
     if (!isConflictError(error)) throw error
   }
 
@@ -114,6 +133,7 @@ export async function saveConnectorConfig(input: {
   try {
     return { status: 'saved', connector: await send(toPatch(remaining, secret, versionRead(current))), merged: true }
   } catch (error) {
+    if (isDeletedConnectorError(error)) return { status: 'missing' }
     if (!isConflictError(error)) throw error
     const newest = await latest()
     if (!newest) return { status: 'missing' }
@@ -127,7 +147,10 @@ export async function saveConnectorConfig(input: {
 
 /** What is left to save after the user takes the Hub's side. A new key stays with the address it was entered for. */
 export function withoutConflicts(conflict: ConnectorConflict, changes: ConnectorChanges, secret?: ConnectorSecret) {
-  const dropKey = Boolean(conflict.key) || (Boolean(secret) && conflict.fields.some(isEndpoint))
+  const dropKey =
+    Boolean(conflict.keyRotated) ||
+    Boolean(conflict.keyEndpointFields?.length) ||
+    (Boolean(secret) && conflict.fields.some(isEndpoint))
   const kept = Object.fromEntries(
     Object.entries(changes).filter(([name]) => {
       const field = name as ConnectorField
