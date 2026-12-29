@@ -16,12 +16,14 @@ import {
   type GroupEdits
 } from '@/lib/botGroupLinks'
 import { forgetAgreedBotGroups, getBotSettingsBaseline, setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
+import { forgetPendingPins } from '@/lib/botPins'
 import { getLocalHubConversationGroupIds, setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { useHubConnectionStore, type ScopedHubData } from '@/store/hubConnectionStore'
 import type { BotGroup } from '@/types'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
+import { describePinEdits } from './botPinSync'
 import { findOwnLocalHubBot } from './botSettingsSync'
 import {
   BOT_GROUP_SYNC_CAPABILITY, createHubBotGroup, deleteHubBotGroup, fetchHubBotGroups, HubClientError, patchLocalBot,
@@ -66,6 +68,10 @@ export function sharedGroupTarget(): GroupTarget | undefined {
 
 const isOnline = (scopeKey: string) =>
   sharedGroupTarget()?.scopeKey === scopeKey && useHubConnectionStore.getState().wsStatus === 'connected'
+
+/** The Bots, chats and groups were all read on the current connection. One sync stores all three. */
+export const isFreshlyRead = (scopeKey: string) =>
+  isOnline(scopeKey) && useHubConnectionStore.getState().botGroupsReadFor === scopeKey
 
 export function notifyGroups(text: string, kind: 'info' | 'warning' = 'warning') {
   useHubConnectionStore.setState({ notice: { id: Date.now(), kind, text } })
@@ -240,7 +246,8 @@ export async function syncBotGroups(deviceId: string): Promise<void> {
     // Another account's names, order and Bot group assignments must not look like edits made for this one.
     const lost = forgetAgreedGroupValues((key) => key !== scopeKey)
     forgetAgreedBotGroups((key) => key !== scopeKey)
-    const text = lost && describeGroupEdits(lost)
+    const lostPins = describePinEdits(forgetPendingPins((key) => key !== scopeKey))
+    const text = [lost && describeGroupEdits(lost), lostPins].filter(Boolean).join('、')
     if (text) notifyGroups(`切换账号前这些改动没有同步到原账号：${text}。切回后以云端为准。`)
     for (let round = 0; round < 12; round += 1) {
       const hub = useHubConnectionStore.getState()

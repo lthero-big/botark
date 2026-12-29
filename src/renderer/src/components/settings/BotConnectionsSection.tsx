@@ -38,6 +38,7 @@ import { isGroupChatBot } from '@/lib/sidebarSections'
 import { mergeWorkspaceBots } from '@/lib/workspaceOverview'
 import { DEFAULT_ACCOUNT_IDENTITY_META, useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { moveHubBotToGroup, useBotGroups } from '@/services/botGroups'
+import { setBotPin } from '@/services/botPinSync'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
@@ -92,7 +93,6 @@ export function BotConnectionsSection({
   const selectBot = useBotStore((s) => s.selectBot)
   const renameBot = useBotStore((s) => s.renameBot)
   const moveBotToGroup = useBotStore((s) => s.moveBotToGroup)
-  const togglePinBot = useBotStore((s) => s.togglePinBot)
   const removeBot = useBotStore((s) => s.removeBot)
   const identityEntries = useAccountIdentityStore((s) => s.entries)
   const updateAccountIdentity = useAccountIdentityStore((s) => s.updateAccountIdentity)
@@ -563,7 +563,7 @@ export function BotConnectionsSection({
                                             {tr('Rename bot')}
                                           </MenuItem>
                                           {(!groupChat || localBot.pinned) && (
-                                            <MenuItem onSelect={() => togglePinBot(localBot.id)}>
+                                            <MenuItem onSelect={() => void setBotPin(localBot.id, !localBot.pinned)}>
                                               {localBot.pinned ? <PinOff className="size-3.5" /> : <Pin className="size-3.5" />}
                                               {localBot.pinned ? tr('Unpin') : tr('Pin to sidebar')}
                                             </MenuItem>

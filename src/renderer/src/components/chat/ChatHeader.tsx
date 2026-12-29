@@ -30,6 +30,7 @@ import { platformIcon } from '@/lib/platformIcons'
 import { getBotAccounts } from '@/lib/selectors'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
+import { setBotPin } from '@/services/botPinSync'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
@@ -90,7 +91,6 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   const toggleInfoPanel = useBotStore((s) => s.toggleInfoPanel)
   const webSessionOpen = useBotStore((s) => s.webSessionOpen)
   const toggleWebSession = useBotStore((s) => s.toggleWebSession)
-  const togglePinBot = useBotStore((s) => s.togglePinBot)
   const startNewMuseSession = useBotStore((s) => s.startNewMuseSession)
   const startNewGrokSession = useBotStore((s) => s.startNewGrokSession)
   const startNewGeminiSession = useBotStore((s) => s.startNewGeminiSession)
@@ -475,7 +475,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
         <IconButton
           label={bot.pinned ? t('Unpin from sidebar') : t('Pin to sidebar')}
           active={bot.pinned === true}
-          onClick={() => togglePinBot(bot.id)}
+          onClick={() => void setBotPin(bot.id, !bot.pinned)}
           className="hidden sm:inline-flex"
         >
           {bot.pinned ? <PinOff /> : <Pin />}

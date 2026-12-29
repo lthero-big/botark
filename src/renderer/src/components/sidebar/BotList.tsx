@@ -21,6 +21,7 @@ import {
   resolveLiveConversationTitle
 } from '@/lib/botDisplayName'
 import { dismissLostGroupEdits, getBotGroupLinks, setUnsentGroupEdits, useBotGroupLinksVersion } from '@/lib/botGroupLinks'
+import { dismissLostPins, getBotPins, useBotPinsVersion } from '@/lib/botPins'
 import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
 import {
   getHubBotAppearance,
@@ -49,6 +50,7 @@ import {
   type BotGroupsView
 } from '@/services/botGroups'
 import { describeGroupEdits, findUnsentGroupEdits, hasUnsentGroups } from '@/services/botGroupSync'
+import { describePinEdits, pinHubBot } from '@/services/botPinSync'
 import type { HubConversationPreview } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
@@ -401,8 +403,14 @@ const BotRow = memo(function BotRow({
     setActiveSurface('bot')
     selectBot(botId)
   }
+  // Shown only while pins are shared, where a pin that is not on the Hub would be a surprise.
+  void useBotPinsVersion()
+  const { target } = useBotGroups()
+  const pinState = !target?.mac ? undefined
+    : mappedRouteKey && getBotPins(target.scopeKey).pending[mappedRouteKey] ? 'pending' as const
+    : bot.pinned && !bot.pinOnAccount ? 'device' as const : undefined
   return (
-    <BotListItem bot={bot} layout={layout} status={status} last={last} typing={typing}
+    <BotListItem bot={bot} layout={layout} pinState={pinState} status={status} last={last} typing={typing}
       activity={activity} selected={selected} onSelect={handleSelect} />
   )
 })
@@ -449,25 +457,29 @@ function HubBotGroupItems({ view, bot, testIdSuffix, onDone }: {
 
 /** Edits to shared groups that are not on the Hub yet, and those the Hub's values replaced. */
 function GroupEditStatus({ scopeKey, connected }: { scopeKey: string; connected: boolean }) {
-  const version = useBotGroupLinksVersion()
-  void version
+  void useBotGroupLinksVersion()
+  void useBotPinsVersion()
   const { unsent, lost } = getBotGroupLinks(scopeKey)
-  const lostText = connected && lost ? describeGroupEdits(lost) : ''
+  const pins = getBotPins(scopeKey)
+  const text = (edits: typeof lost, pinEdits: typeof pins.lost) =>
+    [edits && describeGroupEdits(edits), describePinEdits(pinEdits)].filter(Boolean).join('、')
+  const lostText = connected ? text(lost, pins.lost) : ''
   if (lostText) {
     return (
       <div role="status" data-testid="sidebar-lost-group-edits" className="px-2 text-[11.5px] leading-4 text-status-attention-ink">
         {desktopCopy('离开此账号前这些改动没有同步，已按云端恢复：{0}。', 'These changes were not synced before you left this account, so the Hub’s version was restored: {0}.', [lostText])}
-        <button type="button" data-testid="sidebar-lost-group-edits-dismiss" className="ml-1 rounded underline hover:text-ink" onClick={() => dismissLostGroupEdits(scopeKey)}>
+        <button type="button" data-testid="sidebar-lost-group-edits-dismiss" className="ml-1 rounded underline hover:text-ink" onClick={() => { dismissLostGroupEdits(scopeKey); dismissLostPins(scopeKey) }}>
           {desktopCopy('知道了', 'Got it')}
         </button>
       </div>
     )
   }
-  if (connected || (!unsent && !hasUnsentGroups(scopeKey))) return null
+  const unsentText = text(unsent, Object.values(pins.pending))
+  if (connected || (!unsentText && !hasUnsentGroups(scopeKey))) return null
   return (
     <p role="status" data-testid="sidebar-unsent-group-edits" className="px-2 text-[11.5px] leading-4 text-status-attention-ink">
-      {unsent
-        ? desktopCopy('未同步：{0}。连接恢复后会自动同步；在那之前切换账号或退出登录，这些改动会丢失。', 'Not synced: {0}. This syncs when you reconnect, but is lost if you switch accounts or sign out first.', [describeGroupEdits(unsent)])
+      {unsentText
+        ? desktopCopy('未同步：{0}。连接恢复后会自动同步；在那之前切换账号或退出登录，这些改动会丢失。', 'Not synced: {0}. This syncs when you reconnect, but is lost if you switch accounts or sign out first.', [unsentText])
         : desktopCopy('分组改动未同步，连接恢复后会自动同步。', 'Group changes are not synced yet and will sync when you reconnect.')}
     </p>
   )
@@ -786,7 +798,7 @@ const HubConversationRow = memo(function HubConversationRow({
             status={avatarHealthStatus}
             isWorking={isActivelyRunning}
             followPointer
-            size="md"
+            size={layout === 'pinned' ? 'xl' : 'md'}
             ringClassName="ring-canvas"
           />
         ) : (
@@ -835,6 +847,9 @@ function RemoteBotMenu({ view, bot }: { view: BotGroupsView; bot: HubBotDirector
         <MoreHorizontal className="size-3.5" />
       </MenuTrigger>
       <MenuContent align="end" className="min-w-44">
+        <MenuItem data-testid={`hub-bot-pin-${bot.route.botId}`} onSelect={() => void pinHubBot(bot)}>
+          <Pin aria-hidden /> {t('Pin')}
+        </MenuItem>
         <HubBotGroupItems view={view} bot={bot} testIdSuffix={bot.route.botId} />
       </MenuContent>
     </Menu>
@@ -1079,7 +1094,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     return view.groupIdOf(bot?.route.accountId === hubScope?.accountId ? bot?.groupId : undefined)
   }, [dmRouteKey, hubBotDirByRouteKey, view, hubScope?.accountId])
 
-  const renderHubConv = (conv: (typeof hubRows)[number], layout: 'expanded' | 'collapsed') => {
+  const renderHubConv = (conv: (typeof hubRows)[number], layout: SidebarRowLayout) => {
     if (!hubScope) return null
     const fullConv = hubScope.conversationsById[conv.conversationId]
     const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
@@ -1249,7 +1264,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           exceptionTone={summary.exceptionTone}
           selected={isSelected}
           testId={`sidebar-remote-bot-${hb.route.botId}`}
-          trailing={shared && groups.length > 1 ? <RemoteBotMenu view={view} bot={hb} /> : undefined}
+          trailing={shared ? <RemoteBotMenu view={view} bot={hb} /> : undefined}
           onClick={() => openRemoteBot(hb)}
         />
       </li>
@@ -1311,7 +1326,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
         group,
         bots: filteredBots.filter((b) => !b.pinned &&
           (b.groupId === group.id || (index === 0 && !groups.some((g) => g.id === b.groupId)))),
-        dms: shared ? hubRows.filter((c) => c.kind === 'dm' && groupOfDm(c) === group.id) : [],
+        dms: shared ? hubRows.filter((c) => c.kind === 'dm' && !c.effectivePinned && groupOfDm(c) === group.id) : [],
         remoteBots: shared ? remoteOnlyHubBots.filter((b) => view.groupIdOf(b.groupId) === group.id) : [],
         localRooms:
           index === 0 && kindFilter !== 'dm'
@@ -1340,7 +1355,9 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
       })),
     [filteredBots, groups, shared, hubRows, groupOfDm, remoteOnlyHubBots, view, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
   )
-  const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
+  // Bots of this account that are not on this device: their pin is the one on the private chat.
+  const pinnedDms = shared ? hubRows.filter((c) => c.kind === 'dm' && c.effectivePinned) : []
+  const pinnedCount = pinnedBots.length + pinnedDms.length + pinnedRooms.length + pinnedPeerRooms.length
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
@@ -1354,6 +1371,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           {pinnedBots.map((bot) => (
             <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
           ))}
+          {pinnedDms.map((conv) => renderHubConv(conv, 'collapsed'))}
           {pinnedRooms.map((room) => (
             <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
           ))}
@@ -1453,7 +1471,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
         <div className="flex min-h-full flex-col gap-2.5 px-0 pt-1.5">
           {/* Grok Bot Pinned Tiles Grid (`sand-pinned-grid`) */}
           {pinnedCount > 0 && (
-            <section aria-label={t('Pinned')} className="px-0.5 pb-1">
+            <section aria-label={t('Pinned')} data-testid="sidebar-pinned" className="px-0.5 pb-1">
               <div
                 className={cn(
                   'grid gap-1.5',
@@ -1473,6 +1491,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                     <BotRow bot={bot} layout="pinned" mappedRouteKey={localToRouteKey.get(bot.id)} />
                   </div>
                 ))}
+                {pinnedDms.map((conv) => renderHubConv(conv, 'pinned'))}
                 {pinnedRooms.map((room) => (
                   <RoomSidebarItem key={`room:${room.id}`} room={room} layout="pinned" />
                 ))}
