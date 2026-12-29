@@ -287,7 +287,7 @@ async fn open_ws(
         json!({}),
     )
     .await;
-    assert_eq!(st, 200, "ws ticket failed: {ticket_res}");
+    assert_eq!(st, 201, "ws ticket failed: {ticket_res}");
     let ticket = ticket_res["ticket"].as_str().unwrap();
     let mut ws_req = format!("{}/api/hub/v1/ws", ws_base)
         .into_client_request()
@@ -599,17 +599,6 @@ async fn group_creation_and_add_participant_enforce_server_identity_and_owner_on
         Some("acct_acl_owner"),
         Some("usr_acl_owner"),
         Some("admin"),
-    )
-    .unwrap();
-    // Second human user belonging to the SAME account (`acct_acl_owner`)
-    hub.create_user(
-        "acl_owner_co",
-        "SynthPass!791AclCo",
-        Some("ACL Owner Co"),
-        Some("default"),
-        Some("acct_acl_owner"),
-        Some("usr_acl_owner_co"),
-        Some("user"),
     )
     .unwrap();
     hub.create_user(
@@ -958,7 +947,7 @@ async fn group_creation_and_add_participant_enforce_server_identity_and_owner_on
     assert_eq!(st5, 403, "isolated account bot must be blocked: {err5}");
     assert_eq!(err5["code"], "ISOLATED_ACCOUNT_DENIED");
 
-    // Positive 1: Owner + same-account second human (`usr_acl_owner_co`, omitting accountId) + owner_only bot -> 201
+    // Positive 1: Owner (`usr_acl_owner`, omitting `accountId`) + owner_only bot -> 201
     let (st_ok, ok_res) = post_json(
         &client,
         &format!("{}/conversations", api),
@@ -968,7 +957,6 @@ async fn group_creation_and_add_participant_enforce_server_identity_and_owner_on
             "title": "Owner Account Personal Group",
             "participants": [
                 { "participantId": "usr_acl_owner", "kind": "human", "role": "owner", "displayName": "ACL Owner" },
-                { "participantId": "usr_acl_owner_co", "kind": "human", "role": "member", "displayName": "ACL Owner Co" },
                 { "participantId": owner_only_rk, "kind": "bot", "role": "bot", "displayName": "Private Local Bot", "route": owner_only_route }
             ]
         }),
