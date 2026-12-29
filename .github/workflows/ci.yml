@@ -610,6 +610,71 @@ jobs:
       - name: Dual-stack Hub parity verification (ephemeral loopback)
         run: node --experimental-strip-types tests/rust-hub-compat/run-rust-parity.mjs --bin-path rust/botark-hub/target/debug/botark-hub
 
+  # QA branch only, never merged. Builds the exact commits under acceptance, not this branch.
+  qa-hub:
+    name: QA Hub binary (cbc52532)
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    env:
+      BOTARK_BUILD_COMMIT: cbc52532
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: cbc52532b5695c714d4d2e3674685dba203e101a
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/botark-hub/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/botark-hub/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - run: cargo build --locked --bin botark-hub
+        working-directory: rust/botark-hub
+      - run: tar -C rust/botark-hub/target/debug -czf qa-hub-cbc52532.tar.gz botark-hub
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qa-hub-cbc52532
+          path: qa-hub-cbc52532.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  qa-desktop:
+    name: QA desktop (${{ matrix.label }})
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: cbc52532, ref: cbc52532b5695c714d4d2e3674685dba203e101a }
+          - { label: 1c070440, ref: 1c070440ef5759b025ce53cc9efd1e8e0649ba20 }
+    runs-on: ubuntu-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      BOTARK_ISOLATED_TRIAL: '1'
+      BOTARK_AUTO_UPDATE_ENABLED: '0'
+      BOTARK_BUILD_COMMIT: ${{ matrix.label }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx electron-vite build
+      - run: npx electron-builder --config electron-builder.config.cjs --linux dir --x64 --publish never
+      - run: tar -C release -czf qa-desktop-${{ matrix.label }}.tar.gz linux-unpacked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qa-desktop-${{ matrix.label }}
+          path: qa-desktop-${{ matrix.label }}.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
   ci-gate:
     name: CI Gate
     needs: [changes, core-verify, web-preview, android, package, rust-hub]
