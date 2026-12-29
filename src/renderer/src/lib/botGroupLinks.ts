@@ -18,10 +18,24 @@ export interface BotGroupLink {
   readonly deleting?: true
 }
 
+/** Edits this device made to shared groups. IDs are local. */
+export interface GroupEdits {
+  readonly movedBots: readonly string[]
+  readonly renamedGroups: readonly string[]
+  readonly reordered: boolean
+}
+
+export const hasGroupEdits = (edits: GroupEdits | undefined) =>
+  Boolean(edits && (edits.movedBots.length || edits.renamedGroups.length || edits.reordered))
+
 export interface BotGroupLinks {
   readonly groups: Readonly<Record<string, BotGroupLink>>
   /** Last agreed order, as Hub IDs. */
   readonly order?: readonly string[]
+  /** Not on the Hub yet. */
+  readonly unsent?: GroupEdits
+  /** Were still unsent when the account changed, so the Hub's values replace them. Shown until dismissed. */
+  readonly lost?: GroupEdits
 }
 
 type Scoped = Record<string, BotGroupLinks>
@@ -80,19 +94,57 @@ export function setAgreedGroupOrder(scopeKey: string, order: readonly string[]):
   writeAll({ ...all, [scopeKey]: { ...(all[scopeKey] ?? EMPTY), order } })
 }
 
-/** Drop agreed names and orders, keeping the identity of every group. The next sync then takes the Hub's values. */
-export function forgetAgreedGroupValues(matches: (scopeKey: string) => boolean): void {
+export function setUnsentGroupEdits(scopeKey: string, edits: GroupEdits): void {
+  const all = readAll()
+  const { unsent, ...rest } = all[scopeKey] ?? EMPTY
+  const next = hasGroupEdits(edits) ? edits : undefined
+  if (JSON.stringify(unsent) !== JSON.stringify(next)) writeAll({ ...all, [scopeKey]: next ? { ...rest, unsent: next } : rest })
+}
+
+/** Lost edits of all accounts except one. */
+export function getLostGroupEditsElsewhere(scopeKey: string | null): GroupEdits | undefined {
+  return Object.entries(readAll()).reduce<GroupEdits | undefined>(
+    (found, [key, { lost }]) => (key === scopeKey ? found : mergeEdits(found, lost)), undefined)
+}
+
+/** The user has seen them, whichever account they were made for. */
+export function dismissLostGroupEdits(): void {
+  const all = readAll()
+  if (!Object.values(all).some((links) => links.lost)) return
+  writeAll(Object.fromEntries(Object.entries(all).map(([key, { lost: _lost, ...rest }]) => [key, rest])))
+}
+
+function mergeEdits(a: GroupEdits | undefined, b: GroupEdits | undefined): GroupEdits | undefined {
+  if (!a || !b) return a ?? b
+  return {
+    movedBots: [...new Set([...a.movedBots, ...b.movedBots])],
+    renamedGroups: [...new Set([...a.renamedGroups, ...b.renamedGroups])],
+    reordered: a.reordered || b.reordered
+  }
+}
+
+/**
+ * Drop agreed names and orders, keeping the identity of every group. The next sync then takes the Hub's values.
+ * Returns the edits that are lost by this.
+ */
+export function forgetAgreedGroupValues(matches: (scopeKey: string) => boolean): GroupEdits | undefined {
   const all = readAll()
   const stale = Object.keys(all).filter((key) => matches(key) &&
-    (all[key]!.order || Object.values(all[key]!.groups).some((link) => link.name !== undefined)))
-  if (!stale.length) return
+    (all[key]!.order || all[key]!.unsent || Object.values(all[key]!.groups).some((link) => link.name !== undefined)))
+  if (!stale.length) return undefined
   const next = { ...all }
+  let dropped: GroupEdits | undefined
   for (const key of stale) {
+    const { unsent, lost: earlier } = all[key]!
+    dropped = mergeEdits(dropped, unsent)
+    const lost = mergeEdits(earlier, unsent)
     next[key] = {
+      ...(lost ? { lost } : {}),
       groups: Object.fromEntries(Object.entries(all[key]!.groups).map(([id, { name: _name, ...link }]) => [id, link]))
     }
   }
   writeAll(next)
+  return dropped
 }
 
 export function clearBotGroupLinks(): void {

@@ -194,6 +194,7 @@ const ALLOWED_AUDIT_ACTIONS: &[&str] = &[
     "prompt_template.deleted",
     "friends.updated",
     "bot_group.updated",
+    "bot_group.deleted",
     "message.deleted",
     "message_reference_resolve",
     "account.policy_updated",

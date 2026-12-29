@@ -226,6 +226,9 @@ it('repeating a creation returns the same group', async () => {
   const input = { name: 'Once', creationKey: 'wire-creation-key-1' }
   const { group } = await web.api.createHubBotGroup(web.auth, input)
   expect((await web.api.createHubBotGroup(web.auth, input)).group.groupId).toBe(group.groupId)
+  // Lets a device that never got the answer find its group again.
+  const { groups } = await web.api.fetchHubBotGroups(web.auth)
+  expect(groups.find((g) => g.creationKey === input.creationKey)?.groupId).toBe(group.groupId)
   await web.api.deleteHubBotGroup(web.auth, group.groupId)
   await expect(web.api.createHubBotGroup(web.auth, input)).rejects.toMatchObject({ status: 410, code: 'BOT_GROUP_DELETED' })
 })
