@@ -57,7 +57,9 @@ Rust Hub **禁止维护第二套独立的运行状态表**。`UnifiedRunView` �
 | `friend_collab` | `EventLogSnapshot.collab_runs`（`FriendCollabRun`）+ `collab_run_internals`（`PersistedCollabRunInternal`） | `run.run_id`（`fcr_<uuidv7>`，直接复用） | 若 `internal.relay_node_id.is_some()` 或 `internal.lease_binding.is_some()` → `'local_node'`；否则 → `'remote_hub'` | `remote_hub` → `'remote_abort'`；`local_node` 且未 claim → `'local_queue_cancel'`；`local_node` 且已 claim → `'local_lease_revoke'` | `{ sourceConversationId, sourceMessageId, collabThreadId, topicKey, turnIndex }` |
 | `connector_run` | `HubEngine.active_runs`（`ActiveRunEntry`）+ `EventLogSnapshot.connector_run_dedup_ledger`（`PersistedConnectorRunDedupEntry`） | `request_id`（沿用原 `requestId`） | 恒为 `'remote_hub'` | 恒为 `'remote_abort'` | `{ sourceConversationId, sourceMessageId, connectorId }` |
 | `local_relay` | `EventLogSnapshot.group_relay_jobs`（`GroupRelayJobRecord`，覆盖 `direct_dm` / `group_chat_relay` / `auto_friend_collab`） | `job.job_id`（沿用原 `jobId`） | 恒为 `'local_node'` | `state` 为 `queued` / `queued_offline`（未 claim）→ `'local_queue_cancel'`；已 claim / `running` / `waiting_approval` / `cancel_pending` → `'local_lease_revoke'` | `{ sourceConversationId, sourceMessageId, jobPurpose }` |
-| `delegation` | `EventLogSnapshot.delegations`（`HubDelegationRecord`，外部/兼容委派记录） | `delegation.delegation_id`（`del_...`） | 若 `locality == "desktop_local_node"` 或 `execution_node_id.is_some()` → `'local_node'`；否则 → `'remote_hub'` | 无活跃句柄且已终态或旧只读委派 → `'read_only_unsupported'`；活跃远端 → `'remote_abort'`；活跃本地 → `'local_lease_revoke'` | `{ sourceConversationId }` |
+| `delegation` | `EventLogSnapshot.delegations`（`HubDelegationRecord`，外部/兼容委派记录，仅含 `created_at_ms` / `updated_at_ms`） | `delegation.delegation_id`（`del_...`） | 若 `locality == "desktop_local_node"` 或 `execution_node_id.is_some()` → `'local_node'`；否则 → `'remote_hub'` | 无活跃句柄且已终态或旧只读委派 → `'read_only_unsupported'`；活跃远端 → `'remote_abort'`；活跃本地 → `'local_lease_revoke'` | `{ sourceConversationId }` |
+
+> **`delegation` 时间戳确定性投影规则（针对 `HubDelegationRecord` 缺失 `startedAtMs`/`completedAtMs`）**：`HubDelegationRecord`（`rust/botark-hub/src/models.rs:1970`）仅持久化 `created_at_ms` 与 `updated_at_ms`，无独立排队阶段时间戳。投影为 `UnifiedRunView` 时固定设定 `startedAtMs = createdAtMs`；若已进入终态（`!isActive`）则 `completedAtMs = updatedAtMs`，否则 `completedAtMs = null`。由此确定性推导出 `queueWaitMs = 0`，终态 `durationMs = max(0, updatedAtMs - createdAtMs)`，活跃态 `durationMs = max(0, nowMs - createdAtMs)`，`idleMs = max(0, nowMs - updatedAtMs)`。
 
 #### 跨数据源去重不变量（禁止双行重复）
 1. **影子 `delegation` 抑制**：若某条 `HubDelegationRecord` 的 `delegation_conversation_id` 对应某条 `FriendCollabThread.backing_conversation_id` 且已存在对应 `FriendCollabRun`，投影 `GET /api/hub/v1/tasks/runs` 时**仅输出规范 `friend_collab` 记录**，抑制重复的 `delegation` 影子行。
@@ -111,12 +113,14 @@ export type UnifiedRunState = UnifiedRunActiveState | UnifiedRunTerminalState
 
 - **`stuckThresholdMs`**：默认 **`120000`**（对齐 `liveRunsModel.ts:121` `FRIEND_COLLAB_STUCK_THRESHOLD_MS` 与 `RHEA-690`），服务端可配置区间 `[30000, 600000]`。
 - **`queueWaitMs`**：
-  - 若 `startedAtMs` 存在（对 `local_relay` 取 `claimedAtMs ?? startedAtMs`）：`max(0, startedAtMs - createdAtMs)`；
-  - 否则若 `completedAtMs` 存在：`max(0, completedAtMs - createdAtMs)`；
-  - 否则：`max(0, nowMs - createdAtMs)`。
+  - 对 `delegation`：因 `HubDelegationRecord` 无独立排队阶段记录，投影固定 `startedAtMs = createdAtMs`（终态 `completedAtMs = updatedAtMs`，活跃态 `completedAtMs = null`），恒得 **`queueWaitMs = 0`**；
+  - 对其余 3 类（`friend_collab` / `connector_run` / `local_relay`）：
+    - 若 `startedAtMs` 存在（对 `local_relay` 取 `claimedAtMs ?? startedAtMs`）：`max(0, startedAtMs - createdAtMs)`；
+    - 否则若 `completedAtMs` 存在：`max(0, completedAtMs - createdAtMs)`；
+    - 否则：`max(0, nowMs - createdAtMs)`。
 - **`durationMs`**：
-  - 若 `completedAtMs` 存在：`max(0, completedAtMs - (startedAtMs ?? createdAtMs))`；
-  - 否则若 `startedAtMs` 存在：`max(0, nowMs - startedAtMs)`；
+  - 若 `completedAtMs` 存在（含终态 `delegation` 投影值 `updatedAtMs`）：`max(0, completedAtMs - (startedAtMs ?? createdAtMs))`；
+  - 否则若 `startedAtMs` 存在（含活跃态 `delegation` 投影值 `createdAtMs`）：`max(0, nowMs - startedAtMs)`；
   - 否则：`0`。
 - **`idleMs`**：`max(0, nowMs - lastActivityAtMs)`，其中 `lastActivityAtMs = updatedAtMs || startedAtMs || createdAtMs`。
 - **`isStuck`**：
@@ -355,8 +359,8 @@ export type AccountQuotaStatus = 'ok' | 'low' | 'rate_limited' | 'unknown'
 | --- | --- | --- | --- |
 | `provider_reported` | 提供商官方额度 API 或受权适配器返回了可核验的官方限额与重置时间 | 展示真实 `limit`、`remaining`、`resetAtMs`、`observedAtMs`、`source: "official_quota_api"`；`quotaStatus` 按真实值判定（`remaining === 0` 或 429 → `rate_limited`；`limit > 0 && remaining / limit <= 0.15` → `low`；其余 → `ok`） | 严禁返回凭据、Cookie 或未脱敏原始响应体 |
 | `header_observed` | `connectors.rs` 在真实上游 HTTP 响应中捕获白名单限流头或 HTTP `429` | 仅解析小写白名单头：`x-ratelimit-limit-requests`, `x-ratelimit-remaining-requests`, `x-ratelimit-reset-requests`, `x-ratelimit-limit-tokens`, `x-ratelimit-remaining-tokens`, `x-ratelimit-reset-tokens`, `x-ratelimit-limit`, `x-ratelimit-remaining`, `x-ratelimit-reset`, `retry-after`；支持 delta 秒/Go 时长（如 `15s`、`1m30s`、`500ms`）、UNIX 时间戳与 HTTP-date 归一化为 `resetAtMs`；记录 `observedAtMs` 与 `source`（`http_ratelimit_headers` / `http_429_retry_after`） | **严禁保存原始响应头 Map**；`authorization`/`set-cookie`/`x-api-key`/`x-goog-api-key` 等非白名单头必须在解析层立即丢弃 |
-| `usage_only` | 上游仅返回请求用量（如 Gemini `usageMetadata`、Qwen/Doubao/Hermes/DS-Bot `usage`）而无任何限流/额度响应头 | 仅展示累计已观测计数 `observedUsage`（`requestCount`, `promptTokens`, `completionTokens`, `totalTokens`, `lastUsageAtMs`），`source: "response_usage_metadata"`、`reasonCode: "USAGE_OBSERVED_LIMIT_UNKNOWN"` | **`limit`、`remaining`、`resetAtMs` 强制为 `null`，`quotaStatus` 强制为 `"unknown"`**；严禁根据已用 token 反推剩余额度 |
-| `unknown` | 平台无公开额度 API 且未观测到任何限流头或用量（或本地/闭源平台 `desktop_local_node`） | **强制返回** `observability: "unknown"`、`quotaStatus: "unknown"`、`source: "none"`、`requestsWindow: null`、`tokensWindow: null`、`resetAtMs: null`、`observedAtMs: null`、`reasonCode: "PROVIDER_QUOTA_NOT_EXPOSED" \| "NO_QUOTA_HEADERS_OBSERVED"` | **严禁估算、硬编码、补默认值、绘制虚假进度条或伪造额度数字** |
+| `usage_only` | 上游仅返回请求用量（如 Gemini `usageMetadata`、Qwen/Doubao/Hermes/DS-Bot `usage`）而无任何限流/额度响应头 | 仅展示累计已观测计数 `observedUsage`（`requestCount`, `promptTokens`, `completionTokens`, `totalTokens`, `lastUsageAtMs`），`source: "response_usage_metadata"`、`reasonCode: "USAGE_OBSERVED_LIMIT_UNKNOWN"`；**序列化固定输出窗口占位对象 `requestsWindow: { limit: null, remaining: null, resetAtMs: null }` 与 `tokensWindow: { limit: null, remaining: null, resetAtMs: null }`**（与 `unknown` 的顶层 `null` 明确区分） | **`limit`、`remaining`、`resetAtMs` 强制为 `null`，`quotaStatus` 强制为 `"unknown"`**；严禁根据已用 token 反推剩余额度 |
+| `unknown` | 平台无公开额度 API 且未观测到任何限流头或用量（或本地/闭源平台 `desktop_local_node`） | **强制返回** `observability: "unknown"`、`quotaStatus: "unknown"`、`source: "none"`、**顶层 `requestsWindow: null`、`tokensWindow: null`**、`resetAtMs: null`、`observedAtMs: null`、`reasonCode: "PROVIDER_QUOTA_NOT_EXPOSED" \| "NO_QUOTA_HEADERS_OBSERVED"` | **严禁估算、硬编码、补默认值、绘制虚假进度条或伪造额度数字** |
 
 #### 2.1.3 14 平台真实可观测基线（对齐 `connectors.rs` 目录 L321–776）
 
@@ -406,6 +410,12 @@ export interface AccountQuotaSnapshot {
     | 'NO_QUOTA_HEADERS_OBSERVED'
     | 'USAGE_OBSERVED_LIMIT_UNKNOWN'
     | 'RATE_LIMITED_429'
+  /**
+   * 窗口结构序列化契约（与黄金测试向量 1:1 严格对齐）：
+   * - `provider_reported` / `header_observed`：有对应窗口观测值时输出对象（未知子项为 `null`），未观测到的窗口可为 `null`；
+   * - `usage_only`：固定输出 `{ limit: null, remaining: null, resetAtMs: null }`（显式标明已观测用量但窗口上限未知）；
+   * - `unknown`：固定输出 `null`（表示无任何额度或用量观测）。
+   */
   requestsWindow: QuotaWindowMetric | null
   tokensWindow: QuotaWindowMetric | null
   resetAtMs: number | null
@@ -453,7 +463,8 @@ export interface AuthorizedRoutingPool {
 3. **防限流规避声明**：授权池仅用于用户在已获授权的自有/团队工作区账号之间进行显式受控选择，**禁止**隐式自动轮换未授权账号，**禁止**为规避平台限流而绕过用户授权或隔离边界。
 4. **全员受限 `429` 契约**：
    - 当所有已授权候选账号均处于 `rate_limited`（`resetAtMs == null || resetAtMs > nowMs`）时，必须返回 **`HTTP 429`** + 错误码 **`ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED`**；
-   - `details.earliestResetAtMs` 取所有受限已授权候选账号中已知 `resetAtMs` 的最小值（若全部未知则为 `null`），同时返回 `details.resetObservability: "known" | "unknown"`；当 `earliestResetAtMs` 已知时，通过 `HubError::into_response`（`error.rs:153`）自动附带合法 `Retry-After` 秒数响应头。
+   - `details.earliestResetAtMs` 取所有受限已授权候选账号中已知 `resetAtMs` 的最小值（若全部未知则为 `null`），同时返回 `details.resetObservability: "known" | "unknown"`；
+   - **与 `rust/botark-hub/src/error.rs:153-163` 无缝对齐**：当 `earliestResetAtMs` 已知（非 `null`）时，`details` **必须同时提供 `retryAfterMs = max(1, earliestResetAtMs - nowMs)`**，确保 `HubError::into_response` 直接读取 `details.retryAfterMs` 自动计算并下发精确的 HTTP `Retry-After` 秒数响应头（`((retryAfterMs.max(1) + 999) / 1000).max(1)`）；当 `earliestResetAtMs` 为 `null` 时省略 `retryAfterMs`（`resetObservability: "unknown"`）。
 5. **`unknown` 额度下的确定性选号**：当 `strategy === "highest_known_remaining"` 且所有可用候选账号的 `observability` 均为 `usage_only` 或 `unknown` 时，禁止编造比较分数，必须确定性回退至 `explicit_priority` 顺序并返回 `selectionReason: "explicit_priority_unknown_quota"`。
 
 #### 2.2.3 额度与授权调度 HTTP 端点清单
@@ -464,7 +475,7 @@ export interface AuthorizedRoutingPool {
 | `GET /api/hub/v1/accounts/quotas/pools` | `Bearer` (`sync:read`) + 活跃设备校验 | Query: `providerId?` | `200 OK`: `{ ok: true, pools: AuthorizedRoutingPool[] }` | `401 UNAUTHORIZED`、`403 DEVICE_REVOKED` |
 | `PUT /api/hub/v1/accounts/quotas/pools/{poolId}` | `Bearer` (`sync:write`) + 活跃设备校验 + HTTP 防重放 | Body: `{ providerId, name, strategy, allowFallbackAcrossMembers, memberAccountIds, memberConnectorIds, enabled?, expectedRevision? }` | `200 OK` / `201 Created`: `{ ok: true, pool: AuthorizedRoutingPool }` | `400 INVALID_INPUT`、`403 ISOLATED_ACCOUNT_DENIED`、`403 UNAUTHORIZED_ACCOUNT_IN_POOL`、`403 SECRET_REJECTED`、`409 CONFIG_VERSION_CONFLICT`；写入 `quota.pool_updated` / `quota.routing_denied` 审计 |
 | `DELETE /api/hub/v1/accounts/quotas/pools/{poolId}` | `Bearer` (`sync:write`) + 活跃设备校验 + HTTP 防重放 | Path: `poolId` | `200 OK`: `{ ok: true, deleted: true, poolId }` | `403 FORBIDDEN`、`404 NOT_FOUND`；写入 `quota.pool_updated` 审计 |
-| `POST /api/hub/v1/accounts/quotas/routing-preview` | `Bearer` (`sync:read`) + 活跃设备校验 | Body: `{ providerId, preferredAccountId?, preferredConnectorId?, poolId?, conversationId?, isolatedRun? }` | `200 OK`: `{ ok: true, selectedAccountId, selectedConnectorId, selectedRouteKey, observability, quotaStatus, selectionReason, isolatedAccountEnforced, historyMigrated: false, credentialsShared: false, excludedConnectors: string[], candidatesEvaluated: Array<{ accountId, connectorId, observability, quotaStatus, resetAtMs, eligible, excludedReason? }> }` | 全受限 → `429 ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED`（附 `earliestResetAtMs` + `resetObservability` + `Retry-After`）；越权/隔离违规 → `403 ISOLATED_ACCOUNT_DENIED` / `403 UNAUTHORIZED_ACCOUNT_IN_POOL`；每次调用必写 `quota.routing_previewed` 或 `quota.routing_denied` 审计 |
+| `POST /api/hub/v1/accounts/quotas/routing-preview` | `Bearer` (`sync:read`) + 活跃设备校验 | Body: `{ providerId, preferredAccountId?, preferredConnectorId?, poolId?, conversationId?, isolatedRun? }` | `200 OK`: `{ ok: true, selectedAccountId, selectedConnectorId, selectedRouteKey, observability, quotaStatus, selectionReason, isolatedAccountEnforced, historyMigrated: false, credentialsShared: false, excludedConnectors: string[], candidatesEvaluated: Array<{ accountId, connectorId, observability, quotaStatus, resetAtMs, eligible, excludedReason? }> }` | 全受限 → `429 ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED`（`details` 含 `earliestResetAtMs` + `resetObservability`；当 `earliestResetAtMs` 已知时同步提供 `retryAfterMs = max(1, earliestResetAtMs - nowMs)` 供 `error.rs:153-163` 生成 `Retry-After` 头）；越权/隔离违规 → `403 ISOLATED_ACCOUNT_DENIED` / `403 UNAUTHORIZED_ACCOUNT_IN_POOL`；每次调用必写 `quota.routing_previewed` 或 `quota.routing_denied` 审计 |
 
 ---
 

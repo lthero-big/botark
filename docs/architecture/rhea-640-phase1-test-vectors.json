@@ -58,8 +58,9 @@
         600000
       ],
       "nodeHeartbeatTimeoutMs": 90000,
-      "queueWaitMsFormula": "startedAtMs != null ? max(0, startedAtMs - createdAtMs) : (completedAtMs != null ? max(0, completedAtMs - createdAtMs) : max(0, nowMs - createdAtMs))",
+      "queueWaitMsFormula": "for delegation: always 0 (startedAtMs = createdAtMs); otherwise startedAtMs != null ? max(0, startedAtMs - createdAtMs) : (completedAtMs != null ? max(0, completedAtMs - createdAtMs) : max(0, nowMs - createdAtMs))",
       "durationMsFormula": "completedAtMs != null ? max(0, completedAtMs - (startedAtMs ?? createdAtMs)) : (startedAtMs != null ? max(0, nowMs - startedAtMs) : 0)",
+      "delegationTimingProjection": "HubDelegationRecord only persists createdAtMs and updatedAtMs; projection deterministically sets startedAtMs = createdAtMs and (when terminal) completedAtMs = updatedAtMs (else null), yielding queueWaitMs = 0 and durationMs = max(0, (completedAtMs ?? nowMs) - createdAtMs)",
       "idleMsFormula": "max(0, nowMs - (updatedAtMs || startedAtMs || createdAtMs))",
       "isStuckFormula": "isActive && state != 'waiting_approval' && state != 'queued_offline' && idleMs >= stuckThresholdMs"
     }
@@ -458,8 +459,60 @@
         "sourceContextRef": {
           "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004"
         },
+        "startedAtMs": 1767000010000,
+        "completedAtMs": 1767000018000,
         "queueWaitMs": 0,
         "durationMs": 8000,
+        "idleMs": 72000,
+        "stuckThresholdMs": 120000,
+        "isStuck": false,
+        "retryable": false,
+        "cancelScope": "read_only_unsupported",
+        "forbiddenKeysAbsent": [
+          "instruction",
+          "replyText"
+        ]
+      }
+    },
+    {
+      "id": "proj_delegation_active_remote",
+      "description": "Projects active remote HubDelegationRecord with cancelScope=remote_abort and deterministic startedAtMs=createdAtMs, completedAtMs=null, queueWaitMs=0",
+      "nowMs": 1767000090000,
+      "sourceKind": "delegation",
+      "sourceRecord": {
+        "delegationId": "del_0195a000-0000-7000-8000-000000000402",
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004",
+        "delegationConversationId": "conv_0195a000-0000-7000-8000-000000000096",
+        "callerAccountId": "acct-owner",
+        "callerActorId": "user-alice",
+        "targetRouteKey": "hub-18852-synth::doubao::acct-owner::doubao-1",
+        "targetDisplayName": "Doubao Analyst",
+        "targetProviderId": "doubao",
+        "locality": "hub_cloud_connector",
+        "executionNodeId": null,
+        "instruction": "SENSITIVE_ACTIVE_DELEGATION_INSTRUCTION",
+        "status": "running",
+        "replyText": null,
+        "createdAtMs": 1767000010000,
+        "updatedAtMs": 1767000040000
+      },
+      "expected": {
+        "runId": "del_0195a000-0000-7000-8000-000000000402",
+        "runKind": "delegation",
+        "executionTarget": "remote_hub",
+        "state": "running",
+        "rawState": "running",
+        "isActive": true,
+        "sourceContextRef": {
+          "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004"
+        },
+        "startedAtMs": 1767000010000,
+        "completedAtMs": null,
+        "queueWaitMs": 0,
+        "durationMs": 80000,
+        "idleMs": 50000,
         "stuckThresholdMs": 120000,
         "isStuck": false,
         "retryable": false,
@@ -1063,6 +1116,7 @@
       "targetRun": {
         "runId": "rjob_0195a000-0000-7000-8000-000000000309",
         "runKind": "local_relay",
+        "targetRouteKey": "hub-18852-synth::grok::acct-owner::local-grok-1",
         "executionTarget": "local_node",
         "nodeOnline": false,
         "state": "running"
@@ -1335,6 +1389,7 @@
         "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
         "earliestResetAtMs": 1767000160000,
         "resetObservability": "known",
+        "retryAfterMs": 60000,
         "retryAfterSeconds": 60,
         "isolatedAccountEnforced": true,
         "rejectedCrossAccountFallback": true,
@@ -1476,6 +1531,8 @@
         "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
         "earliestResetAtMs": 1767000145000,
         "resetObservability": "known",
+        "retryAfterMs": 45000,
+        "retryAfterSeconds": 45,
         "excludedConnectors": [
           "conn_gem_partner"
         ]
@@ -1517,6 +1574,7 @@
         "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
         "earliestResetAtMs": 1767000130000,
         "resetObservability": "known",
+        "retryAfterMs": 30000,
         "retryAfterSeconds": 30
       }
     },
