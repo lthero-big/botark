@@ -309,5 +309,29 @@ class UiTextTest {
         assertTrue(en("服务器配置已在其他设备更新（当前为「Grok Pro」），已刷新最新状态，请确认后再保存。").contains("Grok Pro"))
         assertTrue(ja("服务器配置已在其他设备更新（当前为「Grok Pro」），已刷新最新状态，请确认后再保存。").contains("Grok Pro"))
         assertTrue(ko("服务器配置已在其他设备更新（当前为「Grok Pro」），已刷新最新状态，请确认后再保存。").contains("Grok Pro"))
+
+        // Android M3 pin sync strings
+        val m3Samples = listOf(
+            "取消置顶",
+            "已置顶",
+            "已取消置顶",
+            "更多操作",
+            "未同步：请检查连接后重试。",
+            "未同步：安全连接失败，请核对服务器地址与证书。",
+            "未同步：权限不足，请核对账号与写入权限。",
+            "未同步：未找到目标 Bot 或会话，请刷新列表后重试。",
+            "未同步：该 Bot 已禁用或授权已撤销。",
+            "未同步：置顶未能生效，请稍后重试。",
+            "未同步：取消置顶未能生效，请稍后重试。"
+        )
+        for (zh in m3Samples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
     }
 }

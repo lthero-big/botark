@@ -25,6 +25,7 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
   let lastHeaders: http.IncomingHttpHeaders = {}
   let lastRawHeaders: string[] = []
   let encryptionAvailable = true
+  let dropConnections = false
 
   beforeAll(async () => {
     dir = mkdtempSync(join(tmpdir(), 'botark-proxy-test-'))
@@ -37,6 +38,10 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
     symlinkSync(join(outsideRoot, 'private.key'), join(authorizedRoot, 'leak.key'))
 
     server = http.createServer((req, res) => {
+      if (dropConnections) {
+        req.socket.destroy()
+        return
+      }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1')
       lastAuthHeader = typeof req.headers['authorization'] === 'string' ? req.headers['authorization'] : undefined
       lastHeaders = req.headers
@@ -403,6 +408,16 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
       expect(wsTicketRes.wsOrigin).toMatch(/^ws:\/\/127\.0\.0\.1:/)
     }
     expect(JSON.stringify(wsTicketRes)).not.toContain('raw-secret-access-token-2')
+
+    // 4b. A Hub that drops the connection reports no HTTP status and costs no stored session
+    const ref = { hubId: 'hub-rust-18852', accountId: 'acc-work' }
+    dropConnections = true
+    for (const lost of [await proxy.refreshSession(ref), await proxy.issueWsTicket(ref)]) {
+      expect(lost).toMatchObject({ ok: false, statusCode: undefined, errorCode: 'network_error' })
+    }
+    dropConnections = false
+    expect((await store.getSessionStatus(ref)).hasSession).toBe(true)
+    expect((await proxy.issueWsTicket(ref)).ok).toBe(true)
 
     // 5. Hub/account switch immediately aborts in-flight proxy requests
     const hangingPromise = proxy.executeProxyRequest({
