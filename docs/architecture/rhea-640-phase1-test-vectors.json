@@ -1,0 +1,1933 @@
+{
+  "schemaVersion": "rhea-640-phase1-test-vectors/v1",
+  "contractId": "rhea-640-phase1-task-center-and-quota/v1",
+  "architectureMode": "rust_first",
+  "contractDoc": "docs/architecture/rhea-640-phase1-task-center-and-quota-contract.md",
+  "baselineCommit": "70c8d66b05a18f75bef55b46d5874878a8d38d8f",
+  "parentIssue": "RHEA-640",
+  "generatedFor": [
+    "RHEA-822",
+    "RHEA-823",
+    "RHEA-824"
+  ],
+  "privacyAttestation": "100% synthetic tenants, accounts, connectors, nodes, tokens, and payloads. Zero real user credentials, keys, cookies, or chat logs.",
+  "canonicalAlgorithms": {
+    "taskControlIdempotencyKey": {
+      "domainTag": "botark.task_ctrl.v1",
+      "serialization": "RFC 8259 compact JSON string array of length 7, UTF-8 encoded, trimmed components, no whitespace between tokens",
+      "fieldOrder": [
+        "domainTag",
+        "tenantId",
+        "accountId",
+        "actorId",
+        "action",
+        "runId",
+        "idempotencyKey"
+      ],
+      "hash": "SHA-256 lowercase 64-char hex"
+    },
+    "taskControlPayloadHash": {
+      "domainTag": "botark.task_ctrl_payload.v1",
+      "serialization": "RFC 8259 compact JSON string array of length 5, UTF-8 encoded, trimmed components",
+      "fieldOrder": [
+        "domainTag",
+        "action",
+        "runId",
+        "normalizedReasonOrEmpty",
+        "normalizedTopicKeyOrEmpty"
+      ],
+      "hash": "SHA-256 lowercase 64-char hex"
+    },
+    "quotaScopeKey": {
+      "domainTag": "botark.quota_scope.v1",
+      "serialization": "RFC 8259 compact JSON string array of length 6, UTF-8 encoded, trimmed components",
+      "fieldOrder": [
+        "domainTag",
+        "tenantId",
+        "hubId",
+        "providerId",
+        "accountId",
+        "connectorId"
+      ],
+      "hash": "SHA-256 lowercase 64-char hex"
+    },
+    "timingAndStuck": {
+      "defaultStuckThresholdMs": 120000,
+      "allowedStuckThresholdRangeMs": [
+        30000,
+        600000
+      ],
+      "nodeHeartbeatTimeoutMs": 90000,
+      "queueWaitMsFormula": "for delegation: always 0 (startedAtMs = createdAtMs); otherwise startedAtMs != null ? max(0, startedAtMs - createdAtMs) : (completedAtMs != null ? max(0, completedAtMs - createdAtMs) : max(0, nowMs - createdAtMs))",
+      "durationMsFormula": "completedAtMs != null ? max(0, completedAtMs - (startedAtMs ?? createdAtMs)) : (startedAtMs != null ? max(0, nowMs - startedAtMs) : 0)",
+      "delegationTimingProjection": "HubDelegationRecord only persists createdAtMs and updatedAtMs; projection deterministically sets startedAtMs = createdAtMs and (when terminal) completedAtMs = updatedAtMs (else null), yielding queueWaitMs = 0 and durationMs = max(0, (completedAtMs ?? nowMs) - createdAtMs)",
+      "idleMsFormula": "max(0, nowMs - (updatedAtMs || startedAtMs || createdAtMs))",
+      "isStuckFormula": "isActive && state != 'waiting_approval' && state != 'queued_offline' && idleMs >= stuckThresholdMs"
+    }
+  },
+  "canonicalKeyVectors": {
+    "taskControlIdempotencyKeys": [
+      {
+        "id": "ctrl_key_cancel_base",
+        "input": {
+          "tenantId": "tenant-synth",
+          "accountId": "acct-owner",
+          "actorId": "user-alice",
+          "action": "cancel",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "idempotencyKey": "idem-cancel-001"
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl.v1\",\"tenant-synth\",\"acct-owner\",\"user-alice\",\"cancel\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"idem-cancel-001\"]",
+        "expectedSha256": "48fbc9a7ff4939984ef6c56f16a87a1f2f1c6815b9191348a0f60fddf96b4471"
+      },
+      {
+        "id": "ctrl_key_cancel_trimmed_equals_base",
+        "input": {
+          "tenantId": " tenant-synth ",
+          "accountId": " acct-owner ",
+          "actorId": "user-alice",
+          "action": "cancel",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "idempotencyKey": "  idem-cancel-001  "
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl.v1\",\"tenant-synth\",\"acct-owner\",\"user-alice\",\"cancel\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"idem-cancel-001\"]",
+        "expectedSha256": "48fbc9a7ff4939984ef6c56f16a87a1f2f1c6815b9191348a0f60fddf96b4471"
+      },
+      {
+        "id": "ctrl_key_retry_distinct_action",
+        "input": {
+          "tenantId": "tenant-synth",
+          "accountId": "acct-owner",
+          "actorId": "user-alice",
+          "action": "retry",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "idempotencyKey": "idem-retry-001"
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl.v1\",\"tenant-synth\",\"acct-owner\",\"user-alice\",\"retry\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"idem-retry-001\"]",
+        "expectedSha256": "a158f3c1eb86808676c12eaa29a5bc6e3a673d8362e93c2d43cd829305fbd961"
+      },
+      {
+        "id": "ctrl_key_cancel_other_account_isolated",
+        "input": {
+          "tenantId": "tenant-synth",
+          "accountId": "acct-partner",
+          "actorId": "user-bob",
+          "action": "cancel",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "idempotencyKey": "idem-cancel-001"
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl.v1\",\"tenant-synth\",\"acct-partner\",\"user-bob\",\"cancel\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"idem-cancel-001\"]",
+        "expectedSha256": "d61cb6a7edc5066124723611db4777e3243cfd54dbe6aa33dd082173f3520e3f"
+      }
+    ],
+    "taskControlPayloadHashes": [
+      {
+        "id": "payload_cancel_user_requested",
+        "input": {
+          "action": "cancel",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "reason": "user_requested",
+          "topicKey": ""
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl_payload.v1\",\"cancel\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"user_requested\",\"\"]",
+        "expectedSha256": "e35ccdf6fa2bd502a576c955b8688764267f9f07508528051ed61ef7f90bc793"
+      },
+      {
+        "id": "payload_cancel_stuck_timeout_conflict",
+        "input": {
+          "action": "cancel",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "reason": "stuck_timeout",
+          "topicKey": ""
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl_payload.v1\",\"cancel\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"stuck_timeout\",\"\"]",
+        "expectedSha256": "7444527dded57e1f468622426b8c7c865e8541175ebd46ab919a3b7499360e3e"
+      },
+      {
+        "id": "payload_retry_default_topic",
+        "input": {
+          "action": "retry",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "reason": "",
+          "topicKey": "default"
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl_payload.v1\",\"retry\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"\",\"default\"]",
+        "expectedSha256": "17d4590cbb5c1ca3d3412de36af50be8df91384623a4729ec8ad56621969e9b1"
+      },
+      {
+        "id": "payload_retry_alt_topic_conflict",
+        "input": {
+          "action": "retry",
+          "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+          "reason": "",
+          "topicKey": "topic_alt-02"
+        },
+        "canonicalPreimage": "[\"botark.task_ctrl_payload.v1\",\"retry\",\"fcr_0195a000-0000-7000-8000-000000000101\",\"\",\"topic_alt-02\"]",
+        "expectedSha256": "3d5585eca86b71d2cc7ca436e74c1e7087142ec08c0ce64781ece02eabbdc03b"
+      }
+    ],
+    "quotaScopeKeys": [
+      {
+        "id": "quota_scope_gemini_owner",
+        "input": {
+          "tenantId": "tenant-synth",
+          "hubId": "hub-18852-synth",
+          "providerId": "gemini",
+          "accountId": "acct-owner",
+          "connectorId": "conn_gem_primary"
+        },
+        "canonicalPreimage": "[\"botark.quota_scope.v1\",\"tenant-synth\",\"hub-18852-synth\",\"gemini\",\"acct-owner\",\"conn_gem_primary\"]",
+        "expectedSha256": "6a3d8ae90ae335fbee8ed1b161883a9e555742e8537c02c57e6852c4f4888716"
+      },
+      {
+        "id": "quota_scope_gemini_partner",
+        "input": {
+          "tenantId": "tenant-synth",
+          "hubId": "hub-18852-synth",
+          "providerId": "gemini",
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner"
+        },
+        "canonicalPreimage": "[\"botark.quota_scope.v1\",\"tenant-synth\",\"hub-18852-synth\",\"gemini\",\"acct-partner\",\"conn_gem_partner\"]",
+        "expectedSha256": "0d3599fe7b8b580a45d67702c17ae20b9bac07f158efba2c6b01a6ab093db608"
+      },
+      {
+        "id": "quota_scope_qwen_owner",
+        "input": {
+          "tenantId": "tenant-synth",
+          "hubId": "hub-18852-synth",
+          "providerId": "qwen",
+          "accountId": "acct-owner",
+          "connectorId": "conn_qwen_main"
+        },
+        "canonicalPreimage": "[\"botark.quota_scope.v1\",\"tenant-synth\",\"hub-18852-synth\",\"qwen\",\"acct-owner\",\"conn_qwen_main\"]",
+        "expectedSha256": "936e901786656031fa6facca13905ff797c1060cc8f21e30c66befdc0bccb82e"
+      },
+      {
+        "id": "quota_scope_gemini_web_owner",
+        "input": {
+          "tenantId": "tenant-synth",
+          "hubId": "hub-18852-synth",
+          "providerId": "gemini-web",
+          "accountId": "acct-owner",
+          "connectorId": "local_gemini_web_1"
+        },
+        "canonicalPreimage": "[\"botark.quota_scope.v1\",\"tenant-synth\",\"hub-18852-synth\",\"gemini-web\",\"acct-owner\",\"local_gemini_web_1\"]",
+        "expectedSha256": "2210d591374693d833cdcff6dd695582ee83cb8b78b8b84d377cf43df3d545f7"
+      }
+    ]
+  },
+  "unifiedRunProjectionVectors": [
+    {
+      "id": "proj_friend_collab_remote_active",
+      "description": "Projects RHEA-680 FriendCollabRun (cloud T1 target) into UnifiedRunView preserving runId, correlationId, retryOfRunId, 12-state FSM, and sourceContextRef",
+      "nowMs": 1767000045000,
+      "sourceKind": "friend_collab",
+      "sourceRecord": {
+        "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "collabThreadId": "cth_0195a000-0000-7000-8000-000000000011",
+        "correlationId": "corr_0195a000-0000-7000-8000-000000000021",
+        "retryOfRunId": "fcr_0195a000-0000-7000-8000-000000000100",
+        "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000001",
+        "sourceMessageId": "msg_0195a000-0000-7000-8000-000000000031",
+        "topicKey": "default",
+        "turnIndex": 2,
+        "initiatedByActorId": "user-alice",
+        "callerRoute": {
+          "hubId": "hub-18852-synth",
+          "providerId": "gemini",
+          "accountId": "acct-owner",
+          "botId": "gemini-main"
+        },
+        "targetRoute": {
+          "hubId": "hub-18852-synth",
+          "providerId": "qwen",
+          "accountId": "acct-owner",
+          "botId": "qwen-reviewer"
+        },
+        "state": "waiting_reply",
+        "stageLabel": "等待回复",
+        "retryable": false,
+        "coreQuestion": "PRIVATE_QUESTION_MUST_NOT_LEAK_TO_SUMMARY",
+        "contextAudit": {
+          "estimatedTokens": 640,
+          "transmittedBytes": 2140
+        },
+        "createdAtMs": 1767000000000,
+        "startedAtMs": 1767000005000,
+        "updatedAtMs": 1767000015000,
+        "completedAtMs": null,
+        "internalMeta": {
+          "relayNodeId": null,
+          "leaseBinding": null,
+          "cancelRequested": false
+        }
+      },
+      "expected": {
+        "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+        "runKind": "friend_collab",
+        "executionTarget": "remote_hub",
+        "state": "waiting_reply",
+        "rawState": "waiting_reply",
+        "isActive": true,
+        "correlationId": "corr_0195a000-0000-7000-8000-000000000021",
+        "retryOfRunId": "fcr_0195a000-0000-7000-8000-000000000100",
+        "sourceContextRef": {
+          "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000001",
+          "sourceMessageId": "msg_0195a000-0000-7000-8000-000000000031",
+          "collabThreadId": "cth_0195a000-0000-7000-8000-000000000011",
+          "topicKey": "default",
+          "turnIndex": 2
+        },
+        "queueWaitMs": 5000,
+        "durationMs": 40000,
+        "idleMs": 30000,
+        "stuckThresholdMs": 120000,
+        "isStuck": false,
+        "retryable": false,
+        "cancelScope": "remote_abort",
+        "usageSummary": {
+          "totalTokens": 640,
+          "elapsedMs": 40000,
+          "providerId": "qwen",
+          "source": "estimated_context_audit"
+        },
+        "forbiddenKeysAbsent": [
+          "coreQuestion",
+          "replySummary",
+          "rawResponse"
+        ]
+      }
+    },
+    {
+      "id": "proj_connector_run_completed_with_usage",
+      "description": "Projects standard 1:1 / group POST /api/hub/v1/connector-runs ledger entry with real token usage and zero text leakage",
+      "nowMs": 1767000060000,
+      "sourceKind": "connector_run",
+      "sourceRecord": {
+        "requestId": "crun_0195a000-0000-7000-8000-000000000201",
+        "tenantId": "tenant-synth",
+        "accountId": "acct-owner",
+        "actorId": "user-alice",
+        "conversationId": "conv_0195a000-0000-7000-8000-000000000002",
+        "sourceMessageId": "msg_0195a000-0000-7000-8000-000000000032",
+        "callerRouteKey": "hub-18852-synth::gemini::acct-owner::gemini-main",
+        "connectorId": "conn_gem_primary",
+        "providerId": "gemini",
+        "model": "gemini-2.5-pro",
+        "state": "completed",
+        "attemptCount": 1,
+        "retryable": false,
+        "finalText": "SENSITIVE_REPLY_BODY_MUST_NOT_APPEAR_IN_UNIFIED_RUN_VIEW",
+        "usage": {
+          "promptTokenCount": 320,
+          "candidatesTokenCount": 180,
+          "totalTokenCount": 500
+        },
+        "createdAtMs": 1767000010000,
+        "startedAtMs": 1767000010200,
+        "updatedAtMs": 1767000013700,
+        "completedAtMs": 1767000013700
+      },
+      "expected": {
+        "runId": "crun_0195a000-0000-7000-8000-000000000201",
+        "runKind": "connector_run",
+        "executionTarget": "remote_hub",
+        "state": "completed",
+        "rawState": "completed",
+        "isActive": false,
+        "sourceContextRef": {
+          "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000002",
+          "sourceMessageId": "msg_0195a000-0000-7000-8000-000000000032",
+          "connectorId": "conn_gem_primary"
+        },
+        "queueWaitMs": 200,
+        "durationMs": 3500,
+        "idleMs": 46300,
+        "stuckThresholdMs": 120000,
+        "isStuck": false,
+        "retryable": false,
+        "cancelScope": "remote_abort",
+        "usageSummary": {
+          "promptTokens": 320,
+          "completionTokens": 180,
+          "totalTokens": 500,
+          "elapsedMs": 3500,
+          "providerId": "gemini",
+          "model": "gemini-2.5-pro",
+          "source": "provider_usage"
+        },
+        "forbiddenKeysAbsent": [
+          "finalText",
+          "responsePayload",
+          "prompt"
+        ]
+      }
+    },
+    {
+      "id": "proj_local_relay_direct_dm_claimed",
+      "description": "Projects GroupRelayJobRecord (direct_dm local node lease) into UnifiedRunView with executionTarget=local_node and cancelScope=local_lease_revoke",
+      "nowMs": 1767000050000,
+      "sourceKind": "local_relay",
+      "sourceRecord": {
+        "jobId": "rjob_0195a000-0000-7000-8000-000000000301",
+        "tenantId": "tenant-synth",
+        "conversationId": "conv_0195a000-0000-7000-8000-000000000003",
+        "jobPurpose": "direct_dm",
+        "sourceMessageId": "msg_0195a000-0000-7000-8000-000000000033",
+        "sourceActorId": "user-alice",
+        "sourceAccountId": "acct-owner",
+        "targetRouteKey": "hub-18852-synth::grok::acct-owner::local-grok-1",
+        "targetDisplayName": "Grok Local",
+        "executionNodeId": "node_mac_studio_01",
+        "nodeDisplayName": "Mac Studio",
+        "state": "running",
+        "leaseId": "lease_0195a000-0000-7000-8000-000000000399",
+        "claimedAtMs": 1767000022000,
+        "acceptedAtMs": 1767000023000,
+        "prompt": "SENSITIVE_LOCAL_PROMPT_MUST_NOT_LEAK",
+        "createdAtMs": 1767000020000,
+        "updatedAtMs": 1767000040000,
+        "completedAtMs": null
+      },
+      "expected": {
+        "runId": "rjob_0195a000-0000-7000-8000-000000000301",
+        "runKind": "local_relay",
+        "executionTarget": "local_node",
+        "executionNodeId": "node_mac_studio_01",
+        "state": "running",
+        "rawState": "running",
+        "isActive": true,
+        "sourceContextRef": {
+          "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000003",
+          "sourceMessageId": "msg_0195a000-0000-7000-8000-000000000033",
+          "jobPurpose": "direct_dm"
+        },
+        "queueWaitMs": 2000,
+        "durationMs": 28000,
+        "idleMs": 10000,
+        "stuckThresholdMs": 120000,
+        "isStuck": false,
+        "retryable": false,
+        "cancelScope": "local_lease_revoke",
+        "usageSummary": {
+          "elapsedMs": 28000,
+          "providerId": "grok",
+          "source": "local_timing_only"
+        },
+        "forbiddenKeysAbsent": [
+          "prompt",
+          "authorizedExcerpts",
+          "systemPrefix",
+          "providerSessionId"
+        ]
+      }
+    },
+    {
+      "id": "proj_delegation_legacy_compat",
+      "description": "Projects standalone HubDelegationRecord (not already represented by a FriendCollabRun) into UnifiedRunView with runKind=delegation",
+      "nowMs": 1767000090000,
+      "sourceKind": "delegation",
+      "sourceRecord": {
+        "delegationId": "del_0195a000-0000-7000-8000-000000000401",
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004",
+        "delegationConversationId": "conv_0195a000-0000-7000-8000-000000000094",
+        "callerAccountId": "acct-owner",
+        "callerActorId": "user-alice",
+        "targetRouteKey": "hub-18852-synth::doubao::acct-owner::doubao-1",
+        "targetDisplayName": "Doubao Analyst",
+        "targetProviderId": "doubao",
+        "locality": "hub_cloud_connector",
+        "executionNodeId": null,
+        "instruction": "SENSITIVE_DELEGATION_INSTRUCTION",
+        "status": "completed",
+        "replyText": "SENSITIVE_DELEGATION_REPLY",
+        "createdAtMs": 1767000010000,
+        "updatedAtMs": 1767000018000
+      },
+      "expected": {
+        "runId": "del_0195a000-0000-7000-8000-000000000401",
+        "runKind": "delegation",
+        "executionTarget": "remote_hub",
+        "state": "completed",
+        "rawState": "completed",
+        "isActive": false,
+        "sourceContextRef": {
+          "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004"
+        },
+        "startedAtMs": 1767000010000,
+        "completedAtMs": 1767000018000,
+        "queueWaitMs": 0,
+        "durationMs": 8000,
+        "idleMs": 72000,
+        "stuckThresholdMs": 120000,
+        "isStuck": false,
+        "retryable": false,
+        "cancelScope": "read_only_unsupported",
+        "forbiddenKeysAbsent": [
+          "instruction",
+          "replyText"
+        ]
+      }
+    },
+    {
+      "id": "proj_delegation_active_remote",
+      "description": "Projects active remote HubDelegationRecord with cancelScope=remote_abort and deterministic startedAtMs=createdAtMs, completedAtMs=null, queueWaitMs=0",
+      "nowMs": 1767000090000,
+      "sourceKind": "delegation",
+      "sourceRecord": {
+        "delegationId": "del_0195a000-0000-7000-8000-000000000402",
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004",
+        "delegationConversationId": "conv_0195a000-0000-7000-8000-000000000096",
+        "callerAccountId": "acct-owner",
+        "callerActorId": "user-alice",
+        "targetRouteKey": "hub-18852-synth::doubao::acct-owner::doubao-1",
+        "targetDisplayName": "Doubao Analyst",
+        "targetProviderId": "doubao",
+        "locality": "hub_cloud_connector",
+        "executionNodeId": null,
+        "instruction": "SENSITIVE_ACTIVE_DELEGATION_INSTRUCTION",
+        "status": "running",
+        "replyText": null,
+        "createdAtMs": 1767000010000,
+        "updatedAtMs": 1767000040000
+      },
+      "expected": {
+        "runId": "del_0195a000-0000-7000-8000-000000000402",
+        "runKind": "delegation",
+        "executionTarget": "remote_hub",
+        "state": "running",
+        "rawState": "running",
+        "isActive": true,
+        "sourceContextRef": {
+          "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000004"
+        },
+        "startedAtMs": 1767000010000,
+        "completedAtMs": null,
+        "queueWaitMs": 0,
+        "durationMs": 80000,
+        "idleMs": 50000,
+        "stuckThresholdMs": 120000,
+        "isStuck": false,
+        "retryable": false,
+        "cancelScope": "remote_abort",
+        "forbiddenKeysAbsent": [
+          "instruction",
+          "replyText"
+        ]
+      }
+    },
+    {
+      "id": "proj_dedup_suppresses_shadow_delegation_row",
+      "description": "When a FriendCollabRun and a HubDelegationRecord share the same backing delegation conversation / runId linkage, UnifiedRunView emits ONLY the canonical friend_collab projection (zero duplicate rows)",
+      "friendCollabRunId": "fcr_0195a000-0000-7000-8000-000000000105",
+      "backingConversationId": "conv_0195a000-0000-7000-8000-000000000095",
+      "shadowDelegationId": "del_0195a000-0000-7000-8000-000000000405",
+      "expectedProjectedRunIds": [
+        "fcr_0195a000-0000-7000-8000-000000000105"
+      ],
+      "expectedSuppressedRunIds": [
+        "del_0195a000-0000-7000-8000-000000000405"
+      ]
+    }
+  ],
+  "stuckBoundaryVectors": [
+    {
+      "id": "stuck_below_threshold_119999ms",
+      "runKind": "friend_collab",
+      "state": "waiting_reply",
+      "isActive": true,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000119999,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 119999,
+      "expectedIsStuck": false
+    },
+    {
+      "id": "stuck_exact_threshold_120000ms",
+      "runKind": "friend_collab",
+      "state": "waiting_reply",
+      "isActive": true,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000120000,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 120000,
+      "expectedIsStuck": true
+    },
+    {
+      "id": "stuck_connector_run_in_flight_180000ms",
+      "runKind": "connector_run",
+      "state": "running",
+      "isActive": true,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000180000,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 180000,
+      "expectedIsStuck": true
+    },
+    {
+      "id": "stuck_local_relay_cancel_pending_150000ms",
+      "runKind": "local_relay",
+      "state": "cancel_pending",
+      "isActive": true,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000150000,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 150000,
+      "expectedIsStuck": true
+    },
+    {
+      "id": "not_stuck_terminal_completed_300000ms",
+      "runKind": "connector_run",
+      "state": "completed",
+      "isActive": false,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000300000,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 300000,
+      "expectedIsStuck": false
+    },
+    {
+      "id": "not_stuck_parked_waiting_approval_240000ms",
+      "description": "Explicit human approval gate is parked by design, not a silent hang",
+      "runKind": "friend_collab",
+      "state": "waiting_approval",
+      "isActive": true,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000240000,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 240000,
+      "expectedIsStuck": false
+    },
+    {
+      "id": "not_stuck_parked_queued_offline_240000ms",
+      "description": "Explicit user-confirmed queue_cancellable offline queue is governed by expiresAtMs TTL, not stuck watchdog",
+      "runKind": "local_relay",
+      "state": "queued_offline",
+      "isActive": true,
+      "updatedAtMs": 1767000000000,
+      "nowMs": 1767000240000,
+      "stuckThresholdMs": 120000,
+      "expectedIdleMs": 240000,
+      "expectedIsStuck": false
+    }
+  ],
+  "idempotentCancelAndRetryVectors": [
+    {
+      "id": "cancel_idempotent_first_and_replay_same_payload",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000101/cancel",
+      "initialState": "waiting_reply",
+      "executionTarget": "remote_hub",
+      "firstRequest": {
+        "idempotencyKey": "idem-cancel-001",
+        "reason": "user_requested"
+      },
+      "secondRequest": {
+        "idempotencyKey": "idem-cancel-001",
+        "reason": "user_requested"
+      },
+      "expectedFirst": {
+        "httpStatus": 200,
+        "state": "cancelled",
+        "deduplicated": false,
+        "abortedUpstream": true,
+        "auditAction": "task.run_cancelled",
+        "auditOutcome": "allow"
+      },
+      "expectedSecond": {
+        "httpStatus": 200,
+        "state": "cancelled",
+        "deduplicated": true,
+        "alreadyTerminal": true,
+        "abortedUpstream": false,
+        "additionalAbortCalls": 0
+      }
+    },
+    {
+      "id": "cancel_idempotency_conflict_409_different_payload",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000101/cancel",
+      "firstRequest": {
+        "idempotencyKey": "idem-cancel-001",
+        "reason": "user_requested"
+      },
+      "conflictingRequest": {
+        "idempotencyKey": "idem-cancel-001",
+        "reason": "stuck_timeout"
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "IDEMPOTENCY_CONFLICT",
+        "auditAction": "task.run_cancel_denied",
+        "auditReasonCode": "IDEMPOTENCY_CONFLICT"
+      }
+    },
+    {
+      "id": "cancel_terminal_cancelled_repeat_safe_new_key",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000102/cancel",
+      "initialState": "cancelled",
+      "request": {
+        "idempotencyKey": "idem-cancel-repeat-new-key",
+        "reason": "user_requested"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "state": "cancelled",
+        "alreadyTerminal": true,
+        "terminalStatePreserved": true,
+        "stateChanged": false,
+        "abortedUpstream": false
+      }
+    },
+    {
+      "id": "cancel_terminal_completed_repeat_safe_preserves_completed",
+      "description": "Cancelling an already-completed run via unified Task Center is idempotent-safe and NEVER overwrites completed to cancelled",
+      "endpoint": "POST /api/hub/v1/tasks/runs/crun_0195a000-0000-7000-8000-000000000201/cancel",
+      "initialState": "completed",
+      "request": {
+        "idempotencyKey": "idem-cancel-after-complete",
+        "reason": "user_requested"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "state": "completed",
+        "alreadyTerminal": true,
+        "terminalStatePreserved": true,
+        "stateChanged": false,
+        "abortedUpstream": false,
+        "auditReasonCode": "ALREADY_TERMINAL"
+      }
+    },
+    {
+      "id": "retry_failed_run_creates_new_run_and_dedups_replay",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000103/retry",
+      "initialState": "failed",
+      "initialRetryable": true,
+      "firstRequest": {
+        "idempotencyKey": "idem-retry-001",
+        "topicKey": "default"
+      },
+      "replayRequest": {
+        "idempotencyKey": "idem-retry-001",
+        "topicKey": "default"
+      },
+      "conflictingRequest": {
+        "idempotencyKey": "idem-retry-001",
+        "topicKey": "topic_alt-02"
+      },
+      "expectedFirst": {
+        "httpStatus": 201,
+        "deduplicated": false,
+        "mustCreateDistinctRunId": true,
+        "retryOfRunId": "fcr_0195a000-0000-7000-8000-000000000103",
+        "originalRunStateUnchanged": "failed",
+        "auditAction": "task.run_retried",
+        "auditOutcome": "allow"
+      },
+      "expectedReplay": {
+        "httpStatus": 200,
+        "deduplicated": true,
+        "mustReturnSameNewRunId": true,
+        "additionalUpstreamCalls": 0
+      },
+      "expectedConflict": {
+        "httpStatus": 409,
+        "errorCode": "IDEMPOTENCY_CONFLICT"
+      }
+    },
+    {
+      "id": "retry_non_retryable_revoked_cancelled_denied",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000104/retry",
+      "initialState": "revoked_cancelled",
+      "initialRetryable": false,
+      "request": {
+        "idempotencyKey": "idem-retry-revoked-001"
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "COLLAB_PERMISSION_REVOKED",
+        "auditAction": "task.run_retry_denied"
+      }
+    },
+    {
+      "id": "retry_active_run_rejected_409",
+      "endpoint": "POST /api/hub/v1/tasks/runs/crun_0195a000-0000-7000-8000-000000000202/retry",
+      "initialState": "running",
+      "initialRetryable": false,
+      "request": {
+        "idempotencyKey": "idem-retry-active-001"
+      },
+      "expected": {
+        "httpStatus": 409,
+        "errorCode": "RUN_NOT_RETRYABLE"
+      }
+    }
+  ],
+  "remoteVsLocalCancelStateMachineVectors": [
+    {
+      "id": "remote_hub_connector_run_immediate_abort",
+      "runKind": "connector_run",
+      "executionTarget": "remote_hub",
+      "initialState": "running",
+      "cancelRequest": {
+        "idempotencyKey": "idem-remote-abort-001",
+        "reason": "user_requested"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "nextState": "cancelled",
+        "cancelPending": false,
+        "abortedUpstream": true,
+        "abortHandleTriggered": true,
+        "cancellationOutcome": "remote_interrupted",
+        "cursorAdvanced": false,
+        "auditEntry": {
+          "action": "task.run_cancelled",
+          "outcome": "allow",
+          "metricsMustContain": {
+            "runKind": "connector_run",
+            "executionTarget": "remote_hub",
+            "cancelScope": "remote_abort"
+          },
+          "metricsMustNotContain": [
+            "prompt",
+            "replyText",
+            "apiKey",
+            "token",
+            "rawReasonText"
+          ]
+        }
+      }
+    },
+    {
+      "id": "local_node_unclaimed_queued_immediate_cancel",
+      "runKind": "local_relay",
+      "executionTarget": "local_node",
+      "initialState": "queued_offline",
+      "leaseClaimed": false,
+      "nodeOnline": false,
+      "cancelRequest": {
+        "idempotencyKey": "idem-local-queue-001",
+        "reason": "user_requested"
+      },
+      "expected": {
+        "httpStatus": 200,
+        "nextState": "cancelled",
+        "cancelPending": false,
+        "abortedUpstream": false,
+        "cancellationOutcome": "queued_cancelled",
+        "auditAction": "task.run_cancelled"
+      }
+    },
+    {
+      "id": "local_node_claimed_online_transitions_cancel_pending_then_cancelled",
+      "runKind": "local_relay",
+      "executionTarget": "local_node",
+      "executionNodeId": "node_mac_studio_01",
+      "initialState": "running",
+      "leaseClaimed": true,
+      "nodeOnline": true,
+      "nodeHeartbeatAgeMs": 5000,
+      "steps": [
+        {
+          "step": "1_hub_cancel_request",
+          "request": {
+            "idempotencyKey": "idem-local-online-001",
+            "reason": "user_requested"
+          },
+          "expected": {
+            "httpStatus": 202,
+            "nextState": "cancel_pending",
+            "cancelPending": true,
+            "abortedUpstream": false,
+            "relayGrantsInvalidated": true,
+            "cancellationOutcome": "cancel_pending",
+            "auditAction": "task.run_cancel_pending"
+          }
+        },
+        {
+          "step": "2_node_heartbeat_observes_cancel_intent",
+          "expectedHeartbeatResponse": {
+            "cancelRequested": true,
+            "runState": "cancel_pending"
+          }
+        },
+        {
+          "step": "3_node_complete_confirms_cancellation",
+          "completePayload": {
+            "outcome": "cancelled",
+            "cancellationOutcome": "remote_interrupted"
+          },
+          "expected": {
+            "httpStatus": 200,
+            "nextState": "cancelled",
+            "cancellationOutcome": "remote_interrupted",
+            "cursorAdvanced": false,
+            "auditAction": "task.run_cancelled"
+          }
+        }
+      ]
+    },
+    {
+      "id": "local_node_claimed_offline_forbids_fabricated_cancel",
+      "description": "CRITICAL SAFETY: When local execution node is offline (heartbeat stale > 90000ms), Hub MUST NOT report cancelled/abortedUpstream=true; MUST revoke lease, mark node_offline, and return explicit 503 EXECUTION_NODE_OFFLINE",
+      "runKind": "local_relay",
+      "executionTarget": "local_node",
+      "executionNodeId": "node_mac_studio_01",
+      "initialState": "running",
+      "leaseClaimed": true,
+      "nodeOnline": false,
+      "nodeHeartbeatAgeMs": 125000,
+      "cancelRequest": {
+        "idempotencyKey": "idem-local-offline-001",
+        "reason": "user_requested"
+      },
+      "expected": {
+        "httpStatus": 503,
+        "errorCode": "EXECUTION_NODE_OFFLINE",
+        "persistedNextState": "node_offline",
+        "mustNotBeState": "cancelled",
+        "abortedUpstream": false,
+        "leaseRevoked": true,
+        "relayGrantsInvalidated": true,
+        "cancellationOutcome": "node_offline_unconfirmed",
+        "lateNodeCompletionRejected": true,
+        "auditAction": "task.run_cancel_denied",
+        "auditReasonCode": "EXECUTION_NODE_OFFLINE"
+      }
+    },
+    {
+      "id": "local_node_cancel_pending_then_node_disconnects",
+      "runKind": "local_relay",
+      "executionTarget": "local_node",
+      "initialState": "cancel_pending",
+      "event": "node_heartbeat_timeout_or_offline",
+      "expected": {
+        "nextState": "node_offline",
+        "errorCode": "NODE_OFFLINE_CANCEL_UNCONFIRMED",
+        "cancellationOutcome": "node_offline_unconfirmed",
+        "mustNotBeState": "cancelled"
+      }
+    }
+  ],
+  "unauthorizedAccessAndRevocationVectors": [
+    {
+      "id": "auth_missing_bearer_401",
+      "endpoint": "GET /api/hub/v1/tasks/runs",
+      "authHeader": null,
+      "expectedHttpStatus": 401,
+      "expectedErrorCode": "UNAUTHORIZED"
+    },
+    {
+      "id": "auth_revoked_device_cancel_403",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000101/cancel",
+      "caller": {
+        "tenantId": "tenant-synth",
+        "accountId": "acct-owner",
+        "actorId": "user-alice",
+        "deviceId": "dev_revoked_01",
+        "deviceRevoked": true
+      },
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "DEVICE_REVOKED",
+      "sideEffectsForbidden": [
+        "state_mutation",
+        "upstream_abort"
+      ]
+    },
+    {
+      "id": "auth_cross_account_cancel_connector_run_403",
+      "endpoint": "POST /api/hub/v1/tasks/runs/crun_0195a000-0000-7000-8000-000000000202/cancel",
+      "runOwner": {
+        "tenantId": "tenant-synth",
+        "accountId": "acct-owner",
+        "actorId": "user-alice"
+      },
+      "caller": {
+        "tenantId": "tenant-synth",
+        "accountId": "acct-other",
+        "actorId": "user-mallory",
+        "deviceId": "dev_mallory_01"
+      },
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "FORBIDDEN",
+      "sideEffectsForbidden": [
+        "state_mutation",
+        "upstream_abort"
+      ]
+    },
+    {
+      "id": "auth_cross_tenant_cancel_hidden_404_or_403",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000101/cancel",
+      "runOwner": {
+        "tenantId": "tenant-synth",
+        "accountId": "acct-owner"
+      },
+      "caller": {
+        "tenantId": "tenant-other",
+        "accountId": "acct-foreign",
+        "actorId": "user-eve",
+        "deviceId": "dev_eve_01"
+      },
+      "expectedHttpStatusesAllowed": [
+        403,
+        404
+      ],
+      "mustNotLeakRunMetadata": true,
+      "sideEffectsForbidden": [
+        "state_mutation",
+        "upstream_abort"
+      ]
+    },
+    {
+      "id": "auth_replayed_nonce_on_cancel_401",
+      "endpoint": "POST /api/hub/v1/tasks/runs/fcr_0195a000-0000-7000-8000-000000000101/cancel",
+      "replayHeaders": {
+        "X-Hub-Timestamp": "1767000050000",
+        "X-Hub-Nonce": "reused-nonce-abc123"
+      },
+      "expectedHttpStatus": 401,
+      "expectedErrorCode": "REPLAY_DETECTED",
+      "sideEffectsForbidden": [
+        "state_mutation",
+        "upstream_abort"
+      ]
+    }
+  ],
+  "mcpSecondaryScopeVectors": [
+    {
+      "id": "mcp_list_active_runs_tool_scope_denied",
+      "tool": "botark.tasks.list_active_runs",
+      "tokenScope": {
+        "allowedTools": [
+          "botark.friends.discover"
+        ],
+        "allowedTargetRouteKeys": null
+      },
+      "arguments": {},
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "TOOL_SCOPE_DENIED"
+    },
+    {
+      "id": "mcp_list_active_runs_filters_target_scope_and_recomputes_counts",
+      "tool": "botark.tasks.list_active_runs",
+      "tokenScope": {
+        "allowedTools": [
+          "botark.tasks.list_active_runs"
+        ],
+        "allowedTargetRouteKeys": [
+          "hub-18852-synth::qwen::acct-owner::qwen-reviewer"
+        ]
+      },
+      "fixtureActiveRuns": [
+        {
+          "runId": "fcr_0195a000-0000-7000-8000-000000000501",
+          "targetRouteKey": "hub-18852-synth::qwen::acct-owner::qwen-reviewer",
+          "isStuck": false
+        },
+        {
+          "runId": "fcr_0195a000-0000-7000-8000-000000000502",
+          "targetRouteKey": "hub-18852-synth::gemini::acct-owner::gemini-private",
+          "isStuck": true
+        }
+      ],
+      "arguments": {},
+      "expected": {
+        "httpStatus": 200,
+        "returnedRunIds": [
+          "fcr_0195a000-0000-7000-8000-000000000501"
+        ],
+        "activeCount": 1,
+        "stuckCount": 0,
+        "zeroUnauthorizedCountLeakage": true
+      }
+    },
+    {
+      "id": "mcp_list_active_runs_spoofed_account_id_denied",
+      "tool": "botark.tasks.list_active_runs",
+      "tokenScope": {
+        "allowedTools": [
+          "botark.tasks.list_active_runs"
+        ]
+      },
+      "arguments": {
+        "accountId": "acct-victim"
+      },
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "IDENTITY_SPOOF_FORBIDDEN"
+    },
+    {
+      "id": "mcp_stop_run_out_of_scope_target_fail_closed",
+      "tool": "botark.tasks.stop_run",
+      "tokenScope": {
+        "allowedTools": [
+          "botark.tasks.list_active_runs",
+          "botark.tasks.stop_run"
+        ],
+        "allowedTargetRouteKeys": [
+          "hub-18852-synth::qwen::acct-owner::qwen-reviewer"
+        ]
+      },
+      "targetRun": {
+        "runId": "fcr_0195a000-0000-7000-8000-000000000502",
+        "targetRouteKey": "hub-18852-synth::gemini::acct-owner::gemini-private",
+        "executionTarget": "remote_hub",
+        "state": "waiting_reply"
+      },
+      "arguments": {
+        "runId": "fcr_0195a000-0000-7000-8000-000000000502",
+        "idempotencyKey": "mcp-stop-001"
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "TARGET_SCOPE_DENIED",
+        "targetRunStateUnchanged": "waiting_reply",
+        "abortedUpstream": false,
+        "auditAction": "task.mcp_scope_denied"
+      }
+    },
+    {
+      "id": "mcp_stop_run_revoked_backing_device_denied",
+      "tool": "botark.tasks.stop_run",
+      "backingDeviceRevoked": true,
+      "arguments": {
+        "runId": "fcr_0195a000-0000-7000-8000-000000000501",
+        "idempotencyKey": "mcp-stop-002"
+      },
+      "expectedHttpStatus": 403,
+      "expectedErrorCode": "DEVICE_REVOKED"
+    },
+    {
+      "id": "mcp_stop_run_authorized_local_offline_honest_503",
+      "tool": "botark.tasks.stop_run",
+      "tokenScope": {
+        "allowedTools": [
+          "botark.tasks.stop_run"
+        ],
+        "allowedTargetRouteKeys": [
+          "hub-18852-synth::grok::acct-owner::local-grok-1"
+        ]
+      },
+      "targetRun": {
+        "runId": "rjob_0195a000-0000-7000-8000-000000000309",
+        "runKind": "local_relay",
+        "targetRouteKey": "hub-18852-synth::grok::acct-owner::local-grok-1",
+        "executionTarget": "local_node",
+        "nodeOnline": false,
+        "state": "running"
+      },
+      "arguments": {
+        "runId": "rjob_0195a000-0000-7000-8000-000000000309",
+        "idempotencyKey": "mcp-stop-local-offline-001"
+      },
+      "expected": {
+        "httpStatus": 503,
+        "errorCode": "EXECUTION_NODE_OFFLINE",
+        "persistedNextState": "node_offline",
+        "cancellationOutcome": "node_offline_unconfirmed"
+      }
+    }
+  ],
+  "quotaObservabilityParsingVectors": [
+    {
+      "id": "quota_header_observed_openai_compat_ok",
+      "description": "Parses real x-ratelimit-* HTTP response headers while stripping all non-allowlisted / sensitive headers",
+      "nowMs": 1767000100000,
+      "scope": {
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "providerId": "qwen",
+        "accountId": "acct-owner",
+        "connectorId": "conn_qwen_main"
+      },
+      "httpStatus": 200,
+      "rawResponseHeaders": {
+        "x-ratelimit-limit-requests": "60",
+        "x-ratelimit-remaining-requests": "42",
+        "x-ratelimit-reset-requests": "15s",
+        "x-ratelimit-limit-tokens": "100000",
+        "x-ratelimit-remaining-tokens": "85000",
+        "x-ratelimit-reset-tokens": "1m30s",
+        "authorization": "Bearer SYNTHETIC_SECRET_MUST_NEVER_BE_STORED",
+        "set-cookie": "session=SYNTHETIC_COOKIE_MUST_NEVER_BE_STORED",
+        "x-api-key": "sk-synthetic-secret-key-999999"
+      },
+      "responseBodyUsage": {
+        "prompt_tokens": 120,
+        "completion_tokens": 80,
+        "total_tokens": 200
+      },
+      "expected": {
+        "quotaScopeKey": "936e901786656031fa6facca13905ff797c1060cc8f21e30c66befdc0bccb82e",
+        "observability": "header_observed",
+        "quotaStatus": "ok",
+        "source": "http_ratelimit_headers",
+        "requestsWindow": {
+          "limit": 60,
+          "remaining": 42,
+          "resetAtMs": 1767000115000
+        },
+        "tokensWindow": {
+          "limit": 100000,
+          "remaining": 85000,
+          "resetAtMs": 1767000190000
+        },
+        "resetAtMs": 1767000115000,
+        "observedUsageDelta": {
+          "requestCount": 1,
+          "promptTokens": 120,
+          "completionTokens": 80,
+          "totalTokens": 200
+        },
+        "observedAtMs": 1767000100000,
+        "forbiddenSubstringsInSerializedSnapshot": [
+          "SYNTHETIC_SECRET_MUST_NEVER_BE_STORED",
+          "SYNTHETIC_COOKIE_MUST_NEVER_BE_STORED",
+          "sk-synthetic-secret-key-999999",
+          "authorization",
+          "set-cookie",
+          "x-api-key"
+        ]
+      }
+    },
+    {
+      "id": "quota_header_observed_http_429_retry_after_delta_seconds",
+      "nowMs": 1767000100000,
+      "scope": {
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "providerId": "gemini",
+        "accountId": "acct-owner",
+        "connectorId": "conn_gem_primary"
+      },
+      "httpStatus": 429,
+      "rawResponseHeaders": {
+        "retry-after": "45"
+      },
+      "responseBodyUsage": null,
+      "expected": {
+        "quotaScopeKey": "6a3d8ae90ae335fbee8ed1b161883a9e555742e8537c02c57e6852c4f4888716",
+        "observability": "header_observed",
+        "quotaStatus": "rate_limited",
+        "source": "http_429_retry_after",
+        "reasonCode": "RATE_LIMITED_429",
+        "requestsWindow": {
+          "limit": null,
+          "remaining": 0,
+          "resetAtMs": 1767000145000
+        },
+        "resetAtMs": 1767000145000,
+        "observedAtMs": 1767000100000
+      }
+    },
+    {
+      "id": "quota_header_observed_low_threshold_15pct",
+      "nowMs": 1767000100000,
+      "scope": {
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "providerId": "qwen",
+        "accountId": "acct-owner",
+        "connectorId": "conn_qwen_main"
+      },
+      "httpStatus": 200,
+      "rawResponseHeaders": {
+        "x-ratelimit-limit-requests": "100",
+        "x-ratelimit-remaining-requests": "10",
+        "x-ratelimit-reset-requests": "60"
+      },
+      "expected": {
+        "observability": "header_observed",
+        "quotaStatus": "low",
+        "requestsWindow": {
+          "limit": 100,
+          "remaining": 10,
+          "resetAtMs": 1767000160000
+        },
+        "resetAtMs": 1767000160000
+      }
+    },
+    {
+      "id": "quota_usage_only_gemini_usage_metadata_no_headers",
+      "description": "When upstream returns usageMetadata without rate-limit headers, MUST emit observability=usage_only and quotaStatus=unknown with null limit/remaining/resetAtMs",
+      "nowMs": 1767000100000,
+      "scope": {
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "providerId": "gemini",
+        "accountId": "acct-owner",
+        "connectorId": "conn_gem_primary"
+      },
+      "httpStatus": 200,
+      "rawResponseHeaders": {
+        "content-type": "application/json"
+      },
+      "responseBodyUsage": {
+        "promptTokenCount": 512,
+        "candidatesTokenCount": 256,
+        "totalTokenCount": 768
+      },
+      "expected": {
+        "quotaScopeKey": "6a3d8ae90ae335fbee8ed1b161883a9e555742e8537c02c57e6852c4f4888716",
+        "observability": "usage_only",
+        "quotaStatus": "unknown",
+        "source": "response_usage_metadata",
+        "reasonCode": "USAGE_OBSERVED_LIMIT_UNKNOWN",
+        "requestsWindow": {
+          "limit": null,
+          "remaining": null,
+          "resetAtMs": null
+        },
+        "tokensWindow": {
+          "limit": null,
+          "remaining": null,
+          "resetAtMs": null
+        },
+        "resetAtMs": null,
+        "observedUsageDelta": {
+          "requestCount": 1,
+          "promptTokens": 512,
+          "completionTokens": 256,
+          "totalTokens": 768
+        },
+        "observedAtMs": 1767000100000
+      }
+    },
+    {
+      "id": "quota_unknown_forced_when_provider_exposes_no_quota_api",
+      "description": "CRITICAL TRUTHFULNESS: Closed/local provider (gemini-web / grok) with no official quota API and no headers MUST force observability=unknown, NEVER fabricate numbers",
+      "nowMs": 1767000100000,
+      "scope": {
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "providerId": "gemini-web",
+        "accountId": "acct-owner",
+        "connectorId": "local_gemini_web_1"
+      },
+      "httpStatus": null,
+      "rawResponseHeaders": {},
+      "responseBodyUsage": null,
+      "expected": {
+        "quotaScopeKey": "2210d591374693d833cdcff6dd695582ee83cb8b78b8b84d377cf43df3d545f7",
+        "observability": "unknown",
+        "quotaStatus": "unknown",
+        "source": "none",
+        "reasonCode": "PROVIDER_QUOTA_NOT_EXPOSED",
+        "requestsWindow": null,
+        "tokensWindow": null,
+        "resetAtMs": null,
+        "observedAtMs": null,
+        "mustNotFabricateLimitOrRemaining": true
+      }
+    },
+    {
+      "id": "quota_provider_reported_official_api",
+      "nowMs": 1767000100000,
+      "scope": {
+        "tenantId": "tenant-synth",
+        "hubId": "hub-18852-synth",
+        "providerId": "gemini",
+        "accountId": "acct-partner",
+        "connectorId": "conn_gem_partner"
+      },
+      "officialQuotaReport": {
+        "requestsLimit": 1000,
+        "requestsRemaining": 750,
+        "resetAtMs": 1767003600000
+      },
+      "expected": {
+        "quotaScopeKey": "0d3599fe7b8b580a45d67702c17ae20b9bac07f158efba2c6b01a6ab093db608",
+        "observability": "provider_reported",
+        "quotaStatus": "ok",
+        "source": "official_quota_api",
+        "requestsWindow": {
+          "limit": 1000,
+          "remaining": 750,
+          "resetAtMs": 1767003600000
+        },
+        "resetAtMs": 1767003600000,
+        "observedAtMs": 1767000100000
+      }
+    }
+  ],
+  "authorizedRoutingAndIsolationVectors": [
+    {
+      "id": "routing_isolated_account_rate_limited_forbids_cross_account_fallback",
+      "description": "CRITICAL ISOLATION: isolated_account rate-limited MUST fail closed with 429 even when another healthy account exists on the same provider",
+      "nowMs": 1767000100000,
+      "request": {
+        "providerId": "gemini",
+        "preferredAccountId": "acct-isolated",
+        "preferredConnectorId": "conn_gem_isolated",
+        "poolId": null
+      },
+      "accounts": [
+        {
+          "accountId": "acct-isolated",
+          "connectorId": "conn_gem_isolated",
+          "collaborationMode": "isolated_account",
+          "observability": "header_observed",
+          "quotaStatus": "rate_limited",
+          "resetAtMs": 1767000160000
+        },
+        {
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner",
+          "collaborationMode": "shared_workspace",
+          "observability": "provider_reported",
+          "quotaStatus": "ok",
+          "resetAtMs": 1767003600000
+        }
+      ],
+      "expected": {
+        "httpStatus": 429,
+        "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
+        "earliestResetAtMs": 1767000160000,
+        "resetObservability": "known",
+        "retryAfterMs": 60000,
+        "retryAfterSeconds": 60,
+        "isolatedAccountEnforced": true,
+        "rejectedCrossAccountFallback": true,
+        "selectedAccountId": null,
+        "auditAction": "quota.routing_denied",
+        "auditReasonCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED"
+      }
+    },
+    {
+      "id": "pool_creation_rejects_isolated_account_member_403",
+      "endpoint": "PUT /api/hub/v1/accounts/quotas/pools/qpool_0195a000-0000-7000-8000-000000000001",
+      "request": {
+        "providerId": "gemini",
+        "name": "Invalid Isolated Pool",
+        "strategy": "explicit_priority",
+        "allowFallbackAcrossMembers": true,
+        "memberAccountIds": [
+          "acct-owner",
+          "acct-isolated"
+        ],
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_isolated"
+        ]
+      },
+      "memberModes": {
+        "acct-owner": "shared_workspace",
+        "acct-isolated": "isolated_account"
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "ISOLATED_ACCOUNT_DENIED",
+        "auditAction": "quota.routing_denied",
+        "auditReasonCode": "ISOLATED_ACCOUNT_DENIED"
+      }
+    },
+    {
+      "id": "pool_creation_rejects_unauthorized_external_account_403",
+      "endpoint": "PUT /api/hub/v1/accounts/quotas/pools/qpool_0195a000-0000-7000-8000-000000000002",
+      "request": {
+        "providerId": "gemini",
+        "name": "Unauthorized External Pool",
+        "strategy": "explicit_priority",
+        "allowFallbackAcrossMembers": true,
+        "memberAccountIds": [
+          "acct-owner",
+          "acct-ungranted"
+        ],
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_ungranted"
+        ]
+      },
+      "expected": {
+        "httpStatus": 403,
+        "errorCode": "UNAUTHORIZED_ACCOUNT_IN_POOL",
+        "auditAction": "quota.routing_denied",
+        "auditReasonCode": "UNAUTHORIZED_ACCOUNT_IN_POOL"
+      }
+    },
+    {
+      "id": "routing_authorized_pool_fallback_on_primary_429",
+      "nowMs": 1767000100000,
+      "pool": {
+        "poolId": "qpool_0195a000-0000-7000-8000-000000000003",
+        "providerId": "gemini",
+        "strategy": "explicit_priority",
+        "allowFallbackAcrossMembers": true,
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_partner"
+        ]
+      },
+      "accounts": [
+        {
+          "accountId": "acct-owner",
+          "connectorId": "conn_gem_primary",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "observability": "header_observed",
+          "quotaStatus": "rate_limited",
+          "resetAtMs": 1767000145000
+        },
+        {
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "observability": "provider_reported",
+          "quotaStatus": "ok",
+          "resetAtMs": 1767003600000
+        }
+      ],
+      "expected": {
+        "httpStatus": 200,
+        "selectedAccountId": "acct-partner",
+        "selectedConnectorId": "conn_gem_partner",
+        "selectionReason": "authorized_pool_fallback",
+        "historyMigrated": false,
+        "credentialsShared": false,
+        "auditAction": "quota.routing_previewed",
+        "auditOutcome": "allow"
+      }
+    },
+    {
+      "id": "routing_pool_excludes_member_switched_to_isolated_at_runtime",
+      "description": "Even if a pool was previously saved, live evaluation MUST re-verify collaborationMode and fail closed if secondary switched to isolated_account",
+      "nowMs": 1767000100000,
+      "pool": {
+        "poolId": "qpool_0195a000-0000-7000-8000-000000000003",
+        "providerId": "gemini",
+        "strategy": "explicit_priority",
+        "allowFallbackAcrossMembers": true,
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_partner"
+        ]
+      },
+      "accounts": [
+        {
+          "accountId": "acct-owner",
+          "connectorId": "conn_gem_primary",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "quotaStatus": "rate_limited",
+          "resetAtMs": 1767000145000
+        },
+        {
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner",
+          "collaborationMode": "isolated_account",
+          "workspaceAuthorized": false,
+          "quotaStatus": "ok",
+          "resetAtMs": null
+        }
+      ],
+      "expected": {
+        "httpStatus": 429,
+        "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
+        "earliestResetAtMs": 1767000145000,
+        "resetObservability": "known",
+        "retryAfterMs": 45000,
+        "retryAfterSeconds": 45,
+        "excludedConnectors": [
+          "conn_gem_partner"
+        ]
+      }
+    },
+    {
+      "id": "routing_all_authorized_rate_limited_returns_earliest_reset",
+      "nowMs": 1767000100000,
+      "pool": {
+        "poolId": "qpool_0195a000-0000-7000-8000-000000000003",
+        "providerId": "gemini",
+        "strategy": "explicit_priority",
+        "allowFallbackAcrossMembers": true,
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_partner"
+        ]
+      },
+      "accounts": [
+        {
+          "accountId": "acct-owner",
+          "connectorId": "conn_gem_primary",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "quotaStatus": "rate_limited",
+          "resetAtMs": 1767000190000
+        },
+        {
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "quotaStatus": "rate_limited",
+          "resetAtMs": 1767000130000
+        }
+      ],
+      "expected": {
+        "httpStatus": 429,
+        "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
+        "earliestResetAtMs": 1767000130000,
+        "resetObservability": "known",
+        "retryAfterMs": 30000,
+        "retryAfterSeconds": 30
+      }
+    },
+    {
+      "id": "routing_all_authorized_rate_limited_unknown_reset_returns_null",
+      "nowMs": 1767000100000,
+      "pool": {
+        "poolId": "qpool_0195a000-0000-7000-8000-000000000003",
+        "providerId": "gemini",
+        "strategy": "explicit_priority",
+        "allowFallbackAcrossMembers": true,
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_partner"
+        ]
+      },
+      "accounts": [
+        {
+          "accountId": "acct-owner",
+          "connectorId": "conn_gem_primary",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "quotaStatus": "rate_limited",
+          "resetAtMs": null
+        },
+        {
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "quotaStatus": "rate_limited",
+          "resetAtMs": null
+        }
+      ],
+      "expected": {
+        "httpStatus": 429,
+        "errorCode": "ALL_AUTHORIZED_ACCOUNTS_RATE_LIMITED",
+        "earliestResetAtMs": null,
+        "resetObservability": "unknown"
+      }
+    },
+    {
+      "id": "routing_highest_known_remaining_with_all_unknown_uses_explicit_priority",
+      "nowMs": 1767000100000,
+      "pool": {
+        "poolId": "qpool_0195a000-0000-7000-8000-000000000004",
+        "providerId": "gemini",
+        "strategy": "highest_known_remaining",
+        "allowFallbackAcrossMembers": true,
+        "memberConnectorIds": [
+          "conn_gem_primary",
+          "conn_gem_partner"
+        ]
+      },
+      "accounts": [
+        {
+          "accountId": "acct-owner",
+          "connectorId": "conn_gem_primary",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "observability": "unknown",
+          "quotaStatus": "unknown",
+          "resetAtMs": null
+        },
+        {
+          "accountId": "acct-partner",
+          "connectorId": "conn_gem_partner",
+          "collaborationMode": "shared_workspace",
+          "workspaceAuthorized": true,
+          "observability": "usage_only",
+          "quotaStatus": "unknown",
+          "resetAtMs": null
+        }
+      ],
+      "expected": {
+        "httpStatus": 200,
+        "selectedAccountId": "acct-owner",
+        "selectedConnectorId": "conn_gem_primary",
+        "selectionReason": "explicit_priority_unknown_quota"
+      }
+    }
+  ],
+  "wsWhitelistSanitizationVectors": [
+    {
+      "id": "ws_task_run_updated_strips_all_sensitive_fields",
+      "eventType": "task_run.updated",
+      "allowlistKeys": [
+        "runId",
+        "runKind",
+        "executionTarget",
+        "executionNodeId",
+        "sourceConversationId",
+        "sourceMessageId",
+        "collabThreadId",
+        "correlationId",
+        "batchId",
+        "retryOfRunId",
+        "callerRoute",
+        "callerDisplayName",
+        "targetRoute",
+        "targetDisplayName",
+        "targetAccountAlias",
+        "state",
+        "isActive",
+        "isStuck",
+        "stageLabel",
+        "cancelScope",
+        "cancellationOutcome",
+        "retryable",
+        "errorCode",
+        "recoveryAction",
+        "queueWaitMs",
+        "durationMs",
+        "startedAtMs",
+        "updatedAtMs",
+        "completedAtMs",
+        "usageSummary"
+      ],
+      "rawPayload": {
+        "runId": "fcr_0195a000-0000-7000-8000-000000000101",
+        "runKind": "friend_collab",
+        "executionTarget": "remote_hub",
+        "sourceConversationId": "conv_0195a000-0000-7000-8000-000000000001",
+        "targetRoute": {
+          "hubId": "hub-18852-synth",
+          "providerId": "qwen",
+          "accountId": "acct-owner",
+          "botId": "qwen-reviewer",
+          "injectedSecret": "sk-must-be-stripped"
+        },
+        "targetDisplayName": "Qwen Reviewer",
+        "state": "waiting_reply",
+        "isActive": true,
+        "isStuck": false,
+        "stageLabel": "等待回复",
+        "cancelScope": "remote_abort",
+        "retryable": false,
+        "queueWaitMs": 500,
+        "durationMs": 4200,
+        "updatedAtMs": 1767000100000,
+        "usageSummary": {
+          "promptTokens": 120,
+          "completionTokens": 60,
+          "totalTokens": 180,
+          "elapsedMs": 4200,
+          "providerId": "qwen",
+          "source": "provider_usage",
+          "rawHeaders": {
+            "authorization": "Bearer LEAK"
+          }
+        },
+        "coreQuestion": "SECRET_CORE_QUESTION",
+        "prompt": "SECRET_PROMPT",
+        "rawPrompt": "SECRET_RAW_PROMPT",
+        "replyText": "SECRET_REPLY_TEXT",
+        "replySummary": "SECRET_REPLY_SUMMARY",
+        "rawResponse": "SECRET_RAW_RESPONSE",
+        "apiKey": "AIzaSySyntheticLeak1234567890",
+        "accessToken": "bfmcp_secret_token",
+        "refreshToken": "rt_secret_token",
+        "cookie": "__Secure-1PSID=synthetic",
+        "authorization": "Bearer topsecret",
+        "rawHeaders": {
+          "x-api-key": "secret"
+        },
+        "signingKeyBase64Url": "secret-signing-key",
+        "errorStack": "thread 'tokio-runtime' panicked at ...",
+        "providerSessionId": "psid_secret_01",
+        "collabProviderSessionId": "cpsid_secret_01"
+      },
+      "expectedPresentKeys": [
+        "runId",
+        "runKind",
+        "executionTarget",
+        "sourceConversationId",
+        "targetRoute",
+        "targetDisplayName",
+        "state",
+        "isActive",
+        "isStuck",
+        "stageLabel",
+        "cancelScope",
+        "retryable",
+        "queueWaitMs",
+        "durationMs",
+        "updatedAtMs",
+        "usageSummary"
+      ],
+      "expectedStrippedKeys": [
+        "coreQuestion",
+        "prompt",
+        "rawPrompt",
+        "replyText",
+        "replySummary",
+        "rawResponse",
+        "apiKey",
+        "accessToken",
+        "refreshToken",
+        "cookie",
+        "authorization",
+        "rawHeaders",
+        "signingKeyBase64Url",
+        "errorStack",
+        "providerSessionId",
+        "collabProviderSessionId"
+      ],
+      "expectedNestedStrippedPaths": [
+        "targetRoute.injectedSecret",
+        "usageSummary.rawHeaders"
+      ]
+    }
+  ],
+  "restartConvergenceVectors": [
+    {
+      "id": "restart_convergence_zero_upstream_calls",
+      "startupNowMs": 1767000500000,
+      "persistedBeforeRestart": [
+        {
+          "runId": "fcr_0195a000-0000-7000-8000-000000000601",
+          "runKind": "friend_collab",
+          "state": "waiting_reply"
+        },
+        {
+          "runId": "crun_0195a000-0000-7000-8000-000000000602",
+          "runKind": "connector_run",
+          "state": "running"
+        },
+        {
+          "runId": "rjob_0195a000-0000-7000-8000-000000000603",
+          "runKind": "local_relay",
+          "state": "queued_offline",
+          "expiresAtMs": 1767000900000,
+          "botRevoked": false
+        },
+        {
+          "runId": "rjob_0195a000-0000-7000-8000-000000000604",
+          "runKind": "local_relay",
+          "state": "queued_offline",
+          "expiresAtMs": 1767000400000,
+          "botRevoked": false
+        },
+        {
+          "runId": "rjob_0195a000-0000-7000-8000-000000000605",
+          "runKind": "local_relay",
+          "state": "claimed"
+        },
+        {
+          "runId": "rjob_0195a000-0000-7000-8000-000000000606",
+          "runKind": "local_relay",
+          "state": "cancel_pending"
+        },
+        {
+          "runId": "del_0195a000-0000-7000-8000-000000000607",
+          "runKind": "delegation",
+          "state": "running"
+        },
+        {
+          "runId": "fcr_0195a000-0000-7000-8000-000000000608",
+          "runKind": "friend_collab",
+          "state": "completed"
+        }
+      ],
+      "expected": {
+        "upstreamCallsOnRestart": 0,
+        "botCursorsAdvanced": false,
+        "idempotencyLedgerPreserved": true,
+        "statesAfterRestart": {
+          "fcr_0195a000-0000-7000-8000-000000000601": {
+            "state": "failed",
+            "errorCode": "HUB_RESTART_INTERRUPTED",
+            "retryable": true
+          },
+          "crun_0195a000-0000-7000-8000-000000000602": {
+            "state": "failed",
+            "errorCode": "HUB_RESTART_INTERRUPTED",
+            "retryable": true
+          },
+          "rjob_0195a000-0000-7000-8000-000000000603": {
+            "state": "queued_offline",
+            "errorCode": null,
+            "retryable": false
+          },
+          "rjob_0195a000-0000-7000-8000-000000000604": {
+            "state": "timeout",
+            "errorCode": "OFFLINE_QUEUE_TTL_EXPIRED",
+            "retryable": true
+          },
+          "rjob_0195a000-0000-7000-8000-000000000605": {
+            "state": "failed",
+            "errorCode": "HUB_RESTART_INTERRUPTED",
+            "retryable": true
+          },
+          "rjob_0195a000-0000-7000-8000-000000000606": {
+            "state": "node_offline",
+            "errorCode": "NODE_OFFLINE_CANCEL_UNCONFIRMED",
+            "cancellationOutcome": "node_offline_unconfirmed",
+            "retryable": false
+          },
+          "del_0195a000-0000-7000-8000-000000000607": {
+            "state": "failed",
+            "errorCode": "HUB_RESTART_INTERRUPTED",
+            "retryable": true
+          },
+          "fcr_0195a000-0000-7000-8000-000000000608": {
+            "state": "completed",
+            "errorCode": null,
+            "retryable": false
+          }
+        }
+      }
+    }
+  ],
+  "legacyTs18842DegradationVectors": [
+    {
+      "id": "legacy_18842_tasks_runs_404_degrades_gracefully",
+      "targetHubBaseline": "legacy_ts_hub_18842",
+      "endpoint": "GET /api/hub/v1/tasks/runs",
+      "httpStatus": 404,
+      "expectedClientBehavior": {
+        "supported": false,
+        "degradedReason": "legacy_ts_hub_18842_unsupported",
+        "stopPolling": true,
+        "showReadOnlyNotice": true,
+        "uncaughtError": false,
+        "chatCoreFeaturesUnaffected": true
+      }
+    },
+    {
+      "id": "legacy_18842_accounts_quotas_404_degrades_gracefully",
+      "targetHubBaseline": "legacy_ts_hub_18842",
+      "endpoint": "GET /api/hub/v1/accounts/quotas",
+      "httpStatus": 404,
+      "expectedClientBehavior": {
+        "supported": false,
+        "degradedReason": "legacy_ts_hub_18842_unsupported",
+        "stopPolling": true,
+        "showReadOnlyNotice": true,
+        "uncaughtError": false,
+        "mustNotFabricateUnknownAsNumeric": true
+      }
+    },
+    {
+      "id": "legacy_18842_routing_preview_404_degrades_gracefully",
+      "targetHubBaseline": "legacy_ts_hub_18842",
+      "endpoint": "POST /api/hub/v1/accounts/quotas/routing-preview",
+      "httpStatus": 404,
+      "expectedClientBehavior": {
+        "supported": false,
+        "degradedReason": "legacy_ts_hub_18842_unsupported",
+        "stopPolling": true,
+        "showReadOnlyNotice": true,
+        "uncaughtError": false
+      }
+    }
+  ]
+}
