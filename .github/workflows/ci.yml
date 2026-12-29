@@ -613,7 +613,7 @@ jobs:
   # QA branch only, never merged. Builds the exact commits under acceptance, not this branch.
   qa-hub:
     name: QA Hub binary (cbc52532)
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: false
     runs-on: ubuntu-latest
     env:
       BOTARK_BUILD_COMMIT: cbc52532
@@ -648,8 +648,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: cbc52532, ref: cbc52532b5695c714d4d2e3674685dba203e101a }
-          - { label: 1c070440, ref: 1c070440ef5759b025ce53cc9efd1e8e0649ba20 }
+          - { label: pr1, ref: b73a320f89b4afa83bbc92e7c24499749f12669b }
     runs-on: ubuntu-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
