@@ -647,8 +647,9 @@ pub struct HubEngine {
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
     /// Consultations accepted under the state lock, started by the HTTP handler right after.
     pending_relay_consults: std::sync::Mutex<Vec<relay_consult::PendingRelayConsult>>,
-    /// Per tenant and node: the number of its newest claim request.
-    relay_claim_turns: std::sync::Mutex<HashMap<(String, String), u64>>,
+    relay_claim_tickets: std::sync::atomic::AtomicU64,
+    /// Per tenant and node: the ticket of its newest valid claim request.
+    relay_claim_slots: std::sync::Mutex<HashMap<(String, String), Arc<std::sync::Mutex<u64>>>>,
     /// Per tenant: how many consultations may really run at once, whatever started them.
     consult_slots: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
@@ -862,7 +863,8 @@ impl HubEngine {
             relay_attachment_grants: Default::default(),
             relay_progress_throttle: Default::default(),
             pending_relay_consults: Default::default(),
-            relay_claim_turns: Default::default(),
+            relay_claim_tickets: Default::default(),
+            relay_claim_slots: Default::default(),
             consult_slots: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
@@ -20870,6 +20872,14 @@ impl HubEngine {
             now,
         );
         let run_ev = Self::append_collab_run_event_locked(&mut inner, &run, &ctx.device_id, now);
+        let audits = &inner.security_state.audit_log;
+        let evicted = audits.first().filter(|_| audits.len() >= MAX_AUDIT_ENTRIES).cloned();
+        let undo_audit = |inner: &mut HubInner| {
+            inner.security_state.audit_log.pop();
+            if let Some(oldest) = evicted {
+                inner.security_state.audit_log.insert(0, oldest);
+            }
+        };
         Self::push_audit(
             &mut inner,
             "collab.run_created",
@@ -20885,12 +20895,17 @@ impl HubEngine {
         // The run is saved last: a refused save must leave no run behind, or a retry would find
         // one that nobody executes.
         if let Err(e) = self.persist_security_state(&mut inner) {
-            inner.security_state.audit_log.pop();
+            undo_audit(&mut inner);
             undo.restore(&mut inner);
             return Err(e);
         }
         if let Err(e) = self.commit_relay_locked(&mut inner, undo, &[thread_ev, run_ev]) {
-            inner.security_state.audit_log.pop();
+            undo_audit(&mut inner);
+            // The file already says the run was created. If this fails too, the next save of the
+            // security state corrects it.
+            if let Err(e) = self.persist_security_state(&mut inner) {
+                tracing::error!(code = %e.code, "audit of an unsaved run is still on disk");
+            }
             return Err(e);
         }
 

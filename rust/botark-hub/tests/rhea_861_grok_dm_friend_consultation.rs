@@ -306,6 +306,11 @@ impl Env {
         let seqs: Vec<u64> = mem["events"].as_array().unwrap().iter().map(|e| e["logSeq"].as_u64().unwrap()).collect();
         assert!(seqs.windows(2).all(|w| w[1] - w[0] == 1), "{seqs:?}");
         assert_eq!(seqs.last().copied(), mem["latestLogSeq"].as_u64());
+        // The audit names no run that was never saved.
+        let audits = files.load_security_state().unwrap().unwrap().audit_log;
+        for a in audits.iter().filter(|a| a.action == "collab.run_created") {
+            assert!(self.runs().iter().any(|r| a.resource_id.as_ref() == Some(&r.run_id)), "{a:?}");
+        }
         // Every message has its text, and memory holds no text of a message that was not saved.
         let inner = self.hub().inner.read().unwrap();
         let mut used: Vec<&String> = inner.event_log.messages_by_conversation.values().flatten()
@@ -1380,6 +1385,15 @@ async fn a_run_that_was_not_saved_was_not_sent() {
             }
             let env = Env::new().await;
             let msg = env.say("问一下 Gemini Main：1+1 等于几").await;
+            // A full audit log: adding an entry drops the oldest one.
+            const FULL: usize = 4096;
+            {
+                let mut inner = env.hub().inner.write().unwrap();
+                let log = &mut inner.security_state.audit_log;
+                let mut filler = log[0].clone();
+                filler.action = "test.filler".into();
+                log.resize(FULL, filler);
+            }
             let hits = Arc::new(AtomicU64::new(0));
             let h = hits.clone();
             env.refuse_saves(move |s| {
@@ -1395,6 +1409,11 @@ async fn a_run_that_was_not_saved_was_not_sent() {
             assert_eq!(env.calls(), 0, "{name}: nothing may leave the Hub");
             assert!(env.runs().iter().all(|r| r.state.is_terminal()), "{name}: {:?}", env.runs());
             assert_eq!(env.runs().len(), usize::from(name != "create"), "{name}");
+            // What a restarted Hub would read.
+            let files = EncryptedFileStorageBackend::new(&env.dir, &env.master, HUB).unwrap();
+            let audits = files.load_security_state().unwrap().unwrap().audit_log;
+            let created = audits.iter().filter(|a| a.action == "collab.run_created").count();
+            assert_eq!((audits.len(), created), (FULL, env.runs().len()), "{name}");
             env.assert_log_is_durable();
             let hop2 = env.lease().await;
             let p = hop2["prompt"].as_str().unwrap();
@@ -1410,17 +1429,19 @@ async fn a_run_that_was_not_saved_was_not_sent() {
     }
 }
 
-/// Adds SideBot, a Grok bot on the same desktop. Returns both route keys.
-async fn add_side_bot(env: &Env) -> Value {
-    let side = format!("{HUB}::grok::{ACCT}::grok-side");
-    let (st, v) = env.post(&env.mac, "/directory/bots/batch", json!({"atomic": true, "bots": [{
-        "providerId": "grok", "botId": "grok-side", "displayName": "SideBot",
+/// Adds Grok bots on the same desktop. Returns all route keys, the main bot first.
+async fn add_desktop_bots(env: &Env, names: &[&str]) -> Value {
+    let bots: Vec<Value> = names.iter().map(|name| json!({
+        "providerId": "grok", "botId": format!("grok-{}", name.to_lowercase()), "displayName": name,
         "locality": "desktop_local_node", "executionNodeId": NODE,
         "visibilityScope": "owner_only", "connectorState": "ready",
         "acceptsDelegation": true, "capabilities": ["chat"]
-    }]})).await;
+    })).collect();
+    let (st, v) = env.post(&env.mac, "/directory/bots/batch", json!({"atomic": true, "bots": bots})).await;
     assert_eq!(st, 201, "{v}");
-    let keys = json!([env.grok, side]);
+    let mut keys = vec![env.grok.clone()];
+    keys.extend(names.iter().map(|n| format!("{HUB}::grok::{ACCT}::grok-{}", n.to_lowercase())));
+    let keys = json!(keys);
     let (st, v) = env.post(&env.mac, "/nodes/status", json!({
         "nodeId": NODE, "displayName": "Owner Mac", "platform": "mac", "status": "online",
         "exposedBotKeys": keys, "directDmBotKeys": keys
@@ -1431,29 +1452,41 @@ async fn add_side_bot(env: &Env) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withdrawing_one_bot_does_not_end_the_poll_for_the_others() {
-    let env = Env::new().await;
-    let keys = add_side_bot(&env).await;
-    let body = json!({"waitMs": 15_000, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
-    let path = format!("/nodes/{NODE}/collab-jobs/claim");
-    // SideBot is working on a turn, so withdrawing it also ends that turn and wakes the poll.
-    let (st, v) = env.post(&env.web, "/conversations/direct", json!({ "targetRouteKey": keys[1] })).await;
-    assert_eq!(st, 201, "{v}");
-    let side_conv = v["conversation"]["conversationId"].as_str().unwrap();
-    let (st, v) = env.post(&env.web, &format!("/conversations/{side_conv}/messages"), json!({ "text": "你好" })).await;
-    assert_eq!(st, 201, "{v}");
-    let (_, v) = env.post(&env.mac, &path, body.clone()).await;
-    assert_eq!(v["leases"][0]["targetRouteKey"], keys[1], "{v}");
-    let ((st, v), _) = tokio::join!(env.post(&env.mac, &path, body.clone()), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let side = keys[1].as_str().unwrap().replace(':', "%3A");
-        let (st, v) = env.post(&env.web, &format!("/directory/bots/{side}/revoke"), json!({})).await;
-        assert_eq!(st, 200, "{v}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        env.say("你好").await;
-    });
-    assert_eq!((st, v["leases"][0]["targetRouteKey"].as_str()), (200, Some(env.grok.as_str())), "{v}");
-    // A new request for the withdrawn bot is still refused.
-    assert_eq!(env.post(&env.mac, &path, body).await.0, 403);
+    for all in [false, true] {
+        let env = Env::new().await;
+        let keys = add_desktop_bots(&env, &["SideBot"]).await;
+        let body = json!({"waitMs": 15_000, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
+        let path = format!("/nodes/{NODE}/collab-jobs/claim");
+        // SideBot is working on a turn, so withdrawing it also ends that turn and wakes the poll.
+        let (st, v) = env.post(&env.web, "/conversations/direct", json!({ "targetRouteKey": keys[1] })).await;
+        assert_eq!(st, 201, "{v}");
+        let side_conv = v["conversation"]["conversationId"].as_str().unwrap();
+        let (st, v) = env.post(&env.web, &format!("/conversations/{side_conv}/messages"), json!({ "text": "你好" })).await;
+        assert_eq!(st, 201, "{v}");
+        let (_, v) = env.post(&env.mac, &path, body.clone()).await;
+        assert_eq!(v["leases"][0]["targetRouteKey"], keys[1], "{v}");
+        let poll = if all {
+            json!({"waitMs": 15_000, "exposedBotKeys": [keys[1]], "directDmBotKeys": [keys[1]]})
+        } else {
+            body.clone()
+        };
+        let ((st, v), _) = tokio::join!(env.post(&env.mac, &path, poll), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let side = keys[1].as_str().unwrap().replace(':', "%3A");
+            let (st, v) = env.post(&env.web, &format!("/directory/bots/{side}/revoke"), json!({})).await;
+            assert_eq!(st, 200, "{v}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            env.say("你好").await;
+        });
+        if all {
+            // Nothing is left to wait for, and the node must hear that its grant is gone.
+            assert_eq!((st, v["error"]["code"].as_str().or(v["code"].as_str())), (403, Some("NODE_LEASE_MISMATCH")), "{v}");
+        } else {
+            assert_eq!((st, v["leases"][0]["targetRouteKey"].as_str()), (200, Some(env.grok.as_str())), "{v}");
+        }
+        // A new request for the withdrawn bot is still refused.
+        assert_eq!(env.post(&env.mac, &path, body).await.0, 403);
+    }
 }
 
 /// The desktop gave up on a poll, but its connection is still open.
@@ -1478,11 +1511,175 @@ async fn an_abandoned_poll_does_not_take_the_job_from_a_newer_one() {
     }
 }
 
+/// The two kinds of work a claim can lease: the user's own turn, or a run for a consulted bot.
+async fn queue_work(env: &Env, run: bool, claim: impl AsyncFn()) {
+    if !run {
+        env.say("你好").await;
+        return;
+    }
+    env.say("问一下 SideBot：1+1 等于几").await;
+    claim().await; // Starts the consultation, which then waits for a lease.
+    env.wait_until("the run", |e| {
+        e.runs().last().is_some_and(|r| r.state == FriendCollabRunState::CompilingContext)
+    }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// Whom the saved log names as the holder of the only lease.
+fn saved_lease(env: &Env, run: bool) -> Option<String> {
+    let files = EncryptedFileStorageBackend::new(&env.dir, &env.master, HUB).unwrap();
+    let log = files.load_event_log().unwrap().unwrap();
+    if run {
+        assert_eq!(log.collab_runs.len(), 1);
+        return log.collab_run_internals[&log.collab_runs[0].run_id].lease_binding.clone();
+    }
+    assert_eq!(log.group_relay_jobs.len(), 1);
+    log.group_relay_jobs[0].lease_id.clone()
+}
+
+fn holder(device: &str, lease: &Value, run: bool) -> Option<String> {
+    let id = lease["leaseId"].as_str().unwrap();
+    Some(if run {
+        botark_hub::crypto::sha256_hex(&format!("{device}:{NODE}:{id}"))
+    } else {
+        id.to_string()
+    })
+}
+
+/// An older request has woken up and is about to look for work when a newer one registers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_claim_wins_even_if_the_older_one_already_woke_up() {
+    for run in [false, true] {
+        let env = Env::new().await;
+        let keys = add_desktop_bots(&env, &["SideBot"]).await;
+        let node = env.hub().inner.read().unwrap().event_log.execution_nodes[0].clone();
+        let ctx = botark_hub::models::RequestContext {
+            tenant_id: node.tenant_id,
+            account_id: node.account_id,
+            actor_id: node.owner_id,
+            device_id: node.device_id,
+            peer_id: None,
+        };
+        let engine = DelegationEngine::new();
+        let body = json!({"maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
+        // What the endpoint does on arrival (`woken` false) and after each wake-up.
+        let step = |ticket: u64, woken: bool| {
+            env.hub().relay_claim_step(&engine, &ctx, NODE, &body, ticket, woken).unwrap().0
+        };
+        let (old, new) = (env.hub().relay_claim_ticket(), env.hub().relay_claim_ticket());
+        assert!(step(old, false).is_empty() && step(new, false).is_empty());
+        queue_work(&env, run, async || assert!(step(new, true).is_empty())).await;
+
+        assert!(step(old, true).is_empty(), "run={run}: woken before, claims after");
+        assert!(step(old, false).is_empty(), "run={run}: delayed between arrival and first look");
+        assert_eq!(saved_lease(&env, run), None);
+        let got = step(new, true);
+        assert_eq!(got.len(), 1, "run={run}");
+        assert_eq!(saved_lease(&env, run), holder(&ctx.device_id, &got[0], run));
+        assert!(step(old, true).is_empty() && step(new, true).is_empty());
+        env.assert_log_is_durable();
+    }
+}
+
+/// The other order: a newer request cannot register while an older one is saving its lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_is_locked_from_its_check_to_its_last_save() {
+    for run in [false, true] {
+        let env = Env::new().await;
+        let keys = add_desktop_bots(&env, &["SideBot"]).await;
+        let body = json!({"waitMs": 0, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
+        let path = format!("/nodes/{NODE}/collab-jobs/claim");
+        let claim = || env.post(&env.mac, &path, body.clone());
+        queue_work(&env, run, async || drop(claim().await)).await;
+        let node = env.hub().inner.read().unwrap().event_log.execution_nodes[0].clone();
+
+        let saving = Arc::new(tokio::sync::Notify::new());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let (s, gate, first) = (saving.clone(), Mutex::new(gate), AtomicBool::new(true));
+        env.refuse_saves(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                s.notify_one();
+                let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            }
+            false
+        });
+        let (old, new) = tokio::join!(claim(), async {
+            saving.notified().await;
+            assert!(env.hub().relay_claim_in_progress(&node.tenant_id, NODE), "run={run}");
+            let newer = claim();
+            let (newer, _) = tokio::join!(newer, async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                release.send(()).unwrap();
+            });
+            newer
+        });
+        env.allow_saves();
+        let leases = old.1["leases"].as_array().unwrap();
+        assert_eq!((old.0, leases.len(), new.0), (200, 1, 200), "run={run}: {old:?}");
+        assert_eq!(new.1["leases"], json!([]), "run={run}: one job, one lease");
+        assert_eq!(saved_lease(&env, run), holder(&node.device_id, &leases[0], run));
+    }
+}
+
+/// A refused request must not end the wait of the valid one before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_claim_replaces_nobody() {
+    let env = Env::new().await;
+    let (waiting, _) = tokio::join!(env.claim(15_000), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let path = format!("/nodes/{NODE}/collab-jobs/claim");
+        let bad = json!({"waitMs": 0, "exposedBotKeys": [format!("{HUB}::grok::{ACCT}::nobody")]});
+        assert_eq!(env.post(&env.mac, &path, bad.clone()).await.0, 403);
+        assert_eq!(env.post(&env.mac, &path, json!({"waitMs": 0})).await.0, 400);
+        // Another device of the same owner does not own the node.
+        assert_eq!(env.post(&env.web, &path, json!({"waitMs": 0, "exposedBotKeys": [env.grok]})).await.0, 403);
+        env.say("你好").await;
+    });
+    assert_eq!(waiting.len(), 1);
+}
+
+/// Leases that are already saved reach the node although a later save in the same claim fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_save_keeps_the_leases_saved_before_it() {
+    let env = Env::new().await;
+    let keys = add_desktop_bots(&env, &["SideBot", "NextBot"]).await;
+    let claim = || async {
+        let (st, v) = env.post(&env.mac, &format!("/nodes/{NODE}/collab-jobs/claim"), json!({
+            "waitMs": 0, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys
+        })).await;
+        (st, v["leases"].as_array().cloned().unwrap_or_default())
+    };
+    env.say("问一下 SideBot 和 NextBot：1+1 等于几").await;
+    assert_eq!(claim().await, (200, vec![]));
+    env.wait_until("two runs", |e| {
+        e.runs().iter().filter(|r| r.state == FriendCollabRunState::CompilingContext).count() == 2
+    }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    env.say("你好").await;
+    let bound = |s: &EventLogSnapshot| s.collab_run_internals.values().filter(|m| m.lease_binding.is_some()).count();
+
+    // The second run of the batch fails, then the user's turn after a run.
+    env.refuse_saves(move |s| bound(s) == 2);
+    let (st, first) = claim().await;
+    assert_eq!((st, first.len()), (200, 1), "{first:?}");
+    env.assert_log_is_durable();
+    env.refuse_saves(|s| s.group_relay_jobs.iter().any(|j| j.state == GroupRelayJobState::Claimed));
+    let (st, second) = claim().await;
+    assert_eq!((st, second.len()), (200, 1), "{second:?}");
+    assert!(second[0]["runId"].as_str().unwrap().starts_with("fcr_") && first[0]["runId"] != second[0]["runId"]);
+    assert_eq!(env.jobs()[1].1, GroupRelayJobState::Queued);
+    env.assert_log_is_durable();
+    env.allow_saves();
+    let (st, third) = claim().await;
+    assert_eq!((st, third.len(), third[0]["jobKind"].as_str()), (200, 1, Some("group_chat_relay")), "{third:?}");
+    env.assert_log_is_durable();
+}
+
 /// The consulted friend runs on the desktop, so the Hub sends by leasing the run to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_lease_that_was_not_saved_stays_claimable() {
     let env = Env::new().await;
-    let keys = add_side_bot(&env).await;
+    let keys = add_desktop_bots(&env, &["SideBot"]).await;
     let claim = |jobs: u64| env.post(&env.mac, "/nodes/node-r861-mac/collab-jobs/claim", json!({
         "waitMs": 0, "maxJobs": jobs, "exposedBotKeys": keys, "directDmBotKeys": keys
     }));
@@ -1512,7 +1709,7 @@ async fn a_run_lease_that_was_not_saved_stays_claimable() {
     assert_eq!(run.state, FriendCollabRunState::Dispatching);
     let lease = leases[0].clone();
 
-    // A lease that is already saved still reaches the node when a later one in the poll fails.
+    // Two ordinary turns queue up behind it; the answer still becomes a synthesis.
     env.say("你好").await;
     env.say("今天天气怎么样").await;
     for phase in ["accepted_by_platform", "streaming"] {

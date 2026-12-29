@@ -4885,31 +4885,23 @@ async fn handle_relay(
     // Register before inspecting either queue so notify_waiters cannot race the check.
     let signal = state.hub.relay_signal(&ctx.tenant_id);
     let mut changed = Box::pin(signal.notified());
-    let claim = |ctx: &RequestContext, body: &Value| {
-        let plans = state.hub.plan_relay_consults(&state.delegation, ctx, node, body);
-        let leases = state.hub.claim(ctx, node, body, &plans);
-        state.hub.spawn_pending_relay_consults(&state.delegation);
-        leases
-    };
+    let ticket = state.hub.relay_claim_ticket();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
-    let turn = state.hub.begin_relay_claim(&ctx, node);
-    let mut leases = claim(&ctx, &body)?;
-    let mut expired = wait == 0;
-    while leases.is_empty() && !expired {
-        expired = tokio::time::timeout_at(deadline, &mut changed).await.is_err();
+    let claim = |ctx: &RequestContext, woken: bool| {
+        state.hub.relay_claim_step(&state.delegation, ctx, node, &body, ticket, woken)
+    };
+    let (mut leases, _) = claim(&ctx, false)?;
+    let mut waiting = leases.is_empty() && wait > 0;
+    while waiting {
+        let expired = tokio::time::timeout_at(deadline, &mut changed).await.is_err();
         changed = Box::pin(signal.notified());
         // Recheck expiry, token rotation, scope and device binding before issuing a lease.
         let (_, current) = auth_device(&state.hub, &headers, "sync:write")?;
-        if !state.hub.is_newest_relay_claim(&current, node, turn) {
-            break;
-        }
-        // Withdrawing one bot must not refuse this request for the others. Keep waiting, because
+        // Withdrawing one bot must not refuse this request for the others: keep waiting, because
         // the node would only repeat it with the old list until its next heartbeat.
-        let offered = state.hub.still_offered(&current, node, &body);
-        leases = claim(&current, &offered)?;
-        if offered == body {
-            break;
-        }
+        let keep_waiting;
+        (leases, keep_waiting) = claim(&current, true)?;
+        waiting = keep_waiting && !expired;
     }
     Ok(json_ok(
         StatusCode::OK,

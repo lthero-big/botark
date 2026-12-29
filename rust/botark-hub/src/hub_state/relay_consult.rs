@@ -617,13 +617,15 @@ impl HubEngine {
         &self,
         job: &GroupRelayJobRecord,
     ) -> HubResult<Option<tokio::sync::OwnedSemaphorePermit>> {
-        let slots = Arc::clone(
-            self.consult_slots
-                .lock()
-                .unwrap()
-                .entry(job.tenant_id.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CONSULTS))),
-        );
+        let slots = {
+            let mut all = self.consult_slots.lock().unwrap();
+            // Permits and waiters hold their semaphore, so an unshared one is idle.
+            all.retain(|_, s| Arc::strong_count(s) > 1);
+            Arc::clone(
+                all.entry(job.tenant_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CONSULTS))),
+            )
+        };
         let slot = slots.acquire_owned();
         tokio::pin!(slot);
         loop {

@@ -562,74 +562,105 @@ impl HubEngine {
             .ok_or_else(|| denied("NODE_LEASE_MISMATCH"))
     }
 
-    /// Registers a claim request of this node and returns its number. A node has one request open
-    /// at a time, so an older one still waiting was abandoned, perhaps behind a proxy that keeps
-    /// the connection up. Giving it a lease would lose the job until the lease expires.
-    pub(crate) fn begin_relay_claim(&self, ctx: &RequestContext, nid: &str) -> u64 {
-        if self.relay_node(ctx, nid).is_err() {
-            return 0; // Not this device's node: `claim` refuses the request.
+    /// Orders claim requests by arrival. Numbers are never reused, whichever node they belong to.
+    #[doc(hidden)]
+    pub fn relay_claim_ticket(&self) -> u64 {
+        self.relay_claim_tickets.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// The claim state of a node. Whoever locks it is the only one claiming for that node.
+    fn relay_claim_slot(&self, tenant_id: &str, nid: &str) -> Arc<std::sync::Mutex<u64>> {
+        let key = (tenant_id.to_string(), nid.to_string());
+        let mut slots = self.relay_claim_slots.lock().unwrap();
+        if let Some(slot) = slots.get(&key) {
+            return Arc::clone(slot);
         }
-        let mut turns = self.relay_claim_turns.lock().unwrap();
-        let turn = turns.entry((ctx.tenant_id.clone(), nid.to_string())).or_default();
-        *turn += 1;
-        *turn
+        // A new node is a good moment to forget those whose device is gone.
+        let inner = self.inner.read().unwrap();
+        slots.retain(|(tenant, node), slot| {
+            Arc::strong_count(slot) > 1
+                || inner.event_log.execution_nodes.iter().any(|n| {
+                    n.tenant_id == *tenant
+                        && n.node_id == *node
+                        && Self::ensure_device_active_locked(&inner, tenant, &n.device_id, true)
+                            .is_ok()
+                })
+        });
+        Arc::clone(slots.entry(key).or_default())
     }
 
-    pub(crate) fn is_newest_relay_claim(&self, ctx: &RequestContext, nid: &str, turn: u64) -> bool {
-        let turns = self.relay_claim_turns.lock().unwrap();
-        turns.get(&(ctx.tenant_id.clone(), nid.to_string())) == Some(&turn)
+    /// For tests: a claim for this node is between its checks and the end of its commit.
+    #[doc(hidden)]
+    pub fn relay_claim_in_progress(&self, tenant_id: &str, nid: &str) -> bool {
+        self.relay_claim_slot(tenant_id, nid).try_lock().is_err()
     }
 
-    /// The claim request without the bots this node no longer advertises.
-    pub(crate) fn still_offered(&self, ctx: &RequestContext, nid: &str, body: &Value) -> Value {
-        let mut body = body.clone();
-        if let Ok(node) = self.relay_node(ctx, nid) {
-            let exposed = |k: &Value| node.exposed_bot_keys.iter().any(|x| k == x);
-            let direct = |k: &Value| node.direct_dm_bot_keys.iter().any(|x| k == x) || exposed(k);
-            if let Some(keys) = body.get_mut("exposedBotKeys").and_then(Value::as_array_mut) {
-                keys.retain(exposed);
-            }
-            if let Some(keys) = body.get_mut("directDmBotKeys").and_then(Value::as_array_mut) {
-                keys.retain(direct);
-            }
-        }
-        body
+    /// One look at the queues, on arrival or after a wake-up. Planning reads the directory first,
+    /// outside the claim lock.
+    #[doc(hidden)]
+    pub fn relay_claim_step(
+        self: &Arc<Self>,
+        delegation: &Arc<crate::delegation::DelegationEngine>,
+        ctx: &RequestContext,
+        nid: &str,
+        body: &Value,
+        ticket: u64,
+        woken: bool,
+    ) -> HubResult<(Vec<Value>, bool)> {
+        let plans = self.plan_relay_consults(delegation, ctx, nid, body);
+        let result = self.claim(ctx, nid, body, &plans, ticket, woken);
+        self.spawn_pending_relay_consults(delegation);
+        result
     }
 
-    pub(crate) fn claim(
+    /// Returns the leases, and whether the request should keep waiting because some of its bots
+    /// were withdrawn since it arrived.
+    ///
+    /// The node's claim lock is held from the ticket check to the last commit, so a newer request
+    /// registers either before this one is checked, which then gets nothing, or after everything
+    /// it leased is saved. Lock order: claim slot, relay jobs, state. Nothing here awaits.
+    fn claim(
         &self,
         ctx: &RequestContext,
         nid: &str,
         body: &Value,
         plans: &HashMap<String, RelayConsultPlan>,
-    ) -> HubResult<Vec<Value>> {
-        let exposed_keys_opt = body.get("exposedBotKeys").and_then(|v| v.as_array());
-        let direct_dm_keys_opt = body.get("directDmBotKeys").and_then(|v| v.as_array());
-        if exposed_keys_opt.is_none() && direct_dm_keys_opt.is_none() {
+        ticket: u64,
+        woken: bool,
+    ) -> HubResult<(Vec<Value>, bool)> {
+        let requested = |k: &str| body.get(k).and_then(Value::as_array).cloned();
+        let (exposed_req, direct_req) = (requested("exposedBotKeys"), requested("directDmBotKeys"));
+        if exposed_req.is_none() && direct_req.is_none() {
             return Err(HubError::invalid_input(
                 "exposedBotKeys or directDmBotKeys required",
             ));
         }
-        let empty_vec: Vec<Value> = Vec::new();
-        let keys = exposed_keys_opt.unwrap_or(&empty_vec);
-        let direct_dm_keys = direct_dm_keys_opt.unwrap_or(&empty_vec);
+        let mut keys = exposed_req.unwrap_or_default();
+        let mut direct_dm_keys = direct_req.unwrap_or_default();
         let limit = body["maxJobs"].as_u64().unwrap_or(1).clamp(1, 4) as usize;
+        self.relay_node(ctx, nid)?; // Only the node's own device may touch its claim state.
+        let slot = self.relay_claim_slot(&ctx.tenant_id, nid);
+        let mut newest = slot.lock().unwrap_or_else(|e| e.into_inner());
         let mut jobs = self.relay.lock().unwrap();
         let node = self.relay_node(ctx, nid)?;
-        if keys.iter().any(|key| {
-            !key.as_str()
-                .is_some_and(|s| node.exposed_bot_keys.iter().any(|k| k == s))
-        }) {
+        let asked = keys.len() + direct_dm_keys.len();
+        let exposed = |k: &Value| node.exposed_bot_keys.iter().any(|x| k == x);
+        keys.retain(exposed);
+        direct_dm_keys.retain(|k| node.direct_dm_bot_keys.iter().any(|x| k == x) || exposed(k));
+        let offered = keys.len() + direct_dm_keys.len();
+        // A new request must name only what the node advertises. One that was already waiting
+        // goes on for the bots it has left, and fails once it has none.
+        let withdrawn = offered < asked;
+        if withdrawn && (!woken || offered == 0) {
             return Err(denied("NODE_LEASE_MISMATCH"));
         }
-        if direct_dm_keys.iter().any(|key| {
-            !key.as_str().is_some_and(|s| {
-                node.direct_dm_bot_keys.iter().any(|k| k == s)
-                    || node.exposed_bot_keys.iter().any(|k| k == s)
-            })
-        }) {
-            return Err(denied("NODE_LEASE_MISMATCH"));
+        // A node has one request open at a time, so an older one was abandoned, perhaps behind a
+        // proxy that keeps its connection up. A lease given to it would be lost until it expires.
+        if ticket < *newest {
+            return Ok((Vec::new(), false));
         }
+        *newest = ticket; // Only a valid request gets here.
+        let (keys, direct_dm_keys) = (&keys, &direct_dm_keys);
         let mut leases = vec![];
         for (id, j) in jobs.iter_mut() {
             if j.source.tenant_id != ctx.tenant_id || j.owner.is_some() || now_ms() >= j.deadline {
@@ -674,7 +705,7 @@ impl HubEngine {
                     // Leases already saved must still reach the node.
                     Err(e) if !leases.is_empty() => {
                         tracing::warn!(code = %e.code, "claim stopped early");
-                        return Ok(leases);
+                        return Ok((leases, false));
                     }
                     Err(e) => return Err(e),
                 };
@@ -768,7 +799,8 @@ impl HubEngine {
                 Err(e) => tracing::warn!(code = %e.code, "claim stopped early"),
             }
         }
-        Ok(leases)
+        let keep_waiting = withdrawn && leases.is_empty();
+        Ok((leases, keep_waiting))
     }
 
     /// Controlled one-time attachment fetch for Local Relay (`GET /api/hub/v1/nodes/{node}/collab-jobs/{lease}/attachments/{attachment_id}`).
