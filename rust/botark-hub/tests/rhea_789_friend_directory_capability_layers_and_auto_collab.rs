@@ -667,6 +667,16 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
     .await;
     assert_eq!(st, 201);
 
+    // A collab-only poll must not pick up a pending private message, even
+    // when it runs before both parallel consultations have entered the queue.
+    let claim_url = format!("{api}/nodes/{node_id}/collab-jobs/claim");
+    let (st, collab_only) = post_json(
+        &client, &claim_url, &tok_mac,
+        json!({"waitMs": 0, "exposedBotKeys": [grok_rk, muse_rk]}),
+    ).await;
+    assert_eq!(st, 200);
+    assert_eq!(collab_only["leases"].as_array().unwrap().len(), 0);
+
     // Create a separate source DM (as if talking to Gemini API Key)
     let (st, src_conv) = post_json(
         &client,
@@ -850,6 +860,14 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
         .contains("MuseCollab"));
 
     assert_eq!(worker_handle.await.unwrap(), 2);
+
+    let (st, private) = post_json(
+        &client, &claim_url, &tok_mac,
+        json!({"waitMs": 0, "directDmBotKeys": [grok_rk]}),
+    ).await;
+    assert_eq!(st, 200);
+    assert_eq!(private["leases"][0]["jobPurpose"], "direct_dm");
+    assert_eq!(private["leases"][0]["conversationId"], primary_dm_id);
 
     // Verify primary Direct DM conversation has ZERO contamination from auto-collab replies!
     let (st, dm_snap) = get_json(

@@ -2147,7 +2147,12 @@ impl HubEngine {
             let rk_json = json!(snap.target_route_key);
             let key_authorized_for_purpose = match snap.job_purpose {
                 RelayJobPurpose::DirectDm => {
-                    (direct_dm_keys.contains(&rk_json) || keys.contains(&rk_json))
+                    // Only legacy nodes without a separate DM capability may
+                    // use exposedBotKeys as a fallback. Once the node advertises
+                    // DM routes, a collab-only poll cannot consume private jobs.
+                    let legacy = node.direct_dm_bot_keys.is_empty()
+                        && body.get("directDmBotKeys").is_none();
+                    (direct_dm_keys.contains(&rk_json) || (legacy && keys.contains(&rk_json)))
                         && (node.direct_dm_bot_keys.contains(&snap.target_route_key)
                             || node.exposed_bot_keys.contains(&snap.target_route_key))
                 }
