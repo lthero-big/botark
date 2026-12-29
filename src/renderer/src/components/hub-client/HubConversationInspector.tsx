@@ -20,7 +20,7 @@ import { PaneHeader } from '@/components/layout/PaneHeader'
 import { formatHeartbeatAge, formatNodePlatformLabel } from '@/components/add-bot/CloudConnectorPanel'
 import { HubGeminiConfigSection } from '@/components/gemini/GeminiInfoSections'
 import { Section } from '@/components/info/Section'
-import { BotAvatar } from '@/components/ui/Avatar'
+import { HubBotAvatar } from '@/components/unified-bot/HubBotAvatar'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { cn } from '@/lib/cn'
@@ -236,7 +236,7 @@ export function HubConversationInspector() {
                     className="space-y-2 py-2.5 first:pt-0.5 last:pb-0.5"
                   >
                     <div className="flex items-center gap-2.5">
-                      <BotAvatar
+                      <HubBotAvatar
                         emoji=""
                         seed={routeKey}
                         platformId={platformId}

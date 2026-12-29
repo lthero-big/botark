@@ -3,6 +3,7 @@ import { HarkProjects } from '../hark/HarkProjects'
 import { Bell, BellRing, BookOpen, Check, ChevronRight, Eye, Globe, Pin, PinOff, RefreshCw } from 'lucide-react'
 import { memo, useEffect, useMemo, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
+import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { getPlatformInspector } from '@/components/info/platformInspector'
 import { ArkComposeNewSvg, ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
@@ -221,6 +222,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
     <PaneHeader className="grid grid-cols-[36px_minmax(0,1fr)_36px] items-center gap-2 px-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(0,1fr)] sm:gap-3">
       {/* Left track: optional wide-screen activity; keeps center capsule mathematically centered */}
       <div className="flex min-w-0 items-center justify-start overflow-hidden">
+        <OpenSidebarButton />
         {(bot.platformId === 'hark' || Boolean(activityLine)) && !documentCanvasOpen && (
           <div className={cn('hidden min-w-0 items-center gap-2', infoOpen ? '2xl:flex' : 'xl:flex')}>
             {bot.platformId === 'hark' && <HarkProjects key={bot.activeAccountId} botId={bot.id} compact />}

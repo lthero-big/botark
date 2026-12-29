@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { Archive, ArchiveRestore, ArrowUp, ChevronRight, Volume2, VolumeX } from 'lucide-react'
 import type { PeerRoomView as PeerRoom } from '@shared/peerSync'
+import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
 import { ArkDrawerToggleSvg, ArkRelayOrbSvg } from '@/components/ui/ArkGlyphs'
@@ -42,7 +43,7 @@ function CreateRoom({ onCreated }: { onCreated: (roomId: string) => void }) {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PaneHeader>
-        <span />
+        <OpenSidebarButton />
       </PaneHeader>
       <div className="flex min-h-0 flex-1 overflow-y-auto px-6 pb-8">
         <form
@@ -171,7 +172,9 @@ function RoomConversation({ room }: { room: PeerRoom }) {
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       <PaneHeader className="gap-3 pr-3">
-        <div className="no-drag flex min-w-0 flex-1 items-center gap-2" />
+        <div className="no-drag flex min-w-0 flex-1 items-center gap-2">
+          <OpenSidebarButton />
+        </div>
         <button
           type="button"
           data-capsule

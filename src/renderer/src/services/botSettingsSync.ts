@@ -123,6 +123,20 @@ export function compareBotSettings(
 const isStale = (hubBot: HubBotDirectoryItem, baseline: BotSettingsBaseline | undefined) =>
   hubBot.configVersion !== undefined && hubBot.configVersion < (baseline?.configVersion ?? 0)
 
+/** This Mac's Bots whose name or avatar was changed here and is not on the Hub yet, for the user. */
+export function describeUnsentBotSettings(scopeKey: string, routeKeys: ReadonlyMap<string, string>): string {
+  const changed = { name: '', avatar: '' }
+  for (const bot of useBotStore.getState().bots) {
+    const routeKey = routeKeys.get(bot.id)
+    const hubBot = findOwnLocalHubBot(routeKey)
+    if (!routeKey || !hubBot) continue
+    const { name, avatar } = compareBotSettings(bot, hubBot, getBotSettingsBaseline(scopeKey, routeKey))
+    if (name.decision === 'push' && botNameFits(bot.name)) changed.name += `「${bot.name}」`
+    if (avatar.decision === 'push') changed.avatar += `「${bot.name}」`
+  }
+  return [changed.name && `改名${changed.name}`, changed.avatar && `头像${changed.avatar}`].filter(Boolean).join('、')
+}
+
 export interface BotSettingsConflicts {
   readonly name?: { readonly mine: string; readonly hub: string }
   readonly avatar?: { readonly mine: BotCharacter; readonly hub: BotCharacter }

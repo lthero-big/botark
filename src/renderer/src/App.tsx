@@ -908,6 +908,21 @@ export default function App() {
     )
   }
 
+  const pageKey =
+    settingsOpen
+      ? 'settings'
+      : liveRunsOpen
+        ? 'live-runs'
+        : canvasOpen || showWorkspaceDefault
+          ? 'canvas'
+          : hubConversationSelected
+            ? `hub-conv:${activeHubConvId}`
+            : creatingPeerRoom
+              ? 'new-peer-room'
+              : selectedPeerRoomId
+                ? `peer-room:${selectedPeerRoomId}`
+                : selectedPeerId ?? selectedBotId
+
   return (
     <>
       <div className="relative isolate flex h-full flex-col" data-testid="botark-unified-app">
@@ -938,6 +953,7 @@ export default function App() {
         <ToastHost />
         <div className="min-h-0 flex-1">
           <AppShell
+            pageKey={pageKey}
             asideOpen={infoOpen}
             sidebar={<Sidebar onAddBot={() => setAddBotOpen(true)} />}
             main={
@@ -951,19 +967,7 @@ export default function App() {
                         ? desktopCopy('工作台', 'Workspace')
                         : desktopCopy('对话区', 'Conversation')
                 }
-                resetKey={
-                  settingsOpen
-                    ? 'settings'
-                    : liveRunsOpen
-                      ? 'live-runs'
-                      : canvasOpen || showWorkspaceDefault
-                        ? 'canvas'
-                        : hubConversationSelected
-                          ? `hub-conv:${activeHubConvId}`
-                          : selectedPeerRoomId
-                            ? `peer-room:${selectedPeerRoomId}`
-                            : selectedPeerId ?? selectedBotId
-                }
+                resetKey={pageKey}
               >
                 <Suspense fallback={null}>
                   {settingsOpen ? (

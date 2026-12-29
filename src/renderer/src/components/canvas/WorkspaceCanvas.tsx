@@ -5,14 +5,17 @@ import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBadge'
+import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
 import { PaneHeader } from '@/components/layout/PaneHeader'
-import { AccountAvatar, BotAvatar } from '@/components/ui/Avatar'
+import { AccountAvatar } from '@/components/ui/Avatar'
+import { HubBotAvatar } from '@/components/unified-bot/HubBotAvatar'
 import { ArkPromptSparkSvg, ArkRelayOrbSvg, ArkWorkspaceVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { IconButton } from '@/components/ui/IconButton'
 import { SegmentedControl, type SegmentedOption } from '@/components/ui/SegmentedControl'
 import { cn } from '@/lib/cn'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
+import { resolveDmPrimaryBotRoute } from '@/lib/botDisplayName'
 import { formatConversationPreviewText } from '@/lib/hubMessageParser'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { shortcutLabel } from '@/lib/shortcuts'
@@ -237,13 +240,13 @@ function MultiSourceSyncOverviewCard() {
         <div className="mt-3 grid gap-2 sm:grid-cols-2">
           {recentSynced.map((conv) => {
             const fullConv = hubScope.conversationsById[conv.conversationId]
-            const botP = fullConv?.participants.find((p) => p.kind === 'bot')
-            const routeKey = botP?.route ? buildBotRouteKey(botP.route) : undefined
+            const route = conv.kind === 'dm' ? resolveDmPrimaryBotRoute(hubScope, conv, fullConv) : null
+            const routeKey = route ? buildBotRouteKey(route) : undefined
             const dirBot = routeKey
               ? hubScope.bots.find((b) => buildBotRouteKey(b.route) === routeKey)
               : undefined
-            const platformId: PlatformId = isKnownPlatformId(botP?.route?.providerId)
-              ? botP.route.providerId
+            const platformId: PlatformId = isKnownPlatformId(route?.providerId)
+              ? route.providerId
               : 'grok'
             const availability =
               conv.kind === 'dm'
@@ -265,7 +268,7 @@ function MultiSourceSyncOverviewCard() {
                 onClick={() => openSyncedConversation(conv.conversationId)}
                 className="press flex items-center gap-2.5 rounded-xl border border-line bg-main px-3 py-2 text-left transition-colors hover:bg-hover"
               >
-                <BotAvatar
+                <HubBotAvatar
                   emoji=""
                   seed={routeKey ?? conv.conversationId}
                   platformId={platformId}
@@ -460,6 +463,7 @@ export function WorkspaceCanvas() {
     <div className="flex min-h-0 flex-1 flex-col bg-main">
       <PaneHeader className="justify-between border-b border-line px-4">
         <div className="flex items-center gap-2">
+          <OpenSidebarButton />
           <ArkWorkspaceVaultSvg className="size-[18px] text-ink" />
           <h1 className="text-[15px] font-semibold tracking-tight text-ink">{desktopCopy('工作台', 'Workspace')}</h1>
         </div>
