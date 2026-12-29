@@ -461,7 +461,20 @@ impl HubEngine {
             }
             moved_route_keys.push(bot.route_key.clone());
         }
+        Self::push_audit(
+            &mut inner,
+            "bot_group.deleted",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            None,
+            Some("bot_group"),
+            Some(group_id),
+            Some("OK"),
+        );
         self.persist_event_log(&inner)?;
+        self.persist_security_state(&mut inner)?;
         Ok(BotGroupDeletion {
             config_seq,
             moved_to_group_id,

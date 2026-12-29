@@ -480,7 +480,7 @@ const HubConversationRow = memo(function HubConversationRow({
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
   const view = useBotGroups()
   const { groups } = view
-  // A DM is shown in its Bot's group on every device; anything else is grouped on this device only.
+  // With shared groups a DM is shown in its Bot's group on every device, and group chats have no group.
   const followsBot = Boolean(view.target) && conv.kind === 'dm'
   const appearanceVersion = useHubBotAppearanceVersion()
   void appearanceVersion
@@ -610,7 +610,7 @@ const HubConversationRow = memo(function HubConversationRow({
       {followsBot && hubBot && (
         <HubBotGroupItems view={view} bot={hubBot} testIdSuffix={conv.conversationId} onDone={() => setMenuOpen(false)} />
       )}
-      {!followsBot && groups.length > 0 && (
+      {!view.target && groups.length > 0 && (
         <>
           <MenuSeparator />
           <MenuLabel>移动到会话分组（仅本设备）</MenuLabel>
@@ -1098,6 +1098,22 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     )
   }
 
+  /** Bots whose row shows a problem of their own. A lost Hub connection is not one: it would mark every group. */
+  const countHubExceptions = (dms: readonly HubConversationPreview[], remoteBots: readonly HubBotDirectoryItem[]) => {
+    if (!hubScope || !hubConnected) return 0
+    const failing = new Set<string>()
+    for (const conv of dms) {
+      const bot = hubBotDirByRouteKey.get(dmRouteKey(conv) ?? '')
+      const tone = bot && resolveHubBotAvailability({ bot, nodes: hubScope.nodes }).dotTone
+      if (tone === 'error' || tone === 'attention') failing.add(bot!.routeKey)
+    }
+    for (const bot of remoteBots) {
+      const tone = summarizeHubBotAvailability(bot, hubScope.nodes, hubConnected, 'direct_dm').exceptionTone
+      if (tone === 'error' || tone === 'warning') failing.add(bot.routeKey)
+    }
+    return failing.size
+  }
+
   const renderHubConvLi = (conv: (typeof hubRows)[number]) => {
     const row = renderHubConv(conv, 'expanded')
     return row ? <li key={conv.conversationId}>{row}</li> : null
@@ -1287,6 +1303,8 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
       })),
     [filteredBots, groups, shared, hubRows, groupOfDm, remoteOnlyHubBots, view, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
   )
+  const unsentEdits = view.target?.mac && !hubConnected
+    ? unsentGroupEdits(view.target.scopeKey, (id) => localToRouteKey.get(id)) : 'none'
   const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
@@ -1435,6 +1453,14 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             </section>
           )}
 
+          {unsentEdits !== 'none' && (
+            <p role="status" data-testid="sidebar-unsent-group-edits" className="px-2 text-[11.5px] leading-4 text-status-attention-ink">
+              {unsentEdits === 'lost'
+                ? desktopCopy('分组改动还没同步，连接恢复后会自动同步。在那之前切换账号或退出登录，未同步的改名、移动和排序会丢失。', 'Group changes are not synced yet and will sync when you reconnect. If you switch accounts or sign out first, unsynced renames, moves and order are lost.')
+                : desktopCopy('分组改动还没同步，连接恢复后会自动同步。', 'Group changes are not synced yet and will sync when you reconnect.')}
+            </p>
+          )}
+
           {sections.map(({ group, bots: groupBots, dms, remoteBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
             // A match inside a collapsed group must not stay hidden.
             const isCollapsed = collapsed[group.id] === true && !normalizedQuery
@@ -1493,7 +1519,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                   exceptionCount={groupBots.filter((b) => {
                     const st = getBotStatus(b, accounts)
                     return st === 'error' || st === 'attention'
-                  }).length}
+                  }).length + countHubExceptions(dms, remoteBots)}
                   collapsed={isCollapsed}
                   onToggle={() => toggleGroup(group.id)}
                   onGroupDragStart={(e) => {
@@ -1607,7 +1633,8 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             const unassignedHubPreviews: typeof deduplicatedHubPreviews = []
             const hubPreviewsByGroupId = new Map<string, typeof deduplicatedHubPreviews>()
             for (const conv of deduplicatedHubPreviews) {
-              const localGid = getLocalHubConversationGroupId(activeScopeKey, conv.conversationId)
+              // Shared groups hold Bots, so their names are not repeated here for group chats.
+              const localGid = shared ? undefined : getLocalHubConversationGroupId(activeScopeKey, conv.conversationId)
               if (localGid && validGroupIds.has(localGid)) {
                 const bucket = hubPreviewsByGroupId.get(localGid) ?? []
                 bucket.push(conv)
