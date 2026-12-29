@@ -1,7 +1,9 @@
 package com.qybaihe.botark.service
 
-import java.io.IOException
 import com.qybaihe.botark.BuildConfig
+import com.qybaihe.botark.model.SyncedGroup
+import com.qybaihe.botark.tr
+import java.io.IOException
 import java.util.UUID
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
@@ -66,7 +68,22 @@ internal class Unauthorized(val errorCode: String? = null, val errorMessage: Str
     IOException(errorMessage ?: "Unauthorized")
 internal class NodeOffline(val queueable: Boolean) : IOException()
 internal class DirectDmUnsupported(val route: BotRoute, val officialWebUrl: String? = null) :
-    IOException("该本地 Bot 仅支持目录同步与本机/官网桥接，不支持远程直接私聊。")
+    IOException(tr("该本地 Bot 仅支持目录同步与本机/官网桥接，不支持远程直接私聊。"))
+internal enum class ConfigConflictTarget { BOT_RENAME, BOT_GROUP_MOVE, GROUP_RENAME }
+internal class HubConfigConflictException(
+    val target: ConfigConflictTarget,
+    val latestValue: String? = null
+) : HubRejected(
+    status = 409,
+    errorCode = "CONFIG_VERSION_CONFLICT",
+    errorMessage = tr("服务器配置已在其他设备更新，已刷新最新状态，请确认后再保存。")
+)
+internal data class BotGroupDeletionResult(
+    val deleted: Boolean,
+    val alreadyDeleted: Boolean = false,
+    val movedToGroupId: String? = null,
+    val movedBotRouteKeys: List<String> = emptyList()
+)
 internal const val NODE_NOTICE = "桌面本地执行节点离线，云端 Bot 可继续使用。"
 internal const val OFFLINE_QUEUE_FAIL_CLOSED = "fail_closed"
 internal const val OFFLINE_QUEUE_CANCELLABLE = "queue_cancellable"
@@ -151,36 +168,60 @@ internal fun parseRelayJobSnapshot(expectedRoom: String, obj: JsonObject): Relay
     )
 }
 
+internal fun describeRelayFailedStatus(errorCode: String?): String = tr(
+    when (errorCode?.trim()?.uppercase()) {
+        "COLLAB_PERMISSION_REVOKED", "BOT_REVOKED", "BOT_DISABLED" ->
+            "该 Bot 已禁用或授权已撤销，执行已终止。"
+        "CONNECTOR_NOT_READY" ->
+            "本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"
+        "PROVIDER_AUTH_EXPIRED" ->
+            "本机平台登录态已失效，请在桌面端重新登录后重试。"
+        "EXECUTION_NODE_OFFLINE", "NODE_OFFLINE" ->
+            "桌面本地执行节点离线，任务未完成。"
+        "DIRECT_DM_AUTOMATION_FORBIDDEN", "TARGET_NO_ISOLATED_SESSION", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE" ->
+            "该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"
+        "ISOLATED_ACCOUNT_DENIED" ->
+            "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+        "RATE_LIMITED" ->
+            "目标平台请求过于频繁，请稍后重试。"
+        "PROVIDER_TIMEOUT", "EXECUTION_TIMEOUT", "OFFLINE_QUEUE_TTL_EXPIRED" ->
+            "执行超时，请检查桌面节点与回复状态。"
+        else ->
+            "执行失败，请检查桌面节点与平台登录状态。"
+    }
+)
+
 internal fun describeRelayJobStatus(job: RelayJobSnapshot): String = when (job.state) {
-    "queued" -> "已排队，等待桌面执行节点认领…"
-    "queued_offline" -> "桌面节点离线，已加入离线队列（最长 15 分钟，可随时取消）"
-    "claimed" -> "桌面执行节点已认领，准备发送…"
+    "queued" -> tr("已排队，等待桌面执行节点认领…")
+    "queued_offline" -> tr("桌面节点离线，已加入离线队列（最长 15 分钟，可随时取消）")
+    "claimed" -> tr("桌面执行节点已认领，准备发送…")
     "running" -> when (job.progressPhase) {
-        "dispatching" -> "正在发送至本机 Bot…"
-        "accepted_by_platform" -> "平台已接收，等待回复…"
-        "streaming" -> "正在流式回复…"
-        else -> "本机 Bot 正在回复…"
+        "dispatching" -> tr("正在发送至本机 Bot…")
+        "accepted_by_platform" -> tr("平台已接收，等待回复…")
+        "streaming" -> tr("正在流式回复…")
+        else -> tr("本机 Bot 正在回复…")
     }
-    "waiting_approval" -> "等待平台安全审批，请在桌面端确认"
-    "completed" -> "回复已完成"
+    "waiting_approval" -> tr("等待平台安全审批，请在桌面端确认")
+    "completed" -> tr("回复已完成")
     "cancelled" -> when (job.cancellationOutcome) {
-        "queued_cancelled" -> "已取消排队中的任务"
-        "remote_interrupted" -> "已停止并中断上游生成"
-        "local_wait_aborted" -> "已取消本端等待（上游可能已接收）"
-        else -> "已取消本次执行"
+        "queued_cancelled" -> tr("已取消排队中的任务")
+        "remote_interrupted" -> tr("已停止并中断上游生成")
+        "local_wait_aborted" -> tr("已取消本端等待（上游可能已接收）")
+        else -> tr("已取消本次执行")
     }
-    "revoked_cancelled" -> "因权限或节点授权撤销，任务已中止"
+    "revoked_cancelled" -> tr("因权限或节点授权撤销，任务已中止")
     "timeout" -> if (job.errorCode == "OFFLINE_QUEUE_TTL_EXPIRED") {
-        "离线等待已超时（15 分钟），任务已终止"
+        tr("离线等待已超时（15 分钟），任务已终止")
     } else {
-        "执行超时，请检查桌面节点与回复状态"
+        tr("执行超时，请检查桌面节点与回复状态")
     }
-    "node_offline" -> "执行期间桌面节点离线，任务已中断"
-    "failed" -> job.errorMessage?.takeIf { it.isNotBlank() } ?: "执行失败，请检查桌面节点与平台登录状态"
-    else -> job.state
+    "node_offline" -> tr("执行期间桌面节点离线，任务已中断")
+    // Strict errorCode whitelist only: never pass raw job.errorMessage through to end users.
+    "failed" -> describeRelayFailedStatus(job.errorCode)
+    else -> tr("执行状态更新中…")
 }
 
-internal fun describeRelayEnqueueFailure(errorCode: String?): String =
+internal fun describeRelayEnqueueFailure(errorCode: String?): String = tr(
     when (errorCode?.trim()?.uppercase()) {
         "COLLAB_PERMISSION_REVOKED", "BOT_REVOKED", "BOT_DISABLED" ->
             "该 Bot 已禁用或授权已撤销，本地执行未启动。"
@@ -197,6 +238,7 @@ internal fun describeRelayEnqueueFailure(errorCode: String?): String =
         else ->
             "本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。"
     }
+)
 
 internal fun truncateUtf8Bytes(raw: String, maxBytes: Int): String {
     if (maxBytes <= 0 || raw.isEmpty()) return ""
@@ -227,6 +269,15 @@ internal fun interface HubPort {
     fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject
     fun requestAt(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?, timestamp: Long) =
         request(profile, path, bearer, body, id)
+    fun requestWithMethod(
+        profile: HubProfile,
+        method: String,
+        path: String,
+        bearer: String?,
+        body: JsonObject?,
+        id: String?,
+        timestamp: Long
+    ): JsonObject = requestAt(profile, path, bearer, body, id, timestamp)
 }
 
 internal class HttpsHub(
@@ -235,19 +286,47 @@ internal class HttpsHub(
     override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject =
         requestAt(profile, path, bearer, body, id, System.currentTimeMillis())
 
-    override fun requestAt(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?, timestamp: Long): JsonObject {
+    override fun requestAt(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?, timestamp: Long): JsonObject =
+        requestWithMethod(profile, if (body == null) "GET" else "POST", path, bearer, body, id, timestamp)
+
+    override fun requestWithMethod(
+        profile: HubProfile,
+        method: String,
+        path: String,
+        bearer: String?,
+        body: JsonObject?,
+        id: String?,
+        timestamp: Long
+    ): JsonObject {
         val url = profile.endpointUrl.toHttpUrl().newBuilder().addPathSegments("api/hub/v1")
         path.substringBefore('?').split('/').forEach { url.addPathSegment(it) }
         if ('?' in path) url.encodedQuery(path.substringAfter('?'))
         val builder = Request.Builder().url(url.build())
         bearer?.let { builder.header("Authorization", "Bearer $it") }
         id?.let { builder.header("Idempotency-Key", it) }
-        // Without these the Hub answers with the names and groups an old client reported.
-        if (path.startsWith("directory/bots")) builder.header("X-Hub-Capabilities", BOT_LIST_CAPABILITIES)
-        body?.let {
+        // Without these the Hub answers with the names and groups an old client reported,
+        // and treats groupId PATCHes as legacy client reports.
+        if (path.startsWith("directory/bots") || path.startsWith("bot-groups")) {
+            builder.header("X-Hub-Capabilities", BOT_LIST_CAPABILITIES)
+        }
+        val normalizedMethod = method.trim().uppercase()
+        val isMutating = normalizedMethod != "GET" && normalizedMethod != "HEAD"
+        if (isMutating) {
+            // Every mutating request (including bodyless DELETE) must carry anti-replay headers.
             builder.header("X-Hub-Timestamp", timestamp.toString())
                 .header("X-Hub-Nonce", UUID.randomUUID().toString())
-                .post(it.toString().toRequestBody("application/json".toMediaType()))
+        }
+        val jsonMediaType = "application/json".toMediaType()
+        when (normalizedMethod) {
+            "GET" -> builder.get()
+            "DELETE" -> if (body != null) {
+                builder.delete(body.toString().toRequestBody(jsonMediaType))
+            } else {
+                builder.delete()
+            }
+            "PATCH" -> builder.patch((body ?: buildJsonObject {}).toString().toRequestBody(jsonMediaType))
+            "PUT" -> builder.put((body ?: buildJsonObject {}).toString().toRequestBody(jsonMediaType))
+            else -> builder.post((body ?: buildJsonObject {}).toString().toRequestBody(jsonMediaType))
         }
         return http.newCall(builder.build()).execute().use { response ->
             val source = response.body!!.source()
@@ -322,14 +401,24 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     private val relayJobsByRoom = linkedMapOf<String, LinkedHashMap<String, RelayJobSnapshot>>()
     private val offlinePromptsByRoom = linkedMapOf<String, OfflineQueuePrompt>()
     private val authInvalidationListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+    private val stateChangeListeners = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
 
     internal fun observeAuthInvalidation(listener: () -> Unit): AutoCloseable {
         authInvalidationListeners.add(listener)
         return AutoCloseable { authInvalidationListeners.remove(listener) }
     }
 
+    internal fun observeStateChange(listener: () -> Unit): AutoCloseable {
+        stateChangeListeners.add(listener)
+        return AutoCloseable { stateChangeListeners.remove(listener) }
+    }
+
     private fun notifyAuthInvalidated() {
         authInvalidationListeners.forEach { it() }
+    }
+
+    private fun notifyStateChanged() {
+        stateChangeListeners.forEach { it() }
     }
 
     private fun ensurePasswordReady() {
@@ -539,8 +628,17 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     private fun serverNow() = now() + (offsetMs ?: 0L)
 
     // Public entry points are serialized per client. Replay at most once with the same id.
-    private fun call(path: String, token: String? = null, body: JsonObject? = null, id: String? = null): JsonObject {
-        fun request(bearer: String?) = port.requestAt(profile, path, bearer, body, id, serverNow())
+    private fun call(path: String, token: String? = null, body: JsonObject? = null, id: String? = null): JsonObject =
+        callWithMethod(if (body == null) "GET" else "POST", path, token, body, id)
+
+    private fun callWithMethod(
+        method: String,
+        path: String,
+        token: String? = null,
+        body: JsonObject? = null,
+        id: String? = null
+    ): JsonObject {
+        fun request(bearer: String?) = port.requestWithMethod(profile, method, path, bearer, body, id, serverNow())
         try {
             return try {
                 request(token)
@@ -881,7 +979,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         offlineQueueTtlMs: Long? = null) {
         ensurePasswordReady()
         if (state.grant?.syncWrite == false) {
-            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
         }
         check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
         require(state.previews.any { it.jsonObject.field("conversationId") == room })
@@ -922,7 +1020,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         ensurePasswordReady()
         check(!state.blocked && state.grant != null)
         if (state.grant?.syncWrite == false) {
-            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
         }
         require(route.hub == profile.hubId)
         val knownBot = state.botList?.bots?.firstOrNull { it.route == route }
@@ -997,6 +1095,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             directDmCapability = directDmCap
         )
         save(state.copy(previews = nextPreviews, botList = nextBotList))
+        notifyStateChanged()
         return DirectDmResult(
             conversationId = conversationId,
             created = created,
@@ -1030,7 +1129,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         ensurePasswordReady()
         check(!state.blocked && state.grant != null)
         if (state.grant?.syncWrite == false) {
-            throw HubRejected(403, "FORBIDDEN", "当前设备缺少写入权限（sync:write）")
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
         }
         require(conversationId.matches(SAFE_PATH_ID) && jobId.matches(SAFE_PATH_ID))
         require(state.previews.any { it.jsonObject.field("conversationId") == conversationId })
@@ -1089,6 +1188,380 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             expanded = state.expanded.filterKeys { it in ids },
             botList = prunedBotList))
         return ids
+    }
+
+    private fun requireSafeRouteSegment(segment: String) {
+        require(
+            segment.isNotBlank() &&
+                segment.length <= 128 &&
+                '/' !in segment &&
+                '\\' !in segment &&
+                '?' !in segment &&
+                '#' !in segment &&
+                ".." !in segment &&
+                "::" !in segment &&
+                segment.none { it.isISOControl() }
+        )
+    }
+
+    private fun requireOwnedRouteForWrite(route: BotRoute) {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
+        }
+        require(route.hub == profile.hubId)
+        if (route.account != profile.accountId) {
+            throw HubRejected(403, "FORBIDDEN", tr("不能修改其他账号的 Bot。"))
+        }
+        requireSafeRouteSegment(route.hub)
+        requireSafeRouteSegment(route.provider)
+        requireSafeRouteSegment(route.account)
+        requireSafeRouteSegment(route.bot)
+    }
+
+    private fun requireGroupWriteReady() {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
+        }
+    }
+
+    private fun refreshAfterConflict() {
+        try {
+            refreshBots()
+        } catch (e: Revoked) {
+            throw e
+        } catch (e: MustChangePassword) {
+            throw e
+        } catch (e: Unauthorized) {
+            throw e
+        } catch (e: javax.net.ssl.SSLException) {
+            throw e
+        } catch (_: HubRejected) {
+            // Keep conflict handling deterministic even if secondary refresh fails transiently.
+        } catch (_: IOException) {
+            // Keep conflict handling deterministic even if secondary refresh fails transiently.
+        }
+    }
+
+    private fun parseOwnedGroup(group: JsonObject): SyncedGroup {
+        require(group.id("accountId") == profile.accountId)
+        val groupId = group.id("groupId")
+        require(SAFE_PATH_ID.matches(groupId))
+        return SyncedGroup(
+            id = groupId,
+            name = group.id("name").take(200),
+            configVersion = (group["configVersion"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L },
+            sortOrder = (group["sortOrder"] as? JsonPrimitive)?.intOrNull
+        )
+    }
+
+    /**
+     * Renames an own-account Bot (`PATCH /api/hub/v1/directory/bots/{routeKey}`).
+     * Sets `userEdit: true` strictly for explicit user renames and carries `expectedConfigVersion`.
+     */
+    @Synchronized fun renameBot(
+        route: BotRoute,
+        displayName: String,
+        expectedConfigVersion: Long? = null,
+        idempotencyKey: String? = null
+    ): HubBot {
+        requireOwnedRouteForWrite(route)
+        val cleanName = validateUtf8Name(
+            raw = displayName,
+            maxBytes = HUB_BOT_NAME_MAX_BYTES,
+            emptyMessage = "Bot 名称不能为空。",
+            tooLongMessage = "Bot 名称过长（最多 120 字节）。"
+        )
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val existing = state.botList?.bots?.firstOrNull { it.route == route }
+        val expectedVersion = expectedConfigVersion ?: existing?.configVersion
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val body = buildJsonObject {
+            put("displayName", cleanName)
+            put("userEdit", true)
+            expectedVersion?.let { put("expectedConfigVersion", it) }
+        }
+        val response = try {
+            callWithMethod("PATCH", "directory/bots/${route.wireKey}", token(), body, key)
+        } catch (e: HubRejected) {
+            if (e.status == 409 && e.errorCode?.trim()?.equals("CONFIG_VERSION_CONFLICT", ignoreCase = true) == true) {
+                refreshAfterConflict()
+                notifyStateChanged()
+                val latestName = state.botList?.bots?.firstOrNull { it.route == route }?.name
+                throw HubConfigConflictException(ConfigConflictTarget.BOT_RENAME, latestName)
+            }
+            throw e
+        }
+        require(response["ok"] == JsonPrimitive(true))
+        val returned = response["bot"] as? JsonObject
+        val savedName = returned?.string("displayName")?.trim()?.take(200)?.ifBlank { null } ?: cleanName
+        val savedVersion = (returned?.get("configVersion") as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L }
+            ?: (response["configSeq"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L }
+            ?: existing?.configVersion
+        val nextBotList = state.botList?.withBotUpdated(
+            route = route,
+            name = savedName,
+            configVersion = savedVersion
+        )
+        if (nextBotList != null) {
+            save(state.copy(botList = nextBotList))
+            notifyStateChanged()
+        }
+        return state.botList?.bots?.firstOrNull { it.route == route }
+            ?: (existing ?: HubBot(route = route, name = savedName)).copy(name = savedName, configVersion = savedVersion)
+    }
+
+    /**
+     * Moves an own-account Bot to another group (`PATCH /api/hub/v1/directory/bots/{routeKey}`).
+     * Trusts the server's returned `bot.groupId` even when a deleted target group returns HTTP 200.
+     */
+    @Synchronized fun moveBotToGroup(
+        route: BotRoute,
+        groupId: String?,
+        expectedConfigVersion: Long? = null,
+        idempotencyKey: String? = null
+    ): HubBot {
+        requireOwnedRouteForWrite(route)
+        val cleanGroupId = groupId?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanGroupId != null) require(SAFE_PATH_ID.matches(cleanGroupId))
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val existing = state.botList?.bots?.firstOrNull { it.route == route }
+        val expectedVersion = expectedConfigVersion ?: existing?.configVersion
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val body = buildJsonObject {
+            if (cleanGroupId != null) put("groupId", cleanGroupId) else put("groupId", JsonNull)
+            expectedVersion?.let { put("expectedConfigVersion", it) }
+        }
+        val response = try {
+            callWithMethod("PATCH", "directory/bots/${route.wireKey}", token(), body, key)
+        } catch (e: HubRejected) {
+            if (e.status == 409 && e.errorCode?.trim()?.equals("CONFIG_VERSION_CONFLICT", ignoreCase = true) == true) {
+                refreshAfterConflict()
+                notifyStateChanged()
+                val latestGroupId = state.botList?.bots?.firstOrNull { it.route == route }?.groupId
+                val latestGroupName = latestGroupId?.let { id ->
+                    state.botList?.groups?.firstOrNull { it.id == id }?.name
+                }
+                throw HubConfigConflictException(ConfigConflictTarget.BOT_GROUP_MOVE, latestGroupName)
+            }
+            throw e
+        }
+        require(response["ok"] == JsonPrimitive(true))
+        val returned = response["bot"] as? JsonObject
+        val savedGroupId = if (returned != null && "groupId" in returned) {
+            returned.string("groupId")
+        } else {
+            cleanGroupId
+        }
+        val savedVersion = (returned?.get("configVersion") as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L }
+            ?: (response["configSeq"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L }
+            ?: existing?.configVersion
+        val nextBotList = state.botList?.withBotUpdated(
+            route = route,
+            groupId = savedGroupId,
+            updateGroup = true,
+            configVersion = savedVersion
+        )
+        if (nextBotList != null) {
+            save(state.copy(botList = nextBotList))
+            notifyStateChanged()
+        }
+        return state.botList?.bots?.firstOrNull { it.route == route }
+            ?: (existing ?: HubBot(route = route, name = route.bot)).copy(
+                groupId = savedGroupId,
+                configVersion = savedVersion
+            )
+    }
+
+    /**
+     * Creates a Bot group (`POST /api/hub/v1/bot-groups`) with an idempotent `creationKey`.
+     * Never retries with a new key on `410 BOT_GROUP_DELETED`.
+     */
+    @Synchronized fun createBotGroup(
+        name: String,
+        creationKey: String = UUID.randomUUID().toString()
+    ): SyncedGroup {
+        requireGroupWriteReady()
+        val cleanName = validateUtf8Name(
+            raw = name,
+            maxBytes = HUB_GROUP_NAME_MAX_BYTES,
+            emptyMessage = "分组名称不能为空。",
+            tooLongMessage = "分组名称过长（最多 80 字节）。"
+        )
+        val cleanKey = creationKey.trim()
+        require(cleanKey.isNotEmpty() && cleanKey.length <= 128 && SAFE_PATH_ID.matches(cleanKey))
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val body = buildJsonObject {
+            put("name", cleanName)
+            put("creationKey", cleanKey)
+        }
+        val response = try {
+            callWithMethod("POST", "bot-groups", token(), body, cleanKey)
+        } catch (e: HubRejected) {
+            if (e.status == 410 && e.errorCode?.trim()?.equals("BOT_GROUP_DELETED", ignoreCase = true) == true) {
+                refreshAfterConflict()
+                notifyStateChanged()
+            }
+            throw e
+        }
+        require(response["ok"] == JsonPrimitive(true))
+        val parsed = parseOwnedGroup(response.getValue("group").jsonObject)
+        val currentList = state.botList
+        if (currentList != null) {
+            save(state.copy(botList = currentList.withGroupUpserted(parsed)))
+            notifyStateChanged()
+        }
+        return parsed
+    }
+
+    /**
+     * Renames an existing Bot group (`PATCH /api/hub/v1/bot-groups/{groupId}`) with optimistic locking.
+     */
+    @Synchronized fun renameBotGroup(
+        groupId: String,
+        name: String,
+        expectedConfigVersion: Long? = null,
+        idempotencyKey: String? = null
+    ): SyncedGroup {
+        requireGroupWriteReady()
+        val cleanGroupId = groupId.trim()
+        require(SAFE_PATH_ID.matches(cleanGroupId))
+        val cleanName = validateUtf8Name(
+            raw = name,
+            maxBytes = HUB_GROUP_NAME_MAX_BYTES,
+            emptyMessage = "分组名称不能为空。",
+            tooLongMessage = "分组名称过长（最多 80 字节）。"
+        )
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val existing = state.botList?.groups?.firstOrNull { it.id == cleanGroupId }
+        val expectedVersion = expectedConfigVersion ?: existing?.configVersion
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val body = buildJsonObject {
+            put("name", cleanName)
+            expectedVersion?.let { put("expectedConfigVersion", it) }
+        }
+        val response = try {
+            callWithMethod("PATCH", "bot-groups/$cleanGroupId", token(), body, key)
+        } catch (e: HubRejected) {
+            if (e.status == 409 && e.errorCode?.trim()?.equals("CONFIG_VERSION_CONFLICT", ignoreCase = true) == true) {
+                refreshAfterConflict()
+                notifyStateChanged()
+                val latestName = state.botList?.groups?.firstOrNull { it.id == cleanGroupId }?.name
+                throw HubConfigConflictException(ConfigConflictTarget.GROUP_RENAME, latestName)
+            }
+            throw e
+        }
+        require(response["ok"] == JsonPrimitive(true))
+        val parsed = parseOwnedGroup(response.getValue("group").jsonObject)
+        val currentList = state.botList
+        if (currentList != null) {
+            save(state.copy(botList = currentList.withGroupUpserted(parsed)))
+            notifyStateChanged()
+        }
+        return parsed
+    }
+
+    /**
+     * Deletes an existing Bot group (`DELETE /api/hub/v1/bot-groups/{groupId}`).
+     * Always sends anti-replay headers (even without a body), treats HTTP 404 as already deleted,
+     * and propagates `409 LAST_BOT_GROUP` cleanly.
+     */
+    @Synchronized fun deleteBotGroup(
+        groupId: String,
+        idempotencyKey: String? = null
+    ): BotGroupDeletionResult {
+        requireGroupWriteReady()
+        val cleanGroupId = groupId.trim()
+        require(SAFE_PATH_ID.matches(cleanGroupId))
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val response = try {
+            callWithMethod("DELETE", "bot-groups/$cleanGroupId", token(), null, key)
+        } catch (e: HubRejected) {
+            if (e.status == 404) {
+                val currentList = state.botList
+                if (currentList != null) {
+                    val fallbackGroupId = currentList.groups.firstOrNull { it.id != cleanGroupId }?.id
+                    save(state.copy(botList = currentList.withGroupDeleted(cleanGroupId, fallbackGroupId, emptySet())))
+                }
+                refreshAfterConflict()
+                notifyStateChanged()
+                return BotGroupDeletionResult(deleted = true, alreadyDeleted = true)
+            }
+            throw e
+        }
+        require(response["ok"] == JsonPrimitive(true))
+        val movedToGroupId = response.string("movedToGroupId")
+        val movedKeys = (response["movedBotRouteKeys"] as? JsonArray).orEmpty()
+            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        val currentList = state.botList
+        if (currentList != null) {
+            save(
+                state.copy(
+                    botList = currentList.withGroupDeleted(
+                        groupId = cleanGroupId,
+                        movedToGroupId = movedToGroupId,
+                        movedRouteKeys = movedKeys.toSet()
+                    )
+                )
+            )
+            notifyStateChanged()
+        }
+        return BotGroupDeletionResult(
+            deleted = true,
+            alreadyDeleted = false,
+            movedToGroupId = movedToGroupId,
+            movedBotRouteKeys = movedKeys
+        )
+    }
+
+    /**
+     * Atomically reorders Bot groups (`PUT /api/hub/v1/bot-groups/reorder`).
+     */
+    @Synchronized fun reorderBotGroups(
+        orders: List<Pair<String, Int>>,
+        idempotencyKey: String? = null
+    ): List<SyncedGroup> {
+        requireGroupWriteReady()
+        require(orders.isNotEmpty() && orders.size <= 128)
+        val cleaned = orders.map { (gid, order) ->
+            val clean = gid.trim()
+            require(SAFE_PATH_ID.matches(clean))
+            clean to order
+        }
+        require(cleaned.distinctBy { it.first }.size == cleaned.size)
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val body = buildJsonObject {
+            putJsonArray("orders") {
+                cleaned.forEach { (gid, order) ->
+                    addJsonObject {
+                        put("groupId", gid)
+                        put("sortOrder", order)
+                    }
+                }
+            }
+        }
+        val response = callWithMethod("PUT", "bot-groups/reorder", token(), body, key)
+        require(response["ok"] == JsonPrimitive(true))
+        val rawGroups = response.getValue("groups").jsonArray
+        require(rawGroups.size <= 1000)
+        val parsed = rawGroups.map { parseOwnedGroup(it.jsonObject) }
+        val currentList = state.botList
+        if (currentList != null) {
+            save(state.copy(botList = currentList.withGroupsReordered(parsed)))
+            notifyStateChanged()
+        }
+        return parsed
     }
 
     /** Reads Bots, groups and pins. The saved list stays untouched unless the whole read succeeds. */
@@ -1187,10 +1660,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             when {
                 hasQueuedOffline -> {
                     offlinePromptsByRoom.remove(msg.room)
-                    nodeNotice = NODE_NOTICE + "已加入离线等待队列（最长 15 分钟），节点上线后将自动执行，可随时取消。"
+                    nodeNotice = tr("桌面本地执行节点离线，已加入离线等待队列（最长 15 分钟），节点上线后将自动执行，可随时取消。")
                 }
                 queueableReceipt != null -> {
-                    val hint = "桌面节点离线，确认后可加入可取消离线队列（最长 15 分钟，仅含文本）。"
+                    val hint = tr("桌面节点离线，确认后可加入可取消离线队列（最长 15 分钟，仅含文本）。")
                     offlinePromptsByRoom[msg.room] = OfflineQueuePrompt(
                         room = msg.room,
                         text = msg.text,
@@ -1200,13 +1673,13 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                         hint = hint,
                         errorCode = queueableReceipt.string("errorCode")
                     )
-                    nodeNotice = NODE_NOTICE + "消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。"
+                    nodeNotice = tr("桌面本地执行节点离线，消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。")
                 }
                 capabilityRestrictedReceipt != null -> {
-                    nodeNotice = "消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"
+                    nodeNotice = tr("消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。")
                 }
                 failedReceipt != null -> {
-                    nodeNotice = "消息已提交，但${describeRelayEnqueueFailure(failedReceipt.string("errorCode"))}"
+                    nodeNotice = tr("消息已提交，但") + describeRelayEnqueueFailure(failedReceipt.string("errorCode"))
                 }
                 relayJobs.isNotEmpty() -> {
                     offlinePromptsByRoom.remove(msg.room)

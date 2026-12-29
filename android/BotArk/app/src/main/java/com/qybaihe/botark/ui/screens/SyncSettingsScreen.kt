@@ -61,7 +61,7 @@ import com.qybaihe.botark.ui.theme.LivingPulseDot
 import com.qybaihe.botark.viewmodel.BotArkUiState
 
 @Composable
-fun SyncSettingsScreen(
+internal fun SyncSettingsScreen(
     expandHub: Boolean,
     state: BotArkUiState,
     messageEvent: Pair<Long, String>? = null,
@@ -74,7 +74,8 @@ fun SyncSettingsScreen(
     onUnpair: () -> Unit,
     onOpenAddHermes: () -> Unit,
     onImportBundle: (ByteArray, String) -> Result<Int>,
-    onWipeAll: () -> Unit
+    onWipeAll: () -> Unit,
+    hub: HubHomeState = HubHomeState(loaded = true)
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
@@ -149,6 +150,9 @@ fun SyncSettingsScreen(
                 onConsumeOAuthCallback = onConsumeOAuthCallback,
                 openRoom = openRoom, onRoomOpened = onRoomOpened
             )
+            if (hub.hub != null || state.snapshot.bots.isNotEmpty()) {
+                UnifiedBotOverviewCard(hub = hub, state = state)
+            }
             UpdatePanel()
             ReadingSettings(state)
             state.pairedDesktop?.let { desktop ->

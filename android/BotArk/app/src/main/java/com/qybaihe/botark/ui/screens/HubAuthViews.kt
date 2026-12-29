@@ -34,6 +34,7 @@ import com.qybaihe.botark.service.HubAuthErrorCode
 import com.qybaihe.botark.service.HubAuthMethods
 import com.qybaihe.botark.service.HubAuthRejected
 import com.qybaihe.botark.service.HubClient
+import com.qybaihe.botark.service.HubConfigConflictException
 import com.qybaihe.botark.service.HubDiscoveryResult
 import com.qybaihe.botark.service.HubRejected
 import com.qybaihe.botark.service.InvalidPairing
@@ -47,6 +48,7 @@ import com.qybaihe.botark.service.Revoked
 import com.qybaihe.botark.service.Unauthorized
 import com.qybaihe.botark.service.canonicalizeAuthErrorCode
 import com.qybaihe.botark.service.describeHubAuthError
+import com.qybaihe.botark.tr
 import kotlinx.coroutines.CancellationException
 
 internal enum class HubConnectMode {
@@ -87,29 +89,45 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         RevocationReason.FORCE_LOGOUT -> "管理员已强制下线此账号，已清退当前服务器本机凭据、缓存与待发队列，请重新登录。"
         RevocationReason.DEVICE_REVOKED -> describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary
     }
+    error is HubConfigConflictException -> {
+        val latest = error.latestValue?.takeIf { it.isNotBlank() && "::" !in it }
+        if (latest != null) tr("服务器配置已在其他设备更新（当前为「$latest」），已刷新最新状态，请确认后再保存。")
+        else tr("服务器配置已在其他设备更新，已刷新最新状态，请确认后再保存。")
+    }
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "CONFIG_VERSION_CONFLICT" ->
+        tr("服务器配置已在其他设备更新，已刷新最新状态，请确认后再保存。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "LAST_BOT_GROUP" ->
+        tr("至少保留一个分组，无法删除最后一个分组。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "BOT_GROUP_DELETED" ->
+        tr("该分组已被删除，请刷新分组列表。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "BOT_GROUP_LIMIT_REACHED" ->
+        tr("分组数量已达上限，无法继续新建分组。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() == "ISOLATED_ACCOUNT_DENIED" ->
-        "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+        tr("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() == "COLLAB_PERMISSION_REVOKED" ->
-        "该 Bot 已禁用或授权已撤销，无法发起私聊。"
+        tr("该 Bot 已禁用或授权已撤销，无法发起私聊。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() in setOf(
         "TARGET_NO_ISOLATED_SESSION",
         "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
     ) ->
-        "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。"
-    error is HubAuthRejected -> describeHubAuthError(error.authCode, error.errorMessage, error.status).summary
+        tr("该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。")
+    error is HubAuthRejected -> {
+        val safeDetail = error.errorMessage?.takeUnless { "::" in it || error.authCode == HubAuthErrorCode.FORBIDDEN }
+        describeHubAuthError(error.authCode, safeDetail, error.status).summary
+    }
     error is ClockSkew -> "设备时钟偏差过大，请校时。"
     error is InvalidPairing -> "配对码无效、已过期或已使用，请获取新码。"
-    error is DirectDmUnsupported -> "该本地 Bot 仅支持目录同步与本机/官网桥接，暂不支持手机远程直聊。"
+    error is DirectDmUnsupported -> tr("该本地 Bot 仅支持目录同步与本机/官网桥接，暂不支持手机远程直聊。")
     error is NodeOffline -> NODE_NOTICE + if (error.queueable) "本地任务可排队，尚未提交。" else "请在桌面上线后重试。"
     error is Unauthorized -> describeHubAuthError(
         canonicalizeAuthErrorCode(error.errorCode, 401),
-        error.errorMessage,
+        error.errorMessage?.takeUnless { "::" in it },
         401
     ).summary
     error is HubRejected && error.status == 404 ->
-        "未找到目标 Bot 或任务，请刷新列表后重试。"
+        tr("未找到目标 Bot 或任务，请刷新列表后重试。")
     error is HubRejected && error.status == 403 ->
-        "权限不足。读取图片需授权 attachment:read，或核对账号与写入权限。"
+        tr("权限不足。读取图片需授权 attachment:read，或核对账号与写入权限。")
     error is HubRejected -> "服务器拒绝请求或协议不兼容（HTTP ${error.status}）。"
     error is javax.net.ssl.SSLException -> "安全连接失败，请核对服务器地址与证书。"
     error is java.io.IOException -> "网络不可达或连接中断，已保留待发队列。"

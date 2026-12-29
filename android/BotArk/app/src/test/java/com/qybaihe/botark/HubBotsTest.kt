@@ -2,11 +2,14 @@ package com.qybaihe.botark
 
 import com.qybaihe.botark.model.PlatformId
 import com.qybaihe.botark.model.SyncedBot
+import com.qybaihe.botark.model.SyncedGroup
 import com.qybaihe.botark.service.*
 import com.qybaihe.botark.ui.components.BOT_SHAPES
 import com.qybaihe.botark.ui.screens.HubHomeState
 import com.qybaihe.botark.ui.screens.StreamSyncAction
 import com.qybaihe.botark.ui.screens.consumeStreamSyncAction
+import com.qybaihe.botark.ui.screens.describeBotCapabilityStatus
+import com.qybaihe.botark.ui.screens.describeBotDeviceLabel
 import com.qybaihe.botark.ui.screens.describeHubFailure
 import com.qybaihe.botark.ui.screens.disambiguateHubTitle
 import com.qybaihe.botark.ui.screens.followHubHome
@@ -33,6 +36,9 @@ class HubBotsTest {
     private var revoked = false
     private var mustChangePassword = false
     private var groups = listOf("g1" to "工作", "g2" to "生活")
+    private val groupVersions = mutableMapOf("g1" to 1L, "g2" to 2L)
+    private val groupCreationKeys = mutableMapOf<String, String>()
+    private val deletedCreationKeys = mutableSetOf<String>()
     private val bots = mutableListOf<JsonObject>()
     private val chats = mutableListOf<JsonObject>()
     private val availabilityOverrides = mutableMapOf<String, JsonObject>()
@@ -40,119 +46,281 @@ class HubBotsTest {
     private val directBodies = mutableListOf<Pair<String?, JsonObject>>()
     private val sentMessageBodies = mutableListOf<JsonObject>()
     private val cancelledJobs = mutableListOf<Pair<String, String>>()
+    private val methodCalls = mutableListOf<Triple<String, String, JsonObject?>>()
+    private var configSeq = 10L
     private var messageReceiptOverride: ((JsonObject) -> JsonObject)? = null
     private var saved: HubState? = null
 
-    private val port = HubPort { _, path, _, body, id ->
-        paths += path
-        if (revoked) throw Revoked()
-        if (mustChangePassword && path != "health") throw MustChangePassword()
-        if (path in failing) throw IOException()
-        if (path in missing) throw HubRejected(405)
-        buildJsonObject {
-            put("ok", true)
-            when {
-                path == "health" -> {
-                    put("protocolVersion", PROTOCOL); put("hubId", "h"); put("minClientVersion", "0.1.0")
-                    put("serverTimeMs", 1000)
-                }
-                path == "conversations/previews" -> put("previews", JsonArray(chats))
-                path == "directory/bots/availability" -> put("bots", JsonArray(bots.map { bot ->
-                    val routeObj = bot.getValue("route").jsonObject
-                    val key = BotRoute(
-                        routeObj.id("hubId"),
-                        routeObj.id("providerId"),
-                        routeObj.id("accountId"),
-                        routeObj.id("botId")
-                    ).key
-                    buildJsonObject {
-                        put("bot", bot)
-                        put("availability", availabilityOverrides[key] ?: buildJsonObject {
-                            put("isAvailable", bot.string("onlineStatus") == "online")
-                            put("compactLabel", "电脑离线")
+    private val port = object : HubPort {
+        override fun request(profile: HubProfile, path: String, bearer: String?, body: JsonObject?, id: String?): JsonObject =
+            requestWithMethod(profile, if (body == null) "GET" else "POST", path, bearer, body, id, 1000L)
+
+        override fun requestWithMethod(
+            profile: HubProfile,
+            method: String,
+            path: String,
+            bearer: String?,
+            body: JsonObject?,
+            id: String?,
+            timestamp: Long
+        ): JsonObject {
+            paths += path
+            methodCalls += Triple(method, path, body)
+            if (revoked) throw Revoked()
+            if (mustChangePassword && path != "health") throw MustChangePassword()
+            if (path in failing) throw IOException()
+            if (path in missing) throw HubRejected(405)
+            return buildJsonObject {
+                put("ok", true)
+                when {
+                    path == "health" -> {
+                        put("protocolVersion", PROTOCOL); put("hubId", "h"); put("minClientVersion", "0.1.0")
+                        put("serverTimeMs", 1000)
+                    }
+                    path == "conversations/previews" -> put("previews", JsonArray(chats))
+                    path == "directory/bots/availability" -> put("bots", JsonArray(bots.map { bot ->
+                        val routeObj = bot.getValue("route").jsonObject
+                        val key = BotRoute(
+                            routeObj.id("hubId"),
+                            routeObj.id("providerId"),
+                            routeObj.id("accountId"),
+                            routeObj.id("botId")
+                        ).key
+                        buildJsonObject {
+                            put("bot", bot)
+                            put("availability", availabilityOverrides[key] ?: buildJsonObject {
+                                put("isAvailable", bot.string("onlineStatus") == "online")
+                                put("compactLabel", "电脑离线")
+                            })
+                        }
+                    }))
+                    path == "directory/bots" -> put("bots", JsonArray(bots))
+                    method == "PATCH" && path.startsWith("directory/bots/") -> {
+                        val routeKey = path.removePrefix("directory/bots/")
+                        val idx = bots.indexOfFirst { it.getValue("route").jsonObject.botRoute().wireKey == routeKey }
+                        if (idx < 0) throw HubRejected(404, "NOT_FOUND", "Bot not found: $routeKey")
+                        val existing = bots[idx]
+                        val ownerAcct = existing.getValue("route").jsonObject.id("accountId")
+                        if (ownerAcct != profile.accountId) {
+                            throw HubRejected(403, "FORBIDDEN", "Cannot edit foreign bot $routeKey")
+                        }
+                        val reqBody = requireNotNull(body)
+                        val expectedCv = reqBody["expectedConfigVersion"]?.jsonPrimitive?.longOrNull
+                        val currentCv = existing["configVersion"]?.jsonPrimitive?.longOrNull ?: 0L
+                        if (expectedCv != null && currentCv > expectedCv) {
+                            throw HubRejected(409, "CONFIG_VERSION_CONFLICT", "Stale configVersion for $routeKey")
+                        }
+                        configSeq++
+                        val nextMap = existing.toMutableMap()
+                        reqBody.string("displayName")?.let { nextMap["displayName"] = JsonPrimitive(it) }
+                        if ("groupId" in reqBody) {
+                            val reqGroup = reqBody.string("groupId")
+                            if (reqGroup == null) {
+                                nextMap.remove("groupId")
+                            } else if (groups.any { it.first == reqGroup }) {
+                                nextMap["groupId"] = JsonPrimitive(reqGroup)
+                            }
+                            // Unknown/deleted group returns 200 keeping server's existing groupId.
+                        }
+                        nextMap["configVersion"] = JsonPrimitive(configSeq)
+                        val updated = JsonObject(nextMap)
+                        bots[idx] = updated
+                        put("bot", updated)
+                        put("configSeq", configSeq)
+                        put("nameProtected", reqBody["userEdit"] == JsonPrimitive(true))
+                    }
+                    method == "GET" && path == "bot-groups" -> putJsonArray("groups") {
+                        groups.forEachIndexed { idx, (gid, name) ->
+                            addJsonObject {
+                                put("groupId", gid)
+                                put("name", name)
+                                put("accountId", "u")
+                                put("sortOrder", idx)
+                                put("configVersion", groupVersions[gid] ?: 1L)
+                            }
+                        }
+                    }
+                    method == "POST" && path == "bot-groups" -> {
+                        val reqBody = requireNotNull(body)
+                        val name = reqBody.id("name")
+                        val ck = reqBody.string("creationKey")
+                        if (ck != null && ck in deletedCreationKeys) {
+                            throw HubRejected(410, "BOT_GROUP_DELETED", "Group deleted for creationKey")
+                        }
+                        val existingId = ck?.let { groupCreationKeys[it] }
+                        val existingPair = existingId?.let { gid -> groups.firstOrNull { it.first == gid } }
+                        if (existingPair != null) {
+                            putJsonObject("group") {
+                                put("groupId", existingPair.first)
+                                put("accountId", "u")
+                                put("name", existingPair.second)
+                                put("sortOrder", groups.indexOfFirst { it.first == existingPair.first })
+                                put("configVersion", groupVersions[existingPair.first] ?: 1L)
+                            }
+                            put("created", false)
+                        } else {
+                            configSeq++
+                            val gid = "bgrp_${groups.size + 1}"
+                            groups = groups + (gid to name)
+                            groupVersions[gid] = configSeq
+                            if (ck != null) groupCreationKeys[ck] = gid
+                            putJsonObject("group") {
+                                put("groupId", gid)
+                                put("accountId", "u")
+                                put("name", name)
+                                put("sortOrder", groups.lastIndex)
+                                put("configVersion", configSeq)
+                            }
+                            put("created", true)
+                            put("configSeq", configSeq)
+                        }
+                    }
+                    method == "PUT" && path == "bot-groups/reorder" -> {
+                        val reqBody = requireNotNull(body)
+                        val orderList = reqBody.getValue("orders").jsonArray.map {
+                            it.jsonObject.id("groupId") to it.jsonObject.getValue("sortOrder").jsonPrimitive.int
+                        }
+                        val byId = groups.toMap()
+                        configSeq++
+                        groups = orderList.sortedBy { it.second }.map { (gid, _) ->
+                            groupVersions[gid] = configSeq
+                            gid to byId.getValue(gid)
+                        }
+                        putJsonArray("groups") {
+                            groups.forEachIndexed { idx, (gid, name) ->
+                                addJsonObject {
+                                    put("groupId", gid)
+                                    put("accountId", "u")
+                                    put("name", name)
+                                    put("sortOrder", idx)
+                                    put("configVersion", groupVersions[gid] ?: configSeq)
+                                }
+                            }
+                        }
+                        put("configSeq", configSeq)
+                    }
+                    method == "PATCH" && path.startsWith("bot-groups/") -> {
+                        val gid = path.removePrefix("bot-groups/")
+                        val idx = groups.indexOfFirst { it.first == gid }
+                        if (idx < 0) throw HubRejected(404, "NOT_FOUND", "Group not found")
+                        val reqBody = requireNotNull(body)
+                        val expectedCv = reqBody["expectedConfigVersion"]?.jsonPrimitive?.longOrNull
+                        val currentCv = groupVersions[gid] ?: 1L
+                        if (expectedCv != null && currentCv > expectedCv) {
+                            throw HubRejected(409, "CONFIG_VERSION_CONFLICT", "Stale group version")
+                        }
+                        val nextName = reqBody.id("name")
+                        configSeq++
+                        groups = groups.map { if (it.first == gid) gid to nextName else it }
+                        groupVersions[gid] = configSeq
+                        putJsonObject("group") {
+                            put("groupId", gid)
+                            put("accountId", "u")
+                            put("name", nextName)
+                            put("sortOrder", idx)
+                            put("configVersion", configSeq)
+                        }
+                        put("configSeq", configSeq)
+                    }
+                    method == "DELETE" && path.startsWith("bot-groups/") -> {
+                        val gid = path.removePrefix("bot-groups/")
+                        if (groups.none { it.first == gid }) throw HubRejected(404, "NOT_FOUND", "Group not found")
+                        val remaining = groups.filterNot { it.first == gid }
+                        if (remaining.isEmpty()) throw HubRejected(409, "LAST_BOT_GROUP", "Last group")
+                        val fallbackId = remaining.first().first
+                        groups = remaining
+                        groupCreationKeys.entries.filter { it.value == gid }.forEach { deletedCreationKeys += it.key }
+                        configSeq++
+                        val movedKeys = mutableListOf<String>()
+                        for (i in bots.indices) {
+                            if (bots[i].string("groupId") == gid) {
+                                val nextMap = bots[i].toMutableMap()
+                                nextMap["groupId"] = JsonPrimitive(fallbackId)
+                                nextMap["configVersion"] = JsonPrimitive(configSeq)
+                                bots[i] = JsonObject(nextMap)
+                                movedKeys += bots[i].getValue("route").jsonObject.botRoute().wireKey
+                            }
+                        }
+                        put("deleted", true)
+                        put("configSeq", configSeq)
+                        put("movedToGroupId", fallbackId)
+                        putJsonArray("movedBotRouteKeys") { movedKeys.forEach { add(it) } }
+                    }
+                    path == "conversations/direct" -> {
+                        val reqBody = requireNotNull(body)
+                        directBodies += id to reqBody
+                        val routeKey = reqBody.id("targetRouteKey")
+                        val targetRoute = reqBody.getValue("targetRoute").jsonObject
+                        val existing = directConversations[routeKey]
+                        val convId = existing ?: "dm_${directConversations.size + 1}".also {
+                            directConversations[routeKey] = it
+                        }
+                        val created = existing == null
+                        val conv = buildJsonObject {
+                            put("conversationId", convId)
+                            put("hubId", "h")
+                            put("accountId", "u")
+                            put("kind", "dm")
+                            put("title", reqBody.string("title") ?: targetRoute.id("botId"))
+                            put("primaryBotRoute", targetRoute)
+                            put("pinned", false)
+                            put("updatedAtMs", 1000L)
+                        }
+                        if (created) {
+                            chats += chat(
+                                convId,
+                                targetRoute.botRoute(),
+                                pinned = false,
+                                at = 1000L
+                            )
+                        }
+                        put("created", created)
+                        put("deduplicated", !created)
+                        put("conversation", conv)
+                        put("data", conv)
+                        put("directDmCapability", if (targetRoute.id("providerId") == "grok") "remote_isolated_relay" else "cloud_direct")
+                    }
+                    path.startsWith("conversations/") && path.endsWith("/messages") -> {
+                        val reqBody = requireNotNull(body)
+                        sentMessageBodies += reqBody
+                        val roomId = path.removePrefix("conversations/").removeSuffix("/messages")
+                        val extra = messageReceiptOverride?.invoke(reqBody)
+                        put("data", buildJsonObject {
+                            put("conversationId", roomId)
+                            put("messageId", "msg_${sentMessageBodies.size}")
+                            put("text", reqBody.field("text"))
+                        })
+                        extra?.forEach { (k, v) -> put(k, v) }
+                    }
+                    path.startsWith("conversations/") && path.endsWith("/snapshot") -> {
+                        val roomId = path.removePrefix("conversations/").removeSuffix("/snapshot")
+                        put("conversation", buildJsonObject {
+                            put("conversationId", roomId)
+                            put("accountId", "u")
+                            put("kind", "dm")
+                            put("hubId", "h")
+                        })
+                        put("resumeCursor", "cur_1")
+                        putJsonArray("messages") {}
+                    }
+                    path.startsWith("conversations/") && path.endsWith("/relay-jobs") -> {
+                        putJsonArray("jobs") {}
+                    }
+                    path.startsWith("conversations/") && path.contains("/relay-jobs/") && path.endsWith("/cancel") -> {
+                        val trimmed = path.removePrefix("conversations/").removeSuffix("/cancel")
+                        val roomId = trimmed.substringBefore("/relay-jobs/")
+                        val jobId = trimmed.substringAfter("/relay-jobs/")
+                        cancelledJobs += roomId to jobId
+                        put("job", buildJsonObject {
+                            put("jobId", jobId)
+                            put("conversationId", roomId)
+                            put("state", "cancelled")
+                            put("cancellationOutcome", "queued_cancelled")
+                            put("updatedAtMs", 2000L)
                         })
                     }
-                }))
-                path == "directory/bots" -> put("bots", JsonArray(bots))
-                path == "bot-groups" -> putJsonArray("groups") {
-                    groups.forEach { (id, name) -> addJsonObject {
-                        put("groupId", id); put("name", name); put("accountId", "u")
-                    } }
+                    else -> error("$method $path")
                 }
-                path == "conversations/direct" -> {
-                    val reqBody = requireNotNull(body)
-                    directBodies += id to reqBody
-                    val routeKey = reqBody.id("targetRouteKey")
-                    val targetRoute = reqBody.getValue("targetRoute").jsonObject
-                    val existing = directConversations[routeKey]
-                    val convId = existing ?: "dm_${directConversations.size + 1}".also {
-                        directConversations[routeKey] = it
-                    }
-                    val created = existing == null
-                    val conv = buildJsonObject {
-                        put("conversationId", convId)
-                        put("hubId", "h")
-                        put("accountId", "u")
-                        put("kind", "dm")
-                        put("title", reqBody.string("title") ?: targetRoute.id("botId"))
-                        put("primaryBotRoute", targetRoute)
-                        put("pinned", false)
-                        put("updatedAtMs", 1000L)
-                    }
-                    if (created) {
-                        chats += chat(
-                            convId,
-                            targetRoute.botRoute(),
-                            pinned = false,
-                            at = 1000L
-                        )
-                    }
-                    put("created", created)
-                    put("deduplicated", !created)
-                    put("conversation", conv)
-                    put("data", conv)
-                    put("directDmCapability", if (targetRoute.id("providerId") == "grok") "remote_isolated_relay" else "cloud_direct")
-                }
-                path.startsWith("conversations/") && path.endsWith("/messages") -> {
-                    val reqBody = requireNotNull(body)
-                    sentMessageBodies += reqBody
-                    val roomId = path.removePrefix("conversations/").removeSuffix("/messages")
-                    val extra = messageReceiptOverride?.invoke(reqBody)
-                    put("data", buildJsonObject {
-                        put("conversationId", roomId)
-                        put("messageId", "msg_${sentMessageBodies.size}")
-                        put("text", reqBody.field("text"))
-                    })
-                    extra?.forEach { (k, v) -> put(k, v) }
-                }
-                path.startsWith("conversations/") && path.endsWith("/snapshot") -> {
-                    val roomId = path.removePrefix("conversations/").removeSuffix("/snapshot")
-                    put("conversation", buildJsonObject {
-                        put("conversationId", roomId)
-                        put("accountId", "u")
-                        put("kind", "dm")
-                        put("hubId", "h")
-                    })
-                    put("resumeCursor", "cur_1")
-                    putJsonArray("messages") {}
-                }
-                path.startsWith("conversations/") && path.endsWith("/relay-jobs") -> {
-                    putJsonArray("jobs") {}
-                }
-                path.startsWith("conversations/") && path.contains("/relay-jobs/") && path.endsWith("/cancel") -> {
-                    val trimmed = path.removePrefix("conversations/").removeSuffix("/cancel")
-                    val roomId = trimmed.substringBefore("/relay-jobs/")
-                    val jobId = trimmed.substringAfter("/relay-jobs/")
-                    cancelledJobs += roomId to jobId
-                    put("job", buildJsonObject {
-                        put("jobId", jobId)
-                        put("conversationId", roomId)
-                        put("state", "cancelled")
-                        put("cancellationOutcome", "queued_cancelled")
-                        put("updatedAtMs", 2000L)
-                    })
-                }
-                else -> error(path)
             }
         }
     }
@@ -161,10 +329,11 @@ class HubBotsTest {
         BotRoute(hub, provider, account, bot)
 
     private fun bot(route: BotRoute, name: String, group: String? = null, node: String? = null,
-        enabled: Boolean = true, online: Boolean = true) = buildJsonObject {
+        enabled: Boolean = true, online: Boolean = true, configVersion: Long = 1L) = buildJsonObject {
         put("route", Json.encodeToJsonElement(route)); put("displayName", name); put("enabled", enabled)
         put("onlineStatus", if (online) "online" else "offline")
         put("locality", if (node == null) "cloud" else "desktop_local_node")
+        put("configVersion", configVersion)
         node?.let { put("executionNodeId", it) }
         group?.let { put("groupId", it) }
         putJsonObject("avatar") { put("kind", "preset"); put("value", "star"); put("color", "red") }
@@ -789,14 +958,14 @@ class HubBotsTest {
         val queuedJob = client.relayJobs(dm.conversationId).single()
         assertEquals("queued_offline", queuedJob.state)
         assertTrue(queuedJob.isCancellable)
-        assertTrue(describeRelayJobStatus(queuedJob).contains("离线队列"))
+        assertEquals(tr("桌面节点离线，已加入离线队列（最长 15 分钟，可随时取消）"), describeRelayJobStatus(queuedJob))
 
         // Step 3: Cancel queued_offline job cleanly.
         val cancelled = client.cancelRelayJob(dm.conversationId, queuedJob.jobId)
         assertEquals("cancelled", cancelled.state)
         assertEquals("queued_cancelled", cancelled.cancellationOutcome)
         assertEquals(listOf(dm.conversationId to "grj_offline_1"), cancelledJobs)
-        assertTrue(describeRelayJobStatus(cancelled).contains("已取消"))
+        assertEquals(tr("已取消排队中的任务"), describeRelayJobStatus(cancelled))
     }
 
     @Test fun relayJobStreamingProgressIgnoresStaleTransientAfterTerminalAndWipesOnRevoke() {
@@ -844,8 +1013,8 @@ class HubBotsTest {
             put("jobId", "grj_to"); put("conversationId", "room-dm"); put("state", "timeout")
             put("errorCode", "OFFLINE_QUEUE_TTL_EXPIRED")
         })!!
-        assertTrue(describeRelayJobStatus(revokedJob).contains("撤销"))
-        assertTrue(describeRelayJobStatus(timeoutJob).contains("超时"))
+        assertEquals(tr("因权限或节点授权撤销，任务已中止"), describeRelayJobStatus(revokedJob))
+        assertEquals(tr("离线等待已超时（15 分钟），任务已终止"), describeRelayJobStatus(timeoutJob))
 
         // Single-room MEMBERSHIP_REVOKED wipes room relay jobs cleanly.
         client.handleStreamSignal("room-dm", StreamSignal.MEMBERSHIP_REVOKED)
@@ -883,7 +1052,7 @@ class HubBotsTest {
             "Target bot has been revoked or disabled: h::grok::acct::bot"
         )
         val revokedText = describeHubFailure(revokedBotErr)
-        assertTrue(revokedText.contains("已禁用或授权已撤销"))
+        assertEquals(tr("该 Bot 已禁用或授权已撤销，无法发起私聊。"), revokedText)
         assertFalse(revokedText.contains("::"))
         assertFalse(revokedText.contains("acct"))
         assertFalse(revokedText.contains("Target bot"))
@@ -895,7 +1064,7 @@ class HubBotsTest {
             "Cross-account access denied for h::grok::acct::bot"
         )
         val isolatedText = describeHubFailure(isolatedErr)
-        assertTrue(isolatedText.contains("跨账号访问已拒绝"))
+        assertEquals(tr("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"), isolatedText)
         assertFalse(isolatedText.contains("::"))
         assertFalse(isolatedText.contains("acct"))
 
@@ -907,7 +1076,7 @@ class HubBotsTest {
                 "Manual bridge only: h::dot::acct::bot"
             )
             val manualText = describeHubFailure(manualErr)
-            assertTrue(manualText.contains("暂无隔离远程通道"))
+            assertEquals(tr("该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。"), manualText)
             assertFalse(manualText.contains("::"))
             assertFalse(manualText.contains("acct"))
         }
@@ -937,7 +1106,7 @@ class HubBotsTest {
         assertFalse(wireRevoked is HubAuthRejected)
         assertEquals("COLLAB_PERMISSION_REVOKED", wireRevoked.errorCode)
         val wireRevokedText = describeHubFailure(wireRevoked)
-        assertTrue(wireRevokedText.contains("已禁用或授权已撤销"))
+        assertEquals(tr("该 Bot 已禁用或授权已撤销，无法发起私聊。"), wireRevokedText)
         assertFalse(wireRevokedText.contains("::"))
         assertFalse(wireRevokedText.contains("acct"))
 
@@ -946,7 +1115,7 @@ class HubBotsTest {
         }
         assertFalse(wireIsolated is HubAuthRejected)
         assertEquals("ISOLATED_ACCOUNT_DENIED", wireIsolated.errorCode)
-        assertTrue(describeHubFailure(wireIsolated).contains("跨账号访问已拒绝"))
+        assertEquals(tr("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"), describeHubFailure(wireIsolated))
 
         // relay_enqueue_failed and capability_restricted receipts sanitize errorMessage and never expose route_key.
         val localGrok = route("local-grok", provider = "grok")
@@ -956,12 +1125,12 @@ class HubBotsTest {
         client.refreshBots()
 
         val failureCases = listOf(
-            "COLLAB_PERMISSION_REVOKED" to "已禁用或授权已撤销",
-            "CONNECTOR_NOT_READY" to "连接器尚未就绪",
-            "PROVIDER_AUTH_EXPIRED" to "登录态已失效",
-            "EXECUTION_NODE_OFFLINE" to "节点离线",
-            "DIRECT_DM_AUTOMATION_FORBIDDEN" to "暂无隔离远程执行通道",
-            "UNEXPECTED_INTERNAL_ERR" to "入队失败"
+            "COLLAB_PERMISSION_REVOKED" to tr("该 Bot 已禁用或授权已撤销，本地执行未启动。"),
+            "CONNECTOR_NOT_READY" to tr("本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"),
+            "PROVIDER_AUTH_EXPIRED" to tr("本机平台登录态已失效，请在桌面端重新登录后重试。"),
+            "EXECUTION_NODE_OFFLINE" to tr("桌面本地执行节点离线，本地执行未启动。"),
+            "DIRECT_DM_AUTOMATION_FORBIDDEN" to tr("该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"),
+            "UNEXPECTED_INTERNAL_ERR" to tr("本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。")
         )
         for ((errCode, expectedSubstr) in failureCases) {
             messageReceiptOverride = {
@@ -998,7 +1167,10 @@ class HubBotsTest {
         }
         client.enqueue("room-sanitize", "restricted ping")
         client.sync("room-sanitize")
-        assertTrue(client.nodeNotice.orEmpty().contains("仅支持目录同步与本机/官网桥接"))
+        assertEquals(
+            tr("消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"),
+            client.nodeNotice.orEmpty()
+        )
 
         // node_offline_queueable notice clarifies text-only resubmit without contradictory "请勿重复发送".
         messageReceiptOverride = {
@@ -1016,7 +1188,10 @@ class HubBotsTest {
         client.sync("room-sanitize")
         val offlineNotice = client.nodeNotice.orEmpty()
         assertFalse(offlineNotice.contains("请勿重复发送"))
-        assertTrue(offlineNotice.contains("离线队列") && offlineNotice.contains("仅含文本"))
+        assertEquals(
+            tr("桌面本地执行节点离线，消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。"),
+            offlineNotice
+        )
     }
 
     @Test fun relayJobTerminalMonotonicityActiveOrderingAndConflatedRoomDirtyCoalescing() {
@@ -1244,5 +1419,278 @@ class HubBotsTest {
             assertFalse(coldBot.canOpenDirectDm())
         }
         assertThrows(DirectDmUnsupported::class.java) { client.openDirectDm(route("codex-1", provider = "codex")) }
+    }
+
+    @Test fun failedTerminalRelayJobStrictlyUsesErrorCodeWhitelistAndNeverLeaksInternalRouteOrStack() {
+        val leakedMessage =
+            "Relay crashed for hub-1::grok::acct_secret::bot_1 on node_prod_9\njava.lang.IllegalStateException: token=xyz at com.internal.Worker.run(Worker.kt:42)"
+        val cases = listOf(
+            "COLLAB_PERMISSION_REVOKED" to tr("该 Bot 已禁用或授权已撤销，执行已终止。"),
+            "CONNECTOR_NOT_READY" to tr("本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"),
+            "PROVIDER_AUTH_EXPIRED" to tr("本机平台登录态已失效，请在桌面端重新登录后重试。"),
+            "EXECUTION_NODE_OFFLINE" to tr("桌面本地执行节点离线，任务未完成。"),
+            "DIRECT_DM_AUTOMATION_FORBIDDEN" to tr("该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"),
+            "ISOLATED_ACCOUNT_DENIED" to tr("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"),
+            "RATE_LIMITED" to tr("目标平台请求过于频繁，请稍后重试。"),
+            "EXECUTION_TIMEOUT" to tr("执行超时，请检查桌面节点与回复状态。"),
+            "UNKNOWN_RAW_ERR" to tr("执行失败，请检查桌面节点与平台登录状态。"),
+            null to tr("执行失败，请检查桌面节点与平台登录状态。")
+        )
+        for ((code, expected) in cases) {
+            val job = RelayJobSnapshot(
+                jobId = "grj_fail_1",
+                conversationId = "room-1",
+                state = "failed",
+                errorCode = code,
+                errorMessage = leakedMessage
+            )
+            val rendered = describeRelayJobStatus(job)
+            assertEquals("Mismatch for errorCode=$code", expected, rendered)
+            assertFalse("Must not leak :: route", rendered.contains("::"))
+            assertFalse("Must not leak account", rendered.contains("acct_secret"))
+            assertFalse("Must not leak node id", rendered.contains("node_prod_9"))
+            assertFalse("Must not leak stack trace", rendered.contains("IllegalStateException"))
+            assertFalse("Must not leak raw errorMessage", rendered.contains("Relay crashed"))
+        }
+    }
+
+    @Test fun botRenameAndMoveGroupSendCapabilitiesExpectedVersionHandle409AndBlockCrossAccount() {
+        val own = route("own-grok", account = "u", provider = "grok")
+        val peer = route("peer-grok", account = "other", provider = "grok")
+        bots += listOf(
+            bot(own, "Grok Old", group = "g1", node = "node-1", configVersion = 5L),
+            bot(peer, "Peer Bot", group = "g2", configVersion = 3L)
+        )
+        chats += chat("dm-peer", peer)
+        val client = client()
+        client.refreshBots()
+
+        val loadedOwn = client.state.botList!!.bots.single { it.route == own }
+        val loadedPeer = client.state.botList!!.bots.single { it.route == peer }
+        assertEquals(5L, loadedOwn.configVersion)
+        assertTrue(canEditHubBot(client.state, loadedOwn))
+        assertFalse(canEditHubBot(client.state, loadedPeer))
+
+        // Reject blank and >120 UTF-8 byte bot names locally before any network call.
+        methodCalls.clear()
+        assertThrows(IllegalArgumentException::class.java) { client.renameBot(own, "   ") }
+        assertThrows(IllegalArgumentException::class.java) { client.renameBot(own, "汉".repeat(41)) } // 123 bytes
+        assertTrue(methodCalls.isEmpty())
+
+        // Cross-account rename/move fails closed with 403 and zero network calls.
+        assertEquals(403, assertThrows(HubRejected::class.java) { client.renameBot(peer, "Hack") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { client.moveBotToGroup(peer, "g1") }.status)
+        assertTrue(methodCalls.isEmpty())
+
+        // Rename own Bot sends PATCH + userEdit=true + expectedConfigVersion.
+        val renamed = client.renameBot(own, "Grok 新名", expectedConfigVersion = 5L)
+        assertEquals("Grok 新名", renamed.name)
+        assertTrue(renamed.configVersion!! > 5L)
+        val (method1, path1, body1) = methodCalls.last()
+        assertEquals("PATCH", method1)
+        assertEquals("directory/bots/${own.wireKey}", path1)
+        assertEquals(JsonPrimitive(true), body1!!["userEdit"])
+        assertEquals(JsonPrimitive(5L), body1["expectedConfigVersion"])
+
+        // Stale expectedConfigVersion returns 409 CONFIG_VERSION_CONFLICT, refreshes once, never loops.
+        val callsBeforeConflict = methodCalls.size
+        val conflict = assertThrows(HubConfigConflictException::class.java) {
+            client.renameBot(own, "Stale Edit", expectedConfigVersion = 5L)
+        }
+        assertEquals(409, conflict.status)
+        assertEquals("CONFIG_VERSION_CONFLICT", conflict.errorCode)
+        assertEquals("Grok 新名", conflict.latestValue)
+        // Exactly 1 PATCH + 1 refreshBots sequence (no retry loop).
+        assertEquals(1, methodCalls.drop(callsBeforeConflict).count { it.first == "PATCH" })
+
+        // Move to valid group succeeds; moving to deleted/unknown group trusts returned server groupId.
+        val moved = client.moveBotToGroup(own, "g2", renamed.configVersion)
+        assertEquals("g2", moved.groupId)
+        val afterDeletedTarget = client.moveBotToGroup(own, "deleted_group_id", moved.configVersion)
+        assertEquals("g2", afterDeletedTarget.groupId)
+
+        // Verify real OkHttp wire headers on HttpsHub for PATCH / PUT / bodyless DELETE.
+        val capturedRequests = mutableListOf<okhttp3.Request>()
+        val wireHttp = secureClient().addInterceptor { chain ->
+            val req = chain.request()
+            capturedRequests += req
+            val respBody = when {
+                req.method == "PATCH" && req.url.encodedPath.contains("/directory/bots/") ->
+                    """{"ok":true,"bot":{"route":{"hubId":"h","providerId":"grok","accountId":"u","botId":"b1"},"displayName":"OK","groupId":"g1","configVersion":2},"configSeq":2}"""
+                req.method == "DELETE" && req.url.encodedPath.contains("/bot-groups/") ->
+                    """{"ok":true,"deleted":true,"configSeq":3,"movedToGroupId":"g1","movedBotRouteKeys":[]}"""
+                else ->
+                    """{"ok":true,"groups":[{"groupId":"g1","accountId":"u","name":"G1","sortOrder":0,"configVersion":4}],"configSeq":4}"""
+            }
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .body(respBody.toResponseBody())
+                .build()
+        }.build()
+        val httpsPort = HttpsHub(wireHttp)
+        val profile = HubProfile("h", "u", "User", "https://hub.example.com")
+        httpsPort.requestWithMethod(profile, "PATCH", "directory/bots/h::grok::u::b1", "tok", buildJsonObject { put("displayName", "OK") }, "idem-p", 1234L)
+        httpsPort.requestWithMethod(profile, "DELETE", "bot-groups/g2", "tok", null, "idem-d", 1235L)
+        httpsPort.requestWithMethod(profile, "PUT", "bot-groups/reorder", "tok", buildJsonObject { putJsonArray("orders") {} }, "idem-r", 1236L)
+
+        assertEquals(3, capturedRequests.size)
+        for (req in capturedRequests) {
+            assertEquals(BOT_LIST_CAPABILITIES, req.header("X-Hub-Capabilities"))
+            assertFalse("Anti-replay timestamp missing on ${req.method}", req.header("X-Hub-Timestamp").isNullOrBlank())
+            assertFalse("Anti-replay nonce missing on ${req.method}", req.header("X-Hub-Nonce").isNullOrBlank())
+            assertFalse("Idempotency-Key missing on ${req.method}", req.header("Idempotency-Key").isNullOrBlank())
+        }
+        assertEquals("DELETE", capturedRequests[1].method)
+        assertNull(capturedRequests[1].body)
+    }
+
+    @Test fun groupCrudReorderTombstone410LastGroup409AndBotReassignmentSync() {
+        val own = route("own-1", account = "u", provider = "grok")
+        bots += bot(own, "Grok", group = "g2", configVersion = 2L)
+        val client = client()
+        client.refreshBots()
+
+        // Blank and >80 UTF-8 byte group names are rejected locally.
+        assertThrows(IllegalArgumentException::class.java) { client.createBotGroup("  ") }
+        assertThrows(IllegalArgumentException::class.java) { client.createBotGroup("组".repeat(27)) } // 81 bytes
+
+        // Create with creationKey idempotency.
+        val g3a = client.createBotGroup("研发组", "ck_dev_1")
+        val g3b = client.createBotGroup("研发组", "ck_dev_1")
+        assertEquals(g3a.id, g3b.id)
+        assertTrue(client.state.botList!!.groups.any { it.id == g3a.id && it.name == "研发组" })
+
+        // Rename group + 409 conflict.
+        val staleGroupVersion = g3a.configVersion!!
+        val g3Renamed = client.renameBotGroup(g3a.id, "核心研发", staleGroupVersion)
+        assertEquals("核心研发", g3Renamed.name)
+        val conflict = assertThrows(HubConfigConflictException::class.java) {
+            client.renameBotGroup(g3a.id, "旧冲突名", staleGroupVersion)
+        }
+        assertEquals("核心研发", conflict.latestValue)
+
+        // Reorder groups atomically.
+        val reordered = client.reorderBotGroups(listOf(g3a.id to 0, "g2" to 1, "g1" to 2))
+        assertEquals(listOf(g3a.id, "g2", "g1"), reordered.map { it.id })
+        assertEquals(listOf(g3a.id, "g2", "g1"), client.state.botList!!.groups.map { it.id })
+
+        // Delete g3a then replay creationKey -> 410 BOT_GROUP_DELETED tombstone (never recreated with a new key).
+        client.deleteBotGroup(g3a.id)
+        val tombstone = assertThrows(HubRejected::class.java) { client.createBotGroup("研发组", "ck_dev_1") }
+        assertEquals(410, tombstone.status)
+        assertEquals("BOT_GROUP_DELETED", tombstone.errorCode)
+
+        // Delete g2 -> Bot in g2 is atomically moved to remaining group g1.
+        val delG2 = client.deleteBotGroup("g2")
+        assertTrue(delG2.deleted)
+        assertEquals("g1", delG2.movedToGroupId)
+        assertEquals("g1", client.state.botList!!.bots.single { it.route == own }.groupId)
+        assertEquals(listOf("g1"), client.state.botList!!.groups.map { it.id })
+
+        // Delete last group g1 -> 409 LAST_BOT_GROUP.
+        val lastErr = assertThrows(HubRejected::class.java) { client.deleteBotGroup("g1") }
+        assertEquals(409, lastErr.status)
+        assertEquals("LAST_BOT_GROUP", lastErr.errorCode)
+        assertEquals(tr("至少保留一个分组，无法删除最后一个分组。"), describeHubFailure(lastErr))
+
+        // Delete already-gone group -> 404 treated as deleted.
+        val alreadyGone = client.deleteBotGroup("nonexistent_grp")
+        assertTrue(alreadyGone.deleted && alreadyGone.alreadyDeleted)
+    }
+
+    @Test fun unifiedBotOverviewDeduplicatesByRouteAndExcludesDisabledAndForeignBots() {
+        val syncedRoute = route(desktopBotId("node-a", "acc-1", "bot-1"))
+        val cloudSameName = route("cloud-dup-name")
+        val disabledOwn = route("disabled-own")
+        val foreignPeer = route("peer-bot", account = "peer")
+        val profile = HubProfile("h", "u", "User", "https://example.org")
+        val hubState = HubState(
+            profile = profile,
+            grant = Grant("d", "fp", "tok", "ref", 900_000),
+            botList = HubBotList(
+                bots = listOf(
+                    HubBot(syncedRoute, "Grok", nodeId = "node-a", available = true, enabled = true),
+                    HubBot(cloudSameName, "Grok", nodeId = null, available = true, enabled = true),
+                    HubBot(disabledOwn, "Disabled", nodeId = null, available = true, enabled = false),
+                    HubBot(foreignPeer, "Peer", nodeId = null, available = true, enabled = true)
+                ),
+                groups = listOf(SyncedGroup("g1", "工作"), SyncedGroup("g2", "生活")),
+                chats = mapOf(foreignPeer.key to HubChat("dm-peer")),
+                readAt = 1000L
+            )
+        )
+        val localBots = listOf(
+            local("bot-1", account = "acc-1", name = "Old Local Name"), // matches syncedRoute -> counted ONCE
+            local("bot-local-only", account = "acc-2", name = "Grok"),   // distinct local-only -> counted +1
+            local("bot_and_grok_1", name = "Phone Bot")                  // phone-only -> counted +1
+        )
+        val overview = computeUnifiedBotOverview(hubState, localBots) { it.id == "bot_and_grok_1" }
+        assertTrue(overview.hasHubLoaded)
+        assertEquals(2, overview.ownHubBots)
+        assertEquals(2, overview.localOnlyBots)
+        assertEquals(4, overview.totalBots)
+        assertEquals(3, overview.availableBots)
+        assertEquals(2, overview.groupCount)
+
+        // Human-readable detail helpers never expose internal 4-tuple route strings or raw nodeIds.
+        val sampleBot = hubState.botList!!.bots.first().copy(nodeName = "My MacBook")
+        assertEquals("My MacBook", describeBotDeviceLabel(sampleBot))
+        assertFalse(describeBotCapabilityStatus(sampleBot).contains("::"))
+        assertFalse(describeBotDeviceLabel(sampleBot.copy(nodeName = null)).contains("node-a"))
+    }
+
+    @Test fun revokedLoggedOutSwitchedAccountAndMustChangePasswordCloseSheetsAndBlockAllWrites() {
+        val own = route("own-1", account = "u", provider = "grok")
+        bots += bot(own, "Grok", group = "g1", configVersion = 2L)
+        val prepared = client()
+        prepared.refreshBots()
+        val activeKey = prepared.state.profile.key
+        assertTrue(shouldKeepWriteSheetOpen(prepared.state, activeKey))
+        assertTrue(canManageHubGroups(prepared.state))
+
+        // Account switched
+        assertFalse(shouldKeepWriteSheetOpen(prepared.state, "h::other_account"))
+        // Logged out / revoked (grant == null)
+        val loggedOut = prepared.state.copy(grant = null)
+        assertFalse(shouldKeepWriteSheetOpen(loggedOut, activeKey))
+        assertFalse(canManageHubGroups(loggedOut))
+        // Blocked protocol
+        assertFalse(shouldKeepWriteSheetOpen(prepared.state.copy(blocked = true), activeKey))
+        // Read-only device (syncWrite == false)
+        val readOnlyState = prepared.state.copy(grant = prepared.state.grant!!.copy(syncWrite = false))
+        assertFalse(shouldKeepWriteSheetOpen(readOnlyState, activeKey))
+        assertFalse(canManageHubGroups(readOnlyState))
+        // mustChangePassword == true
+        val pwdState = prepared.state.copy(mustChangePassword = true)
+        assertFalse(shouldKeepWriteSheetOpen(pwdState, activeKey))
+        assertFalse(canManageHubGroups(pwdState))
+
+        // All 6 write operations fail with ZERO network calls under mustChangePassword, readOnly, and revoked/logged-out.
+        methodCalls.clear()
+        val pwdClient = client(pwdState)
+        assertThrows(MustChangePassword::class.java) { pwdClient.renameBot(own, "X") }
+        assertThrows(MustChangePassword::class.java) { pwdClient.moveBotToGroup(own, "g2") }
+        assertThrows(MustChangePassword::class.java) { pwdClient.createBotGroup("New") }
+        assertThrows(MustChangePassword::class.java) { pwdClient.renameBotGroup("g1", "New") }
+        assertThrows(MustChangePassword::class.java) { pwdClient.deleteBotGroup("g2") }
+        assertThrows(MustChangePassword::class.java) { pwdClient.reorderBotGroups(listOf("g2" to 0, "g1" to 1)) }
+        assertTrue(methodCalls.isEmpty())
+
+        val readOnlyClient = client(readOnlyState)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnlyClient.renameBot(own, "X") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnlyClient.moveBotToGroup(own, "g2") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnlyClient.createBotGroup("New") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnlyClient.renameBotGroup("g1", "New") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnlyClient.deleteBotGroup("g2") }.status)
+        assertEquals(403, assertThrows(HubRejected::class.java) { readOnlyClient.reorderBotGroups(listOf("g2" to 0, "g1" to 1)) }.status)
+        assertTrue(methodCalls.isEmpty())
+
+        val loggedOutClient = client(loggedOut)
+        assertThrows(IllegalStateException::class.java) { loggedOutClient.renameBot(own, "X") }
+        assertThrows(IllegalStateException::class.java) { loggedOutClient.createBotGroup("New") }
+        assertTrue(methodCalls.isEmpty())
     }
 }

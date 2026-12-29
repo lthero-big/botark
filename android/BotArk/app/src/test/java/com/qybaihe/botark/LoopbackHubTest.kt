@@ -428,7 +428,7 @@ class LoopbackHubTest {
         assertEquals("ISOLATED_ACCOUNT_DENIED", crossDenied.errorCode)
         assertFalse(crossDenied is HubAuthRejected)
         val crossDeniedUi = describeHubFailure(crossDenied)
-        assertTrue(crossDeniedUi.contains("跨账号访问已拒绝"))
+        assertEquals(tr("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"), crossDeniedUi)
         assertFalse(crossDeniedUi.contains("::"))
         assertFalse(crossDeniedUi.contains("work"))
 
@@ -511,5 +511,125 @@ class LoopbackHubTest {
         assertNull(owner.state.grant)
         assertNull(owner.state.botList)
         assertTrue(owner.relayJobs(dmId).isEmpty())
+    }
+
+    @Test fun botRenameGroupCrudReorderConflictAndLiveConfigSync() = withServers { cmd ->
+        events.clear()
+        val url = cmd("start a")
+        val owner = pair(cmd, url, "a", "work")
+        val stranger = pair(cmd, url, "a", "other")
+
+        val ownRoute = BotRoute("a", "grok", "work", "grok-1")
+        val strangerRoute = BotRoute("a", "grok", "other", "grok-other")
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", ownRoute.provider)
+            put("botId", ownRoute.bot)
+            put("displayName", "Grok Original")
+            put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1")
+            put("visibilityScope", "shared_workspace")
+        })
+        stranger.post("directory/bots", buildJsonObject {
+            put("providerId", strangerRoute.provider)
+            put("botId", strangerRoute.bot)
+            put("displayName", "Other Bot")
+            put("locality", "cloud_bot")
+        })
+
+        // 1. Create two groups (verifying creationKey idempotency) + live WS config.changed push.
+        owner.refreshBots()
+        owner.listen(null, events::offer).use {
+            await(StreamSignal.PONG)
+            val key1 = "ck_work_${UUID.randomUUID().toString().replace("-", "")}"
+            val g1a = owner.createBotGroup("工作组", key1)
+            val g1b = owner.createBotGroup("工作组", key1)
+            assertEquals(g1a.id, g1b.id)
+            assertEquals("工作组", g1a.name)
+            assertNotNull(g1a.configVersion)
+            await(StreamSignal.CONFIG_CHANGED)
+
+            // Deleting the last remaining group fails cleanly with 409 LAST_BOT_GROUP (and carries anti-replay headers).
+            val lastErr = assertThrows(HubRejected::class.java) { owner.deleteBotGroup(g1a.id) }
+            assertEquals(409, lastErr.status)
+            assertEquals("LAST_BOT_GROUP", lastErr.errorCode)
+            assertEquals(tr("至少保留一个分组，无法删除最后一个分组。"), describeHubFailure(lastErr))
+
+            val key2 = "ck_life_${UUID.randomUUID().toString().replace("-", "")}"
+            val g2 = owner.createBotGroup("生活组", key2)
+            assertNotEquals(g1a.id, g2.id)
+            await(StreamSignal.CONFIG_CHANGED)
+
+            // 2. Rename own Bot + move to g2 (PATCH with X-Hub-Capabilities & expectedConfigVersion).
+            owner.refreshBots()
+            val initialBot = owner.state.botList!!.bots.single { it.route == ownRoute }
+            val staleVersion = initialBot.configVersion!!
+            val renamed = owner.renameBot(ownRoute, "Grok 助手", staleVersion)
+            assertEquals("Grok 助手", renamed.name)
+            assertTrue(renamed.configVersion!! > staleVersion)
+            await(StreamSignal.CONFIG_CHANGED)
+
+            // Stale expectedConfigVersion triggers 409 CONFIG_VERSION_CONFLICT + automatic refresh without loop.
+            val conflict = assertThrows(HubConfigConflictException::class.java) {
+                owner.renameBot(ownRoute, "Stale Name", staleVersion)
+            }
+            assertEquals(409, conflict.status)
+            assertEquals("CONFIG_VERSION_CONFLICT", conflict.errorCode)
+            assertEquals("Grok 助手", conflict.latestValue)
+            assertEquals("Grok 助手", owner.state.botList!!.bots.single { it.route == ownRoute }.name)
+
+            val moved = owner.moveBotToGroup(ownRoute, g2.id, renamed.configVersion)
+            assertEquals(g2.id, moved.groupId)
+            await(StreamSignal.CONFIG_CHANGED)
+
+            // Cross-account write is rejected fail-closed with 403 (both client-side and wire-level).
+            val crossErr = assertThrows(HubRejected::class.java) {
+                stranger.renameBot(ownRoute, "Hijacked")
+            }
+            assertEquals(403, crossErr.status)
+            assertFalse(describeHubFailure(crossErr).contains("::"))
+            val wireCrossErr = assertThrows(HubRejected::class.java) {
+                http.requestWithMethod(
+                    stranger.state.profile,
+                    "PATCH",
+                    "directory/bots/${ownRoute.wireKey}",
+                    stranger.state.grant!!.token,
+                    buildJsonObject { put("displayName", "Hijacked"); put("userEdit", true) },
+                    UUID.randomUUID().toString(),
+                    System.currentTimeMillis()
+                )
+            }
+            assertEquals(403, wireCrossErr.status)
+            assertFalse(describeHubFailure(wireCrossErr).contains("::"))
+
+            // 3. Group rename + 409 conflict + reorder (PUT /bot-groups/reorder).
+            val g2Stale = g2.configVersion!!
+            val g2Renamed = owner.renameBotGroup(g2.id, "个人生活", g2Stale)
+            assertEquals("个人生活", g2Renamed.name)
+            val grpConflict = assertThrows(HubConfigConflictException::class.java) {
+                owner.renameBotGroup(g2.id, "冲突名", g2Stale)
+            }
+            assertEquals(409, grpConflict.status)
+            assertEquals("个人生活", grpConflict.latestValue)
+
+            val reordered = owner.reorderBotGroups(listOf(g2.id to 0, g1a.id to 1))
+            assertEquals(listOf(g2.id, g1a.id), reordered.map { it.id })
+            assertEquals(listOf(g2.id, g1a.id), owner.state.botList!!.groups.map { it.id })
+
+            // 4. Delete g2: bodyless DELETE succeeds with anti-replay headers, moves bot to g1a,
+            // and replaying creationKey returns 410 BOT_GROUP_DELETED tombstone.
+            val deletion = owner.deleteBotGroup(g2.id)
+            assertTrue(deletion.deleted)
+            assertEquals(g1a.id, deletion.movedToGroupId)
+            assertTrue(ownRoute.wireKey in deletion.movedBotRouteKeys)
+            assertEquals(listOf(g1a.id), owner.state.botList!!.groups.map { it.id })
+            assertEquals(g1a.id, owner.state.botList!!.bots.single { it.route == ownRoute }.groupId)
+
+            val tombstone = assertThrows(HubRejected::class.java) {
+                owner.createBotGroup("复活生活组", key2)
+            }
+            assertEquals(410, tombstone.status)
+            assertEquals("BOT_GROUP_DELETED", tombstone.errorCode)
+            assertEquals(tr("该分组已被删除，请刷新分组列表。"), describeHubFailure(tombstone))
+        }
     }
 }

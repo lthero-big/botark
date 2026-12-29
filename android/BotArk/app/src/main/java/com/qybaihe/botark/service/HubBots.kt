@@ -2,11 +2,26 @@ package com.qybaihe.botark.service
 
 import com.qybaihe.botark.model.SyncedBot
 import com.qybaihe.botark.model.SyncedGroup
+import com.qybaihe.botark.tr
 import java.security.MessageDigest
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 internal const val BOT_LIST_CAPABILITIES = "bot-user-fields-v1,bot-group-sync-v1"
+internal const val HUB_BOT_NAME_MAX_BYTES = 120
+internal const val HUB_GROUP_NAME_MAX_BYTES = 80
+
+internal fun validateUtf8Name(
+    raw: String,
+    maxBytes: Int,
+    emptyMessage: String,
+    tooLongMessage: String
+): String {
+    val clean = raw.trim()
+    require(clean.isNotEmpty()) { tr(emptyMessage) }
+    require(clean.toByteArray(Charsets.UTF_8).size <= maxBytes) { tr(tooLongMessage) }
+    return clean
+}
 
 /** Matches Rust Hub `VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS` (`availability.rs`). */
 internal val VERIFIED_LOCAL_DIRECT_DM_PROVIDERS = setOf("gemini-web", "grok", "meta-muse")
@@ -54,8 +69,11 @@ internal enum class DirectDmStatus {
     val statusText: String? = null,
     val directDmCapability: String? = null,
     val directDmState: String? = null,
-    val officialWebUrl: String? = null
+    val officialWebUrl: String? = null,
+    val configVersion: Long? = null,
+    val enabled: Boolean = true
 ) {
+    fun isOwnedBy(accountId: String): Boolean = route.account == accountId
     fun resolvedDirectDmCapability(): DirectDmCapability =
         DirectDmCapability.fromWire(directDmCapability) ?: if (nodeId != null) {
             if (route.provider.lowercase() in VERIFIED_LOCAL_DIRECT_DM_PROVIDERS) {
@@ -123,6 +141,46 @@ internal enum class DirectDmStatus {
             chats = chats + (route.key to HubChat(conversationId, pinned || existingPinned))
         )
     }
+
+    fun withBotUpdated(
+        route: BotRoute,
+        name: String? = null,
+        groupId: String? = null,
+        updateGroup: Boolean = false,
+        configVersion: Long? = null
+    ): HubBotList = copy(
+        bots = bots.map { bot ->
+            if (bot.route != route) bot else bot.copy(
+                name = name ?: bot.name,
+                groupId = if (updateGroup) groupId else bot.groupId,
+                configVersion = configVersion ?: bot.configVersion
+            )
+        }
+    )
+
+    fun withGroupUpserted(group: SyncedGroup): HubBotList {
+        val next = if (groups.any { it.id == group.id }) {
+            groups.map { if (it.id == group.id) group else it }
+        } else {
+            groups + group
+        }
+        return copy(groups = next)
+    }
+
+    fun withGroupDeleted(
+        groupId: String,
+        movedToGroupId: String?,
+        movedRouteKeys: Set<String>
+    ): HubBotList = copy(
+        groups = groups.filterNot { it.id == groupId },
+        bots = bots.map { bot ->
+            val affected = bot.groupId == groupId || bot.route.wireKey in movedRouteKeys
+            if (!affected) bot else bot.copy(groupId = movedToGroupId)
+        }
+    )
+
+    fun withGroupsReordered(reordered: List<SyncedGroup>): HubBotList =
+        copy(groups = reordered.distinctBy { it.id })
 }
 
 /** Accepts both `{routeKey, bot, availability}` entries and the older flat list. */
@@ -195,7 +253,9 @@ internal fun readBotList(
             statusText = status?.string("compactLabel")?.take(200),
             directDmCapability = resolvedCapability.wire,
             directDmState = resolvedDirectDmState,
-            officialWebUrl = status?.string("officialWebUrl")?.trim()?.take(256)?.takeIf { it.isNotEmpty() }
+            officialWebUrl = status?.string("officialWebUrl")?.trim()?.take(256)?.takeIf { it.isNotEmpty() },
+            configVersion = (item["configVersion"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L },
+            enabled = true
         )
     }.distinctBy { it.route.key }
     val known = read.map { it.route.key }.toSet()
@@ -204,7 +264,12 @@ internal fun readBotList(
     val sections = rawGroups.map { entry ->
         val group = entry.jsonObject
         require(group.id("accountId") == profile.accountId)
-        SyncedGroup(group.id("groupId"), group.id("name").take(200))
+        SyncedGroup(
+            id = group.id("groupId"),
+            name = group.id("name").take(200),
+            configVersion = (group["configVersion"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L },
+            sortOrder = (group["sortOrder"] as? JsonPrimitive)?.intOrNull
+        )
     }
     return HubBotList(read, sections.distinctBy { it.id }, chats.filterKeys { it in known }, now)
 }
@@ -299,3 +364,81 @@ internal fun HomeBot.target(canSend: Boolean): HomeTarget = when {
     }
     else -> HomeTarget.NONE
 }
+
+/**
+ * Unified deduplicated Bot overview counts aligned with Web/Mac PR #102/#106 (`mergeWorkspaceBots`):
+ * - Deduplicates by `BotRoute.key` using deterministic `desktopBotId` matching (never by display name)
+ * - Excludes disabled Hub bots and cross-account / unauthorized peer bots
+ */
+internal data class UnifiedBotOverview(
+    val totalBots: Int,
+    val availableBots: Int,
+    val ownHubBots: Int,
+    val localOnlyBots: Int,
+    val groupCount: Int,
+    val hasHubLoaded: Boolean
+)
+
+internal fun computeUnifiedBotOverview(
+    hub: HubState?,
+    local: List<SyncedBot>,
+    isLocalAvailable: (SyncedBot) -> Boolean = { false }
+): UnifiedBotOverview {
+    val dedupLocal = local.distinctBy { it.id }
+    val list = hub?.botList
+    if (hub == null || list == null) {
+        val available = dedupLocal.count(isLocalAvailable)
+        return UnifiedBotOverview(
+            totalBots = dedupLocal.size,
+            availableBots = available,
+            ownHubBots = 0,
+            localOnlyBots = dedupLocal.size,
+            groupCount = 0,
+            hasHubLoaded = false
+        )
+    }
+    val ownHub = list.bots
+        .filter { it.enabled && it.route.hub == hub.profile.hubId && it.route.account == hub.profile.accountId }
+        .distinctBy { it.route.key }
+    val (phone, desktop) = dedupLocal.partition { it.isPhoneOnly }
+    val nodes = ownHub.mapNotNull { it.nodeId }.distinct()
+    val byRoute = ownHub.associateBy { it.route }
+    val matchedLocalIds = mutableSetOf<String>()
+    for (bot in desktop) {
+        val match = nodes.mapNotNull { node ->
+            byRoute[BotRoute(hub.profile.hubId, bot.platformId.wireId, hub.profile.accountId,
+                desktopBotId(node, bot.activeAccountId, bot.id))]
+        }.singleOrNull()
+        if (match != null) matchedLocalIds += bot.id
+    }
+    val localOnly = desktop.filter { it.id !in matchedLocalIds } + phone
+    val availableOwnHub = ownHub.count { it.available }
+    val availableLocalOnly = localOnly.count(isLocalAvailable)
+    return UnifiedBotOverview(
+        totalBots = ownHub.size + localOnly.size,
+        availableBots = availableOwnHub + availableLocalOnly,
+        ownHubBots = ownHub.size,
+        localOnlyBots = localOnly.size,
+        groupCount = list.groups.size,
+        hasHubLoaded = true
+    )
+}
+
+internal fun canEditHubBot(state: HubState?, bot: HubBot): Boolean =
+    canManageHubGroups(state) && bot.route.account == state!!.profile.accountId && bot.route.hub == state.profile.hubId
+
+internal fun canManageHubGroups(state: HubState?): Boolean =
+    state != null &&
+        state.grant != null &&
+        !state.blocked &&
+        !state.mustChangePassword &&
+        state.grant.syncWrite != false
+
+internal fun shouldKeepWriteSheetOpen(state: HubState?, activeProfileKey: String?): Boolean =
+    activeProfileKey != null &&
+        state != null &&
+        state.profile.key == activeProfileKey &&
+        state.grant != null &&
+        !state.blocked &&
+        !state.mustChangePassword &&
+        state.grant.syncWrite != false

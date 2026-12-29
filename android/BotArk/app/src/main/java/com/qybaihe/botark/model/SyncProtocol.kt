@@ -152,7 +152,9 @@ enum class ConnectionStatus {
 data class SyncedGroup(
     val id: String,
     val name: String,
-    val collapsed: Boolean = false
+    val collapsed: Boolean = false,
+    val configVersion: Long? = null,
+    val sortOrder: Int? = null
 )
 
 @Serializable

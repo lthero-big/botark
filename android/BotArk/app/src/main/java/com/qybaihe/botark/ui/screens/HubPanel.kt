@@ -13,6 +13,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.qybaihe.botark.BuildConfig
 import com.qybaihe.botark.service.*
+import com.qybaihe.botark.tr
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -775,8 +776,8 @@ internal fun HubPanel(
                                             } else run(current) {
                                                 runNonFatalHubRefresh { current.refreshBots() }
                                                 reconcile(target)
-                                                if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
-                                                else "已刷新会话与 Bot 状态"
+                                                if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
+                                                else tr("已刷新会话与 Bot 状态")
                                             }
                                         }
                                     }
@@ -874,7 +875,7 @@ internal fun HubPanel(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "${job.targetDisplayName ?: "本机 Bot"} · ${describeRelayJobStatus(job)}",
+                                        text = "${job.targetDisplayName ?: tr("本机 Bot")} · ${describeRelayJobStatus(job)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -890,7 +891,7 @@ internal fun HubPanel(
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                         ) {
-                                            Text(if (job.state == "queued_offline") "取消排队" else "停止回复")
+                                            Text(if (job.state == "queued_offline") tr("取消排队") else tr("停止回复"))
                                         }
                                     } else {
                                         TextButton(
@@ -901,7 +902,7 @@ internal fun HubPanel(
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                                         ) {
-                                            Text("收起")
+                                            Text(tr("收起"))
                                         }
                                     }
                                 }
@@ -930,7 +931,7 @@ internal fun HubPanel(
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Text(
-                                    text = "桌面本地执行节点离线，消息未自动排队。确认后可加入可取消离线队列（最长 15 分钟）：",
+                                    text = tr("桌面本地执行节点离线，消息未自动排队。确认后可加入可取消离线队列（最长 15 分钟）："),
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -951,17 +952,17 @@ internal fun HubPanel(
                                                 current.sync(target)
                                                 runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                                 reconcile(target)
-                                                current.nodeNotice ?: "已提交可取消离线队列任务"
+                                                current.nodeNotice ?: tr("已提交可取消离线队列任务")
                                             }
                                         }
-                                    ) { Text("加入离线队列（15 分钟）") }
+                                    ) { Text(tr("加入离线队列（15 分钟）")) }
                                     TextButton(
                                         enabled = !busy,
                                         onClick = {
                                             current.clearOfflineQueuePrompt(target)
                                             revision++
                                         }
-                                    ) { Text("暂不排队") }
+                                    ) { Text(tr("暂不排队")) }
                                 }
                             }
                         }
@@ -1043,7 +1044,7 @@ internal fun HubPanel(
                     if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(allowOfflineQueue, { allowOfflineQueue = it }, enabled = !busy)
-                            Text("节点离线时允许加入可取消队列（最长 15 分钟）", style = MaterialTheme.typography.bodySmall)
+                            Text(tr("节点离线时允许加入可取消队列（最长 15 分钟）"), style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     OutlinedTextField(draft, { draft = it.take(16000) }, enabled = !busy, label = { Text("消息") })
