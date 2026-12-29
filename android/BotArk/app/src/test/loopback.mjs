@@ -628,14 +628,15 @@ class AndroidLoopbackHubInstance {
         this.state.deletedBotGroups.push({ accountId: dev.accountId, groupId, creationKey: group.creationKey })
       }
       const movedBotRouteKeys = []
-      this.state.configSeq = (this.state.configSeq ?? 0) + 1
       for (const bot of Object.values(this.state.bots)) {
         if (bot.route.accountId === dev.accountId && bot.groupId === groupId) {
           bot.groupId = movedToGroupId
+          this.state.configSeq = (this.state.configSeq ?? 0) + 1
           bot.configVersion = this.state.configSeq
           movedBotRouteKeys.push(routeKeyOf(bot.route))
         }
       }
+      this.state.configSeq = (this.state.configSeq ?? 0) + 1
       this.saveState()
       this.broadcastAccountConfigEvent(dev.accountId, 'config.changed', { groupId, deleted: true, movedToGroupId })
       return writeJson(res, 200, {

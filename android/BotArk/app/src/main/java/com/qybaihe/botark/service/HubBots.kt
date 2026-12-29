@@ -170,12 +170,16 @@ internal enum class DirectDmStatus {
     fun withGroupDeleted(
         groupId: String,
         movedToGroupId: String?,
-        movedRouteKeys: Set<String>
+        movedRouteKeys: Set<String>,
+        movedConfigVersion: Long? = null
     ): HubBotList = copy(
         groups = groups.filterNot { it.id == groupId },
         bots = bots.map { bot ->
             val affected = bot.groupId == groupId || bot.route.wireKey in movedRouteKeys
-            if (!affected) bot else bot.copy(groupId = movedToGroupId)
+            if (!affected) bot else bot.copy(
+                groupId = movedToGroupId,
+                configVersion = movedConfigVersion ?: bot.configVersion
+            )
         }
     )
 

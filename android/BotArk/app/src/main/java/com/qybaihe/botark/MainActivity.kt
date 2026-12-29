@@ -415,7 +415,7 @@ private fun BotArkRoot(
     var openHubRoom by remember { mutableStateOf<String?>(null) }
     var hubHomeRefreshTick by remember { mutableStateOf(0) }
     val hubHome = rememberHubHome(
-        visible = currentTab == MainTab.CHATS || currentTab == MainTab.SYNC,
+        visible = currentTab == MainTab.CHATS,
         active = currentTab == MainTab.CHATS && activeBotId == null,
         refreshSignal = hubHomeRefreshTick
     )
@@ -428,7 +428,7 @@ private fun BotArkRoot(
             val client = selectedHub(
                 HubDirectory.load(vault),
                 vault.prefs.getString(ACTIVE_HUB, null)
-            ) ?: throw IllegalStateException(tr("请先登录服务器账号。"))
+            ) ?: throw IllegalArgumentException(tr("请先登录服务器账号。"))
             if (expectedProfileKey == null || client.state.profile.key != expectedProfileKey) {
                 throw IllegalArgumentException(tr("当前服务器账号已切换，请刷新列表后重试。"))
             }
@@ -615,8 +615,7 @@ private fun BotArkRoot(
                     onUnpair = { viewModel.unpairDesktop() },
                     onOpenAddHermes = { showAddHermes = true },
                     onImportBundle = { bytes, key -> viewModel.importOfflineBundle(bytes, key) },
-                    onWipeAll = { viewModel.wipeAllLocalData() },
-                    hub = hubHome
+                    onWipeAll = { viewModel.wipeAllLocalData() }
                 )
             }
         }

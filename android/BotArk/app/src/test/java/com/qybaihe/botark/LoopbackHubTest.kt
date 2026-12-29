@@ -2,6 +2,7 @@ package com.qybaihe.botark
 
 import com.qybaihe.botark.service.*
 import com.qybaihe.botark.ui.screens.describeHubFailure
+import com.qybaihe.botark.ui.screens.moveBotGroupFeedback
 import com.qybaihe.botark.ui.screens.selectedHub
 import java.io.IOException
 import java.util.UUID
@@ -616,13 +617,52 @@ class LoopbackHubTest {
             assertEquals(listOf(g2.id, g1a.id), owner.state.botList!!.groups.map { it.id })
 
             // 4. Delete g2: bodyless DELETE succeeds with anti-replay headers, moves bot to g1a,
+            // aligns moved bot configVersion before WS arrives (no spurious 409 on immediate rename),
             // and replaying creationKey returns 410 BOT_GROUP_DELETED tombstone.
             val deletion = owner.deleteBotGroup(g2.id)
             assertTrue(deletion.deleted)
             assertEquals(g1a.id, deletion.movedToGroupId)
             assertTrue(ownRoute.wireKey in deletion.movedBotRouteKeys)
             assertEquals(listOf(g1a.id), owner.state.botList!!.groups.map { it.id })
-            assertEquals(g1a.id, owner.state.botList!!.bots.single { it.route == ownRoute }.groupId)
+            val movedOwn = owner.state.botList!!.bots.single { it.route == ownRoute }
+            assertEquals(g1a.id, movedOwn.groupId)
+
+            val renamedAfterDelete = owner.renameBot(ownRoute, "Grok 删组后立即可改", movedOwn.configVersion)
+            assertEquals("Grok 删组后立即可改", renamedAfterDelete.name)
+
+            // 5. Moving an ungrouped Bot (groupId omitted on wire) to an already-deleted group
+            // returns HTTP 200 with omitted groupId; client keeps null, refreshes groups, and reports server state.
+            val ungroupedRoute = BotRoute("a", "gemini", "work", "gemini-ungrouped")
+            owner.post("directory/bots", buildJsonObject {
+                put("providerId", ungroupedRoute.provider)
+                put("botId", ungroupedRoute.bot)
+                put("displayName", "Ungrouped Gemini")
+                put("locality", "cloud_bot")
+            })
+            val g3 = owner.createBotGroup("临时分组", "ck_tmp_${UUID.randomUUID().toString().replace("-", "")}")
+            owner.refreshBots()
+            assertNull(owner.state.botList!!.bots.single { it.route == ungroupedRoute }.groupId)
+            assertTrue(owner.state.botList!!.groups.any { it.id == g3.id })
+
+            // Delete g3 directly on server while owner's cached botList still displays g3.
+            http.requestWithMethod(
+                owner.state.profile,
+                "DELETE",
+                "bot-groups/${g3.id}",
+                owner.state.grant!!.token,
+                null,
+                UUID.randomUUID().toString(),
+                System.currentTimeMillis()
+            )
+            val ungroupedBot = owner.state.botList!!.bots.single { it.route == ungroupedRoute }
+            val movedUngrouped = owner.moveBotToGroup(ungroupedRoute, g3.id, ungroupedBot.configVersion)
+            assertNull(movedUngrouped.groupId)
+            assertNull(owner.state.botList!!.bots.single { it.route == ungroupedRoute }.groupId)
+            assertFalse(owner.state.botList!!.groups.any { it.id == g3.id })
+            assertEquals(
+                tr("目标分组已不存在，已按服务器最新分组更新。"),
+                moveBotGroupFeedback(g3.id, movedUngrouped.groupId)
+            )
 
             val tombstone = assertThrows(HubRejected::class.java) {
                 owner.createBotGroup("复活生活组", key2)

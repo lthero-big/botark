@@ -98,6 +98,10 @@ internal fun describeBotDeviceLabel(bot: HubBot): String =
     bot.nodeName?.trim()?.takeIf { it.isNotEmpty() }
         ?: if (bot.nodeId != null) tr("桌面执行节点") else tr("云端")
 
+internal fun moveBotGroupFeedback(requestedGroupId: String?, savedGroupId: String?): String =
+    if (savedGroupId == requestedGroupId) tr("已移动至分组")
+    else tr("目标分组已不存在，已按服务器最新分组更新。")
+
 /**
  * Unified deduplicated Bot overview card (aligned with Web/Mac PR #102 / #106).
  * Counts by real route deduplication without introducing a second Sync entry or showing internal routes.
@@ -220,8 +224,10 @@ internal fun HubBotDetailSheet(
     var nameDraft by remember(bot.route.key) { mutableStateOf(bot.name) }
     var lastSyncedName by remember(bot.route.key) { mutableStateOf(bot.name) }
     var busy by remember { mutableStateOf(false) }
-    var feedback by remember { mutableStateOf<String?>(null) }
-    var isConflict by remember { mutableStateOf(false) }
+    var feedback by remember(bot.route.key) { mutableStateOf<String?>(null) }
+    var renameConflict by remember(bot.route.key) { mutableStateOf(false) }
+    var moveConflict by remember(bot.route.key) { mutableStateOf(false) }
+    val hasConflict = renameConflict || moveConflict
 
     // Keep draft synchronized with remote updates unless the user has unsaved edits.
     LaunchedEffect(bot.name) {
@@ -298,12 +304,12 @@ internal fun HubBotDetailSheet(
                     text = msg,
                     fontSize = 12.sp,
                     lineHeight = 17.sp,
-                    color = if (isConflict) palette.amber else palette.textSecondary,
+                    color = if (hasConflict) palette.amber else palette.textSecondary,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (isConflict) palette.amber.copy(alpha = 0.12f)
+                            if (hasConflict) palette.amber.copy(alpha = 0.12f)
                             else palette.subtleFill
                         )
                         .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -322,7 +328,7 @@ internal fun HubBotDetailSheet(
                     value = nameDraft,
                     onValueChange = {
                         nameDraft = it
-                        if (isConflict) isConflict = false
+                        if (renameConflict) renameConflict = false
                     },
                     singleLine = true,
                     enabled = !busy,
@@ -347,7 +353,8 @@ internal fun HubBotDetailSheet(
                             val targetName = nameDraft.trim()
                             busy = true
                             feedback = null
-                            isConflict = false
+                            renameConflict = false
+                            moveConflict = false
                             scope.launch {
                                 try {
                                     val saved = actions!!.onRenameBot(bot.route, targetName, bot.configVersion)
@@ -359,7 +366,7 @@ internal fun HubBotDetailSheet(
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (e: HubConfigConflictException) {
-                                    isConflict = true
+                                    renameConflict = true
                                     feedback = describeHubFailure(e)
                                 } catch (e: Exception) {
                                     if (e is Revoked || e is MustChangePassword) {
@@ -377,13 +384,13 @@ internal fun HubBotDetailSheet(
                     ) {
                         Text(tr("保存名称"))
                     }
-                    if (isConflict) {
+                    if (renameConflict) {
                         OutlinedButton(
                             enabled = !busy,
                             onClick = {
                                 nameDraft = bot.name
                                 lastSyncedName = bot.name
-                                isConflict = false
+                                renameConflict = false
                                 feedback = null
                             }
                         ) {
@@ -421,7 +428,8 @@ internal fun HubBotDetailSheet(
                                     .clickable(enabled = !busy && !selected) {
                                         busy = true
                                         feedback = null
-                                        isConflict = false
+                                        renameConflict = false
+                                        moveConflict = false
                                         scope.launch {
                                             try {
                                                 val updated = actions!!.onMoveBotToGroup(
@@ -429,17 +437,13 @@ internal fun HubBotDetailSheet(
                                                     group.id,
                                                     bot.configVersion
                                                 )
-                                                val msg = if (updated.groupId == group.id) {
-                                                    tr("已移动至分组")
-                                                } else {
-                                                    tr("目标分组已不存在，已按服务器最新分组更新。")
-                                                }
+                                                val msg = moveBotGroupFeedback(group.id, updated.groupId)
                                                 feedback = msg
                                                 onNotice(msg)
                                             } catch (e: CancellationException) {
                                                 throw e
                                             } catch (e: HubConfigConflictException) {
-                                                isConflict = true
+                                                moveConflict = true
                                                 feedback = describeHubFailure(e)
                                             } catch (e: Exception) {
                                                 if (e is Revoked || e is MustChangePassword) {

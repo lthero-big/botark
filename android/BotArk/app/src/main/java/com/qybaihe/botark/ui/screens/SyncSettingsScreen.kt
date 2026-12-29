@@ -74,12 +74,12 @@ internal fun SyncSettingsScreen(
     onUnpair: () -> Unit,
     onOpenAddHermes: () -> Unit,
     onImportBundle: (ByteArray, String) -> Result<Int>,
-    onWipeAll: () -> Unit,
-    hub: HubHomeState = HubHomeState(loaded = true)
+    onWipeAll: () -> Unit
 ) {
     val palette = ArkColors.current
     val context = LocalContext.current
 
+    var activeHubState by remember { mutableStateOf(HubHomeState()) }
     var pendingBundleBytes by remember { mutableStateOf<ByteArray?>(null) }
     var transferKey by remember { mutableStateOf("") }
     var importNotice by remember { mutableStateOf<String?>(null) }
@@ -148,10 +148,11 @@ internal fun SyncSettingsScreen(
                 messageEvent = messageEvent, consumeMessage = consumeMessage,
                 pendingOAuthCallbackUri = pendingOAuthCallbackUri,
                 onConsumeOAuthCallback = onConsumeOAuthCallback,
-                openRoom = openRoom, onRoomOpened = onRoomOpened
+                openRoom = openRoom, onRoomOpened = onRoomOpened,
+                onActiveHubStateChanged = { activeHubState = it }
             )
-            if (hub.hub != null || state.snapshot.bots.isNotEmpty()) {
-                UnifiedBotOverviewCard(hub = hub, state = state)
+            if (activeHubState.hub != null || state.snapshot.bots.isNotEmpty()) {
+                UnifiedBotOverviewCard(hub = activeHubState, state = state)
             }
             UpdatePanel()
             ReadingSettings(state)

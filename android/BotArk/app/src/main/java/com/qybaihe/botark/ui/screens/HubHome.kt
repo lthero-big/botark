@@ -68,6 +68,9 @@ internal data class HubHomeState(
     val stale: Boolean = false
 )
 
+internal fun hubHomeVisibilityTransition(current: HubHomeState, visible: Boolean): HubHomeState =
+    if (!visible && current.hub != null) HubHomeState() else current
+
 /**
  * Follows the selected server account while the home screen is in front.
  * Read-only: it never sends the outbox and never moves a read position.
@@ -79,7 +82,7 @@ internal fun rememberHubHome(visible: Boolean, active: Boolean, refreshSignal: I
     var result by remember { mutableStateOf(HubHomeState()) }
     LaunchedEffect(visible, active, lifecycle, refreshSignal) {
         // The account may be switched on another tab. Do not flash the previous one's Bots.
-        if (!visible && result.hub != null) result = HubHomeState()
+        result = hubHomeVisibilityTransition(result, visible)
         if (!active) return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             val client = withContext(Dispatchers.IO) {
@@ -675,7 +678,7 @@ private fun BotRow(row: HomeRow, onClick: () -> Unit, onOpenDetail: (() -> Unit)
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(onClick = onClick, onLongClick = onOpenDetail)
-            .padding(start = 13.dp, end = if (onOpenDetail != null) 6.dp else 13.dp, top = 11.dp, bottom = 11.dp)
+            .padding(start = 13.dp, end = if (onOpenDetail != null) 4.dp else 13.dp, top = 11.dp, bottom = 11.dp)
     ) {
         HomeAvatar(row, 40.dp)
         Spacer(Modifier.width(11.dp))
@@ -704,7 +707,7 @@ private fun BotRow(row: HomeRow, onClick: () -> Unit, onOpenDetail: (() -> Unit)
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(36.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable(onClick = onOpenDetail)
             ) {
@@ -712,7 +715,7 @@ private fun BotRow(row: HomeRow, onClick: () -> Unit, onOpenDetail: (() -> Unit)
                     imageVector = Icons.Rounded.MoreHoriz,
                     contentDescription = tr("Bot 详情"),
                     tint = palette.textTertiary,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }

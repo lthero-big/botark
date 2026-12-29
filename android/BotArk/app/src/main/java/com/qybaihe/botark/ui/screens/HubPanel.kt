@@ -136,6 +136,25 @@ internal object HubDirectory {
     }
 }
 
+internal fun hubPanelOverviewState(
+    loaded: Boolean,
+    client: HubClient?,
+    stale: Boolean = false
+): HubHomeState {
+    if (!loaded) return HubHomeState(loaded = false)
+    if (client == null) return HubHomeState(loaded = true)
+    val state = client.state
+    if (state.grant == null || state.mustChangePassword) {
+        return initialHubHomeState(client) ?: HubHomeState(loaded = true)
+    }
+    return HubHomeState(
+        loaded = true,
+        hub = state,
+        notice = if (state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。") else null,
+        stale = stale || state.blocked
+    )
+}
+
 @Composable
 internal fun HubPanel(
     initiallyExpanded: Boolean,
@@ -144,7 +163,8 @@ internal fun HubPanel(
     pendingOAuthCallbackUri: String? = null,
     onConsumeOAuthCallback: () -> Unit = {},
     openRoom: String? = null,
-    onRoomOpened: () -> Unit = {}
+    onRoomOpened: () -> Unit = {},
+    onActiveHubStateChanged: (HubHomeState) -> Unit = {}
 ) {
     val hostContext = LocalContext.current
     val context = hostContext.applicationContext
@@ -172,14 +192,43 @@ internal fun HubPanel(
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf("") }
     var online by remember { mutableStateOf(false) }
+    var syncFailed by remember { mutableStateOf(false) }
     var revision by remember { mutableIntStateOf(0) }
     var confirm by remember { mutableStateOf<(() -> Unit)?>(null) }
     val scope = rememberCoroutineScope()
+    val latestOnActiveHubStateChanged by rememberUpdatedState(onActiveHubStateChanged)
     fun select(next: HubClient?) {
         online = false
+        syncFailed = false
         vault.prefs.edit().putString(ACTIVE_HUB, next?.state?.profile?.key).apply()
         selected = next
         notice = ""
+    }
+    // Keep SyncSettingsScreen's unified overview synchronized even when HubPanel is collapsed.
+    DisposableEffect(loaded, selected) {
+        val currentClient = selected
+        latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
+        if (currentClient == null) {
+            onDispose { }
+        } else {
+            val stateObserver = currentClient.observeStateChange {
+                scope.launch {
+                    latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
+                }
+            }
+            val authObserver = currentClient.observeAuthInvalidation {
+                scope.launch {
+                    latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, currentClient, syncFailed))
+                }
+            }
+            onDispose {
+                stateObserver.close()
+                authObserver.close()
+            }
+        }
+    }
+    LaunchedEffect(loaded, selected, revision, online, syncFailed) {
+        latestOnActiveHubStateChanged(hubPanelOverviewState(loaded, selected, syncFailed))
     }
     var pending by remember { mutableStateOf<MessageLink?>(null) }
     var pendingSelection by remember { mutableStateOf<MessageTextQuoteSelector?>(null) }
@@ -253,9 +302,13 @@ internal fun HubPanel(
                 notice = withContext(Dispatchers.IO) { work() }
                 online = (!probeOnly || online) && client.state.grant != null &&
                     !client.state.blocked && !client.state.mustChangePassword
+                syncFailed = false
             } catch (e: Exception) {
                 notice = describeHubFailure(e, client)
-                if (e !is NodeOffline) online = false
+                if (e !is NodeOffline) {
+                    online = false
+                    syncFailed = client.state.grant != null && !client.state.mustChangePassword
+                }
             } finally {
                 revision++
                 busy = false
@@ -717,6 +770,11 @@ internal fun HubPanel(
                                 try {
                                     withContext(Dispatchers.IO) {
                                         current.sync(target)
+                                        if (!current.state.blocked && current.state.grant != null &&
+                                            !current.state.mustChangePassword && current.state.botList == null
+                                        ) {
+                                            runNonFatalHubRefresh { current.refreshBots() }
+                                        }
                                         if (target != null && !current.state.blocked && current.state.grant != null) {
                                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                         }
@@ -729,6 +787,7 @@ internal fun HubPanel(
                                         }
                                     }
                                     online = !current.state.blocked && !current.state.mustChangePassword && current.state.grant != null
+                                    syncFailed = false
                                     notice = if (current.state.grant == null) {
                                         revocationBannerText(current.lastRevokedReason) ?: "账号或设备授权已撤销。"
                                     } else if (current.state.blocked) "服务器身份或协议版本不兼容，已停止收发。"
@@ -785,6 +844,7 @@ internal fun HubPanel(
                             } catch (e: Exception) {
                                 notice = describeHubFailure(e, current)
                                 online = false
+                                syncFailed = current.state.grant != null && !current.state.mustChangePassword
                             } finally {
                                 streaming = false
                                 handle?.close()

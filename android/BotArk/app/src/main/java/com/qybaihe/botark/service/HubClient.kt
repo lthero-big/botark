@@ -1355,8 +1355,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         require(response["ok"] == JsonPrimitive(true))
         val returned = response["bot"] as? JsonObject
-        val savedGroupId = if (returned != null && "groupId" in returned) {
-            returned.string("groupId")
+        // Rust Hub uses `#[serde(skip_serializing_if = "Option::is_none")]` for `groupId`,
+        // so an omitted `groupId` in a returned `bot` object means ungrouped (`null`).
+        val savedGroupId = if (returned != null) {
+            returned.string("groupId")?.takeIf { it.isNotBlank() }
         } else {
             cleanGroupId
         }
@@ -1369,7 +1371,13 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             updateGroup = true,
             configVersion = savedVersion
         )
-        if (nextBotList != null) {
+        if (cleanGroupId != null && savedGroupId != cleanGroupId) {
+            if (nextBotList != null) {
+                save(state.copy(botList = nextBotList))
+            }
+            refreshAfterConflict()
+            notifyStateChanged()
+        } else if (nextBotList != null) {
             save(state.copy(botList = nextBotList))
             notifyStateChanged()
         }
@@ -1504,17 +1512,26 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val movedToGroupId = response.string("movedToGroupId")
         val movedKeys = (response["movedBotRouteKeys"] as? JsonArray).orEmpty()
             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        val responseConfigSeq = (response["configSeq"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L }
         val currentList = state.botList
+        val hadAffectedBots = movedKeys.isNotEmpty() ||
+            currentList?.bots?.any { it.groupId == cleanGroupId } == true
         if (currentList != null) {
             save(
                 state.copy(
                     botList = currentList.withGroupDeleted(
                         groupId = cleanGroupId,
                         movedToGroupId = movedToGroupId,
-                        movedRouteKeys = movedKeys.toSet()
+                        movedRouteKeys = movedKeys.toSet(),
+                        movedConfigVersion = responseConfigSeq
                     )
                 )
             )
+            // Rust Hub increments each moved Bot's config_version before broadcasting group deletion,
+            // so refresh once to align exact per-Bot configVersion and avoid an unnecessary 409.
+            if (hadAffectedBots) {
+                refreshAfterConflict()
+            }
             notifyStateChanged()
         }
         return BotGroupDeletionResult(

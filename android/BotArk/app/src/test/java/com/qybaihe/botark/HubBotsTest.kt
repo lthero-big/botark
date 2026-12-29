@@ -14,7 +14,10 @@ import com.qybaihe.botark.ui.screens.describeHubFailure
 import com.qybaihe.botark.ui.screens.disambiguateHubTitle
 import com.qybaihe.botark.ui.screens.followHubHome
 import com.qybaihe.botark.ui.screens.homeSections
+import com.qybaihe.botark.ui.screens.hubHomeVisibilityTransition
+import com.qybaihe.botark.ui.screens.hubPanelOverviewState
 import com.qybaihe.botark.ui.screens.initialHubHomeState
+import com.qybaihe.botark.ui.screens.moveBotGroupFeedback
 import com.qybaihe.botark.ui.screens.runNonFatalHubRefresh
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -77,6 +80,7 @@ class HubBotsTest {
                         put("protocolVersion", PROTOCOL); put("hubId", "h"); put("minClientVersion", "0.1.0")
                         put("serverTimeMs", 1000)
                     }
+                    path == "auth/logout" -> Unit
                     path == "conversations/previews" -> put("previews", JsonArray(chats))
                     path == "directory/bots/availability" -> put("bots", JsonArray(bots.map { bot ->
                         val routeObj = bot.getValue("route").jsonObject
@@ -230,10 +234,10 @@ class HubBotsTest {
                         val fallbackId = remaining.first().first
                         groups = remaining
                         groupCreationKeys.entries.filter { it.value == gid }.forEach { deletedCreationKeys += it.key }
-                        configSeq++
                         val movedKeys = mutableListOf<String>()
                         for (i in bots.indices) {
                             if (bots[i].string("groupId") == gid) {
+                                configSeq++
                                 val nextMap = bots[i].toMutableMap()
                                 nextMap["groupId"] = JsonPrimitive(fallbackId)
                                 nextMap["configVersion"] = JsonPrimitive(configSeq)
@@ -241,6 +245,7 @@ class HubBotsTest {
                                 movedKeys += bots[i].getValue("route").jsonObject.botRoute().wireKey
                             }
                         }
+                        configSeq++
                         put("deleted", true)
                         put("configSeq", configSeq)
                         put("movedToGroupId", fallbackId)
@@ -1696,5 +1701,135 @@ class HubBotsTest {
         assertThrows(IllegalStateException::class.java) { loggedOutClient.renameBot(own, "X") }
         assertThrows(IllegalStateException::class.java) { loggedOutClient.createBotGroup("New") }
         assertTrue(methodCalls.isEmpty())
+    }
+
+    @Test fun leavingChatsClearsHomeAndSyncOverviewReactsToLogoutSwitchRevocationAndMustChangePassword() {
+        val routeA = route("bot-a", account = "u", provider = "grok")
+        bots += bot(routeA, "Account A Bot", group = "g1", configVersion = 2L)
+        val clientA = client()
+        clientA.refreshBots()
+
+        // (a) Leaving CHATS (visible=false) immediately clears HubHomeState so returning to CHATS never flashes Account A.
+        val homeWithA = HubHomeState(loaded = true, hub = clientA.state)
+        val afterLeavingChats = hubHomeVisibilityTransition(homeWithA, visible = false)
+        assertNull(afterLeavingChats.hub)
+        assertFalse(afterLeavingChats.loaded)
+        val onReturnBeforeVaultLoad = hubHomeVisibilityTransition(afterLeavingChats, visible = true)
+        assertNull(onReturnBeforeVaultLoad.hub)
+        assertEquals(homeWithA, hubHomeVisibilityTransition(homeWithA, visible = true))
+
+        // (b) SYNC unified overview reflects HubPanel live state, including unloaded / collapsed / logout / switch / revoke / mustChangePassword.
+        assertNull(hubPanelOverviewState(loaded = false, client = clientA).hub)
+        assertNull(hubPanelOverviewState(loaded = true, client = null).hub)
+
+        val liveA = hubPanelOverviewState(loaded = true, client = clientA)
+        assertEquals("u", liveA.hub?.profile?.accountId)
+        assertEquals(1, computeUnifiedBotOverview(liveA.hub, emptyList()) { false }.totalBots)
+
+        // Switching to Account B immediately replaces overview with Account B (zero Account A residue).
+        val routeB = route("bot-b", account = "acct-b", provider = "gemini")
+        val stateB = HubState(
+            profile = HubProfile("h", "acct-b", "User B", "https://example.org"),
+            grant = Grant("d-b", "fp-b", "tok-b", "ref-b", 900_000),
+            botList = HubBotList(
+                bots = listOf(HubBot(routeB, "Account B Bot", available = true)),
+                groups = listOf(SyncedGroup("gb1", "B组")),
+                chats = emptyMap(),
+                readAt = 2000L
+            )
+        )
+        val clientB = client(stateB)
+        val liveB = hubPanelOverviewState(loaded = true, client = clientB)
+        assertEquals("acct-b", liveB.hub?.profile?.accountId)
+        assertEquals(1, computeUnifiedBotOverview(liveB.hub, emptyList()) { false }.groupCount)
+        assertFalse(liveB.hub?.botList?.bots.orEmpty().any { it.route.account == "u" })
+
+        // Logout on SYNC notifies auth invalidation and immediately clears overview.
+        val observed = mutableListOf<HubHomeState>()
+        clientA.observeAuthInvalidation {
+            observed += hubPanelOverviewState(loaded = true, client = clientA)
+        }.use {
+            clientA.logout()
+        }
+        assertTrue(observed.isNotEmpty())
+        assertNull(observed.last().hub)
+        assertNull(hubPanelOverviewState(loaded = true, client = clientA).hub)
+
+        // Device revocation clears overview immediately with revocation notice.
+        val revokedClient = client(clientB.state)
+        val revokedObserved = mutableListOf<HubHomeState>()
+        revokedClient.observeAuthInvalidation {
+            revokedObserved += hubPanelOverviewState(loaded = true, client = revokedClient)
+        }.use {
+            revokedClient.handleStreamSignal(null, StreamSignal.DEVICE_REVOKED)
+        }
+        assertTrue(revokedObserved.isNotEmpty())
+        assertNull(revokedObserved.last().hub)
+        assertEquals(
+            describeHubAuthError(HubAuthErrorCode.DEVICE_REVOKED).summary,
+            revokedObserved.last().notice
+        )
+
+        // mustChangePassword clears overview immediately without leaking cached bots.
+        val pwdClient = client(clientB.state.copy(mustChangePassword = true))
+        val pwdOverview = hubPanelOverviewState(loaded = true, client = pwdClient)
+        assertNull(pwdOverview.hub)
+        assertEquals(
+            describeHubAuthError(HubAuthErrorCode.MUST_CHANGE_PASSWORD).summary,
+            pwdOverview.notice
+        )
+
+        // P2-1a: missing selected account error maps cleanly without IllegalStateException fallback.
+        val missingAuthMsg = describeHubFailure(IllegalArgumentException(tr("请先登录服务器账号。")))
+        assertEquals(tr("请先登录服务器账号。"), missingAuthMsg)
+        assertFalse(missingAuthMsg.contains("IllegalStateException"))
+    }
+
+    @Test fun moveUngroupedBotToDeletedGroupRespectsOmittedGroupIdAndRefreshesStaleGroupsOnce() {
+        val ungrouped = route("ungrouped-bot", account = "u", provider = "grok")
+        bots += bot(ungrouped, "Ungrouped Grok", group = null, configVersion = 4L)
+        assertFalse("Fixture must omit groupId like Rust Option::is_none", "groupId" in bots.single())
+
+        val client = client()
+        client.refreshBots()
+        assertNull(client.state.botList!!.bots.single { it.route == ungrouped }.groupId)
+        assertTrue(client.state.botList!!.groups.any { it.id == "g2" })
+
+        // Simulate g2 deleted on another device while this client still shows g2 in its cached drawer.
+        groups = listOf("g1" to "工作")
+        methodCalls.clear()
+
+        val updated = client.moveBotToGroup(ungrouped, "g2", expectedConfigVersion = 4L)
+        assertNull("Omitted groupId from Rust Hub must stay null, not fallback to deleted g2", updated.groupId)
+        assertNull(client.state.botList!!.bots.single { it.route == ungrouped }.groupId)
+        assertFalse(
+            "Single refreshAfterConflict should remove stale deleted group from drawer",
+            client.state.botList!!.groups.any { it.id == "g2" }
+        )
+        assertEquals(1, methodCalls.count { it.first == "PATCH" })
+        assertEquals(
+            tr("目标分组已不存在，已按服务器最新分组更新。"),
+            moveBotGroupFeedback("g2", updated.groupId)
+        )
+    }
+
+    @Test fun deleteGroupSyncsMovedBotConfigVersionBeforeWsArrivalPreventingSpurious409() {
+        val own = route("own-move-cv", account = "u", provider = "grok")
+        bots += bot(own, "Grok", group = "g2", configVersion = 2L)
+        val client = client()
+        client.refreshBots()
+
+        val del = client.deleteBotGroup("g2")
+        assertTrue(del.deleted)
+        assertEquals("g1", del.movedToGroupId)
+        val movedBot = client.state.botList!!.bots.single { it.route == own }
+        assertEquals("g1", movedBot.groupId)
+        // Server incremented bot.configVersion before group-delete configSeq; local state must already match server.
+        val serverBotVersion = bots.single().getValue("configVersion").jsonPrimitive.long
+        assertEquals(serverBotVersion, movedBot.configVersion)
+
+        // Immediate rename before any WS bot.updated frame arrives succeeds with ZERO 409 conflict.
+        val renamed = client.renameBot(own, "Grok 删组后立即改名", movedBot.configVersion)
+        assertEquals("Grok 删组后立即改名", renamed.name)
     }
 }
