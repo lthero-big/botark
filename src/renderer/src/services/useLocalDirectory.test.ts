@@ -337,12 +337,13 @@ describe('group sync recovers after the directory could not be read', () => {
     await createTestHub({ capabilities: [BOT_GROUP_SYNC_CAPABILITY], desktop })
     const state = {
       groups: [{ groupId: 'bgrp_1', name: 'Workspace', sortOrder: 0, configVersion: 1 }],
-      fail: 'none' as 'none' | 'groups' | 'all', reads: 0, created: [] as string[],
+      fail: 'none' as 'none' | 'groups' | 'directory' | 'network', reads: 0, created: [] as string[],
       hold: undefined as Promise<void> | undefined
     }
     const base = globalThis.fetch
     vi.stubGlobal('fetch', async (rawUrl: string, init: RequestInit = {}) => {
       const url = String(rawUrl)
+      if (state.fail === 'network') { state.reads += 1; throw new TypeError('network down') }
       if (url.includes('ticket')) return Response.json({ ticket: 'synthetic', expiresAtMs: Date.now() + 60_000 })
       if (url.endsWith('/bot-groups') && init.method === 'POST') {
         const { name } = JSON.parse(String(init.body)) as { name: string }
@@ -358,7 +359,7 @@ describe('group sync recovers after the directory could not be read', () => {
         await state.hold
         return state.fail !== 'none' ? failed() : Response.json({ groups })
       }
-      if (state.fail === 'all' && url.includes('/directory/bots')) return failed()
+      if (state.fail === 'directory' && url.includes('/directory/bots')) return failed()
       const dm = { conversationId: 'dm-1', kind: 'dm', title: 'Cloud', lastActivityAtMs: 1, unreadCount: 0, lastMessagePreview: '' }
       if (url.includes('/conversations')) {
         return Response.json({ previews: [dm], conversations: [dm], conversation: { ...dm, participants: [] }, messages: [], events: [] })
@@ -386,7 +387,7 @@ describe('group sync recovers after the directory could not be read', () => {
   }
 
   describe.each([['Mac', true], ['web', false]])('%s', (_name, desktop) => {
-    it.each(['groups', 'all'] as const)('reads again by itself when the read fails (%s)', async (what) => {
+    it.each(['groups', 'directory', 'network'] as const)('reads again by itself when the read fails (%s)', async (what) => {
       const hub = await start(desktop)
       await mount()
       await advance(5_000)
@@ -424,6 +425,20 @@ describe('group sync recovers after the directory could not be read', () => {
     const { reads } = hub
     await advance(60_000)
     expect(hub.reads).toBe(reads)
+  })
+
+  it('leaves the offline state after a network error even while sync is off', async () => {
+    const hub = await start(false)
+    setSync(false)
+    await mount()
+    const server = () => useHubConnectionStore.getState().getActiveProfile()!.connectionState
+    hub.fail = 'network'
+    await sync()
+    expect(server()).toBe('offline')
+    expect(useHubConnectionStore.getState().wsStatus).toBe('connected')
+    hub.fail = 'none'
+    await advance(5_000)
+    expect(server()).toBe('connected')
   })
 
   it('reads the directory again after a reconnect and does not count an older read as fresh', async () => {

@@ -73,13 +73,18 @@ export function useLocalDirectory() {
   const conversationPrefsVersion = useHubConversationPrefsVersion()
   const groupsRead = useHubConnectionStore(s => s.botGroupsReadFor !== null && s.botGroupsReadFor === s.getActiveScopeKey())
 
-  const groupsMissing = useHubConnectionStore(s => s.wsStatus === 'connected' && s.botGroupsReadFor !== s.getActiveScopeKey() &&
-    Boolean(s.getActiveProfile()?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)))
+  // The socket can stay up while the server is marked offline because one read failed.
+  const needsRead = useHubConnectionStore(s => {
+    const profile = s.getActiveProfile()
+    return s.wsStatus === 'connected' && (profile?.connectionState === 'offline' ||
+      (crossDeviceSyncEnabled && s.botGroupsReadFor !== s.getActiveScopeKey() &&
+        Boolean(profile?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY))))
+  })
 
-  // Group sync waits for a successful read. Connecting starts one, but if it fails or is overtaken by
+  // Syncing waits for a successful read. Connecting starts one, but if it fails or is overtaken by
   // another change, nothing else is certain to read again while the connection stays up.
   useEffect(() => {
-    if (!groupsMissing || !crossDeviceSyncEnabled) return
+    if (!needsRead) return
     let stopped = false
     let delay = 5_000
     let timer: ReturnType<typeof setTimeout>
@@ -93,7 +98,7 @@ export function useLocalDirectory() {
     }
     timer = setTimeout(() => void retry(), delay)
     return () => { stopped = true; clearTimeout(timer) }
-  }, [groupsMissing, crossDeviceSyncEnabled, scope?.hubId, scope?.accountId])
+  }, [needsRead, scope?.hubId, scope?.accountId])
 
   // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
   // a placeholder and every local Bot would look unpublished.
