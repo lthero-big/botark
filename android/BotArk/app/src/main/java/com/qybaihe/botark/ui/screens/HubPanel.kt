@@ -20,7 +20,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 
-private const val ACTIVE_HUB = "activeHubKey"
+internal const val ACTIVE_HUB = "activeHubKey"
 
 internal fun selectedHub(clients: List<HubClient>, key: String?) =
     clients.singleOrNull { it.state.profile.key == key }
@@ -97,7 +97,9 @@ internal fun HubPanel(
     messageEvent: Pair<Long, String>? = null,
     consumeMessage: () -> Unit = {},
     pendingOAuthCallbackUri: String? = null,
-    onConsumeOAuthCallback: () -> Unit = {}
+    onConsumeOAuthCallback: () -> Unit = {},
+    openRoom: String? = null,
+    onRoomOpened: () -> Unit = {}
 ) {
     val hostContext = LocalContext.current
     val context = hostContext.applicationContext
@@ -404,6 +406,12 @@ internal fun HubPanel(
             if (online) Text("Hub ${build.runtime ?: "未知"} ${build.hubVersion ?: "版本未知"} · SHA ${build.buildCommit ?: "未知"} · ${build.builtAt.orEmpty()}")
             var ticket by remember { mutableStateOf("") }
             var room by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(openRoom) {
+                if (openRoom != null) {
+                    room = openRoom
+                    onRoomOpened()
+                }
+            }
             var draft by remember(room) { mutableStateOf("") }
             var accountAuthMode by remember { mutableStateOf(HubAccountAuthMode.PASSWORD) }
             var loginIdentifier by remember { mutableStateOf(state.user?.preferredIdentifier.orEmpty()) }

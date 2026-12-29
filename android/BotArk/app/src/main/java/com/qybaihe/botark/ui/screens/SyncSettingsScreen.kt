@@ -68,6 +68,8 @@ fun SyncSettingsScreen(
     consumeMessage: () -> Unit = {},
     pendingOAuthCallbackUri: String? = null,
     onConsumeOAuthCallback: () -> Unit = {},
+    openRoom: String? = null,
+    onRoomOpened: () -> Unit = {},
     onReconnect: () -> Unit,
     onUnpair: () -> Unit,
     onOpenAddHermes: () -> Unit,
@@ -144,7 +146,8 @@ fun SyncSettingsScreen(
                 initiallyExpanded = expandHub,
                 messageEvent = messageEvent, consumeMessage = consumeMessage,
                 pendingOAuthCallbackUri = pendingOAuthCallbackUri,
-                onConsumeOAuthCallback = onConsumeOAuthCallback
+                onConsumeOAuthCallback = onConsumeOAuthCallback,
+                openRoom = openRoom, onRoomOpened = onRoomOpened
             )
             UpdatePanel()
             ReadingSettings(state)

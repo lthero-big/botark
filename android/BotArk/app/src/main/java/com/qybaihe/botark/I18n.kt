@@ -23,6 +23,16 @@ object UiText {
     val isEnglish: Boolean get() = language == AppLanguage.EN
 
     internal val plain: Map<String, String> = mapOf(
+        "正在读取服务器上的 Bot…" to "サーバーの Bot を読み込んでいます…",
+        "服务器上还没有 Bot。" to "サーバーにはまだ Bot がありません。",
+        "仅在电脑上（未同步到服务器）" to "パソコンのみ（サーバー未同期）",
+        "仅在本手机" to "このスマートフォンのみ",
+        "电脑未连接" to "パソコンに接続されていません",
+        "可以打开服务器上的对话，或查看手机里保存的电脑聊天记录。两边的记录是分开的。" to "サーバー上の会話を開くか、このスマートフォンに保存されたパソコンの履歴を表示できます。2 つの履歴は別々です。",
+        "打开服务器对话" to "サーバーの会話を開く",
+        "查看电脑记录" to "パソコンの履歴を表示",
+        "还没有和它的私聊，请先在网页或电脑上打开一次对话。" to "この Bot との個別チャットはまだありません。先に Web またはパソコンで会話を開いてください。",
+        "服务器身份或协议版本不兼容，已停止收发。" to "サーバーの識別情報またはプロトコルのバージョンに互換性がないため、送受信を停止しました。",
         "欢迎使用 BotArk" to "BotArk へようこそ",
         "暂无本地 Bot" to "ローカル Bot はありません",
         "连接自己的服务器，与 Bot 好友私聊、群聊。" to "サーバーに接続して Bot と個別・グループチャット。",
@@ -367,11 +377,22 @@ object UiText {
         Regex("^引用（(\\d+)）$") to "参照（$1）",
         Regex("^停止运行失败（HTTP (.+?)）$") to "実行の停止に失敗（HTTP $1）",
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "プロンプトテンプレートの取得に失敗（HTTP $1）",
+        Regex("^读取失败，显示的是 (.+?) 的列表。$") to "$1 時点の一覧を表示しています。読み込みに失敗しました。 ",
         Regex("^导出对话失败（HTTP (.+?)）$") to "会話のエクスポートに失敗（HTTP $1）",
     )
 
 
     internal val koreanPlain: Map<String, String> = mapOf(
+        "正在读取服务器上的 Bot…" to "서버의 Bot을 불러오는 중…",
+        "服务器上还没有 Bot。" to "서버에 아직 Bot이 없습니다.",
+        "仅在电脑上（未同步到服务器）" to "컴퓨터에만 있음(서버에 동기화 안 됨)",
+        "仅在本手机" to "이 휴대폰에만 있음",
+        "电脑未连接" to "컴퓨터가 연결되지 않음",
+        "可以打开服务器上的对话，或查看手机里保存的电脑聊天记录。两边的记录是分开的。" to "서버의 대화를 열거나 휴대폰에 저장된 컴퓨터 대화 기록을 볼 수 있습니다. 두 기록은 서로 다릅니다.",
+        "打开服务器对话" to "서버 대화 열기",
+        "查看电脑记录" to "컴퓨터 기록 보기",
+        "还没有和它的私聊，请先在网页或电脑上打开一次对话。" to "아직 이 Bot과의 개인 대화가 없습니다. 먼저 웹이나 컴퓨터에서 대화를 열어 주세요.",
+        "服务器身份或协议版本不兼容，已停止收发。" to "서버 신원 또는 프로토콜 버전이 호환되지 않아 송수신을 중지했습니다.",
         "欢迎使用 BotArk" to "BotArk에 오신 것을 환영합니다",
         "暂无本地 Bot" to "로컬 Bot이 없습니다",
         "连接自己的服务器，与 Bot 好友私聊、群聊。" to "내 서버에 연결해 Bot과 개인 및 그룹 채팅을 시작하세요.",
@@ -713,10 +734,21 @@ object UiText {
         Regex("^引用（(\\d+)）$") to "참조 ($1)",
         Regex("^停止运行失败（HTTP (.+?)）$") to "실행을 중지하지 못했어요(HTTP $1)",
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "프롬프트 템플릿을 불러오지 못했어요(HTTP $1)",
+        Regex("^读取失败，显示的是 (.+?) 的列表。$") to "불러오지 못해 $1 기준 목록을 표시합니다. ",
         Regex("^导出对话失败（HTTP (.+?)）$") to "대화 보내기에 실패했어요(HTTP $1)",
     )
 
     internal val englishPlain: Map<String, String> = mapOf(
+        "正在读取服务器上的 Bot…" to "Loading bots from the server…",
+        "服务器上还没有 Bot。" to "There are no bots on the server yet.",
+        "仅在电脑上（未同步到服务器）" to "Only on your computer (not synced to the server)",
+        "仅在本手机" to "Only on this phone",
+        "电脑未连接" to "Computer not connected",
+        "可以打开服务器上的对话，或查看手机里保存的电脑聊天记录。两边的记录是分开的。" to "Open the chat on the server, or view the computer chat history saved on this phone. The two histories are separate.",
+        "打开服务器对话" to "Open server chat",
+        "查看电脑记录" to "View computer history",
+        "还没有和它的私聊，请先在网页或电脑上打开一次对话。" to "No private chat with this bot yet. Open one on the web or your computer first.",
+        "服务器身份或协议版本不兼容，已停止收发。" to "The server's identity or protocol version is incompatible. Sync has stopped.",
         "欢迎使用 BotArk" to "Welcome to BotArk",
         "暂无本地 Bot" to "No local bots yet",
         "连接自己的服务器，与 Bot 好友私聊、群聊。" to "Connect your server to chat with bots privately or in groups.",
@@ -1057,6 +1089,7 @@ object UiText {
         Regex("^引用（(\\d+)）$") to "References ($1)",
         Regex("^停止运行失败（HTTP (.+?)）$") to "Couldn't stop the run (HTTP $1)",
         Regex("^获取提示词模板失败（HTTP (.+?)）$") to "Couldn't load prompt templates (HTTP $1)",
+        Regex("^读取失败，显示的是 (.+?) 的列表。$") to "Couldn't refresh. Showing the list from $1. ",
         Regex("^导出对话失败（HTTP (.+?)）$") to "Couldn't export transcript (HTTP $1)",
     )
 
