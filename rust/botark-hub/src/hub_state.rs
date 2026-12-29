@@ -609,12 +609,19 @@ pub struct CookieAuthError {
     pub clear_cookie_header: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PendingStorageCompensation {
+    pub vault_rollback_pending: bool,
+    pub security_state_rollback_pending: bool,
+}
+
 pub struct HubInner {
     pub event_log: EventLogSnapshot,
     pub content_slots: ContentSlotsSnapshot,
     pub security_state: SecurityStateSnapshot,
     pub users_state: UserAuthStateSnapshot,
     pub vault: ConnectorVaultState,
+    pub pending_compensation: PendingStorageCompensation,
     pub replay_guard: ReplayGuard,
     pub auth_replay_guard: ReplayGuard,
     pub bootstrap_limiter: RateLimiter,
@@ -733,12 +740,64 @@ impl HubEngine {
         let mut users_state = storage.load_users_state()?.unwrap_or_default();
         upgrade_users(&mut users_state, storage.as_ref())?;
         let vault_snap = storage.load_connectors_vault()?;
-        let vault = ConnectorVaultState::new(
+        let mut vault = ConnectorVaultState::new(
             config.hub_id.clone(),
             &config.master_key_base64url,
             config.allow_loopback_connectors,
             vault_snap,
         )?;
+        // Fail-closed startup reconciliation (RHEA-791 P1-2):
+        // 1. If a prior directory/vault double-write failed both `save_event_log` and
+        //    compensating `save_connectors_vault`, vault records hold `config_version > event_log.config_seq`.
+        //    Restore synced metadata from authoritative `event_log.bots` and persist before serving.
+        let mut vault_reconciled = false;
+        for rec in vault.records.values_mut() {
+            if rec.revoked || rec.config_version <= event_log.config_seq {
+                continue;
+            }
+            if let Some(dir_bot) = event_log.bots.iter().find(|b| {
+                b.tenant_id == rec.tenant_id
+                    && b.route.hub_id == rec.hub_id
+                    && b.route.provider_id == rec.provider_id
+                    && b.route.account_id == rec.account_id
+                    && b.route.bot_id == rec.bot_id
+            }) {
+                rec.alias = dir_bot.display_name.clone();
+                rec.config.avatar = dir_bot.avatar.clone();
+                rec.config.role = dir_bot.role.clone();
+                rec.config.group_id = dir_bot.group_id.clone();
+                rec.config_version = dir_bot.config_version;
+                vault_reconciled = true;
+            }
+        }
+        if vault_reconciled {
+            storage.save_connectors_vault(&vault.to_snapshot())?;
+        }
+        // 2. If a prior `create_conversation` wrote `security_state` idempotency and failed both
+        //    `save_event_log` and compensating `save_security_state`, prune dangling uncommitted
+        //    `createConversation:*` entries whose conversation & event never reached `event_log`.
+        let before_idem_len = security_state.idempotency.len();
+        security_state.idempotency.retain(|entry| {
+            if !entry.key.starts_with("createConversation:") {
+                return true;
+            }
+            let Some(conv_id) = entry.response.get("conversationId").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            let tenant_id = entry
+                .response
+                .get("tenantId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            event_log
+                .conversations
+                .iter()
+                .any(|c| c.tenant_id == tenant_id && c.conversation_id == conv_id)
+                || event_log.events.iter().any(|ev| ev.event_id == entry.event_id)
+        });
+        if security_state.idempotency.len() != before_idem_len {
+            storage.save_security_state(&security_state)?;
+        }
 
         let replay_guard = ReplayGuard::new(
             DEFAULT_HTTP_REPLAY_SKEW_MS,
@@ -796,6 +855,7 @@ impl HubEngine {
                 security_state,
                 users_state,
                 vault,
+                pending_compensation: PendingStorageCompensation::default(),
                 replay_guard,
                 auth_replay_guard,
                 bootstrap_limiter: RateLimiter::new(5, 60000),
@@ -836,6 +896,43 @@ impl HubEngine {
 
     fn persist_vault(&self, inner: &HubInner) -> HubResult<()> {
         self.storage.save_connectors_vault(&inner.vault.to_snapshot())
+    }
+
+    fn reconcile_pending_compensation_locked(&self, inner: &mut HubInner) -> HubResult<()> {
+        if inner.pending_compensation.vault_rollback_pending {
+            self.persist_vault(inner).map_err(|e| {
+                HubError::internal(format!(
+                    "Vault compensation recovery still pending (fail-closed): {}",
+                    e.message
+                ))
+            })?;
+            inner.pending_compensation.vault_rollback_pending = false;
+        }
+        if inner.pending_compensation.security_state_rollback_pending {
+            self.persist_security_state(inner).map_err(|e| {
+                HubError::internal(format!(
+                    "Security state compensation recovery still pending (fail-closed): {}",
+                    e.message
+                ))
+            })?;
+            inner.pending_compensation.security_state_rollback_pending = false;
+        }
+        Ok(())
+    }
+
+    /// Fail-closed barrier before serving reads when an earlier compensating storage rollback
+    /// failed: retries reconciliation and refuses to expose split-brain state until disk catches up.
+    pub fn ensure_storage_consistent(&self) -> HubResult<()> {
+        {
+            let inner = self.inner.read().unwrap();
+            if !inner.pending_compensation.vault_rollback_pending
+                && !inner.pending_compensation.security_state_rollback_pending
+            {
+                return Ok(());
+            }
+        }
+        let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)
     }
 
     // -----------------------------------------------------------------------
@@ -5775,6 +5872,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
             if let Ok(conv) = serde_json::from_value::<HubConversation>(cached) {
                 return Ok((conv, true));
@@ -6021,6 +6119,7 @@ impl HubEngine {
             .entry(key)
             .or_default();
 
+        let has_idempotency = ledger_key.is_some();
         Self::record_idempotency(
             &mut inner,
             ledger_key,
@@ -6029,15 +6128,25 @@ impl HubEngine {
             serde_json::to_value(&conv).unwrap_or(Value::Null),
             now,
         );
+        if has_idempotency {
+            if let Err(e) = self.persist_security_state(&mut inner) {
+                inner.event_log = rollback_event_log;
+                inner.security_state.idempotency = rollback_idempotency;
+                return Err(e);
+            }
+        }
         if let Err(e) = self.persist_event_log(&inner) {
             inner.event_log = rollback_event_log;
             inner.security_state.idempotency = rollback_idempotency;
-            return Err(e);
-        }
-        if let Err(e) = self.persist_security_state(&mut inner) {
-            inner.event_log = rollback_event_log;
-            inner.security_state.idempotency = rollback_idempotency;
-            let _ = self.persist_event_log(&inner);
+            if has_idempotency {
+                if let Err(comp_err) = self.persist_security_state(&mut inner) {
+                    inner.pending_compensation.security_state_rollback_pending = true;
+                    return Err(HubError::internal(format!(
+                        "Event log persist failed ({}) and compensating security state rollback failed ({}); locked fail-closed until storage recovery completes",
+                        e.message, comp_err.message
+                    )));
+                }
+            }
             return Err(e);
         }
         self.broadcast_event_locked(&inner, &ev);
@@ -6098,6 +6207,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let bot = inner
@@ -6147,7 +6257,10 @@ impl HubEngine {
             }
             let existing = inner.event_log.conversations[idx].clone();
             if upgraded {
-                self.persist_event_log(&inner)?;
+                if let Err(e) = self.persist_event_log(&inner) {
+                    inner.event_log.conversations[idx].direct_dm_canonical = false;
+                    return Err(e);
+                }
             }
             let ck = format!(
                 "{}::{}::{}",
@@ -6278,6 +6391,7 @@ impl HubEngine {
     ) -> HubResult<HubParticipant> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         let (_, caller) = Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
@@ -6478,6 +6592,7 @@ impl HubEngine {
     ) -> HubResult<HubParticipant> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         let (_, caller) = Self::require_active_participant(
             &inner,
             &ctx.tenant_id,
@@ -8622,6 +8737,7 @@ impl HubEngine {
             "inbox"
         };
 
+        self.ensure_storage_consistent()?;
         let inner = self.inner.read().unwrap();
         let mut previews = Vec::new();
         for conv in &inner.event_log.conversations {
@@ -8693,6 +8809,7 @@ impl HubEngine {
         ctx: &RequestContext,
         conversation_id: &str,
     ) -> HubResult<ConversationSnapshot> {
+        self.ensure_storage_consistent()?;
         let inner = self.inner.read().unwrap();
         let (conv, _) = Self::require_active_participant(
             &inner,
@@ -11136,22 +11253,34 @@ impl HubEngine {
         }
         let known_human =
             Self::resolve_server_human_account_locked(inner, tenant_id, &participant.participant_id);
-        let rk = participant
-            .route
-            .as_ref()
-            .map(|r| r.route_key())
-            .unwrap_or_else(|| participant.participant_id.clone());
-        let known_bot = inner
+        let bot_by_pid = inner
             .event_log
             .bots
             .iter()
-            .find(|b| b.tenant_id == tenant_id && b.route_key == rk);
-        if participant.kind == "bot" && known_human.is_some() {
-            return Err(HubError::invalid_input(
-                "Participant kind \"bot\" conflicts with server user identity",
-            ));
+            .find(|b| b.tenant_id == tenant_id && b.route_key == participant.participant_id);
+        let bot_by_route = participant.route.as_ref().and_then(|r| {
+            let rk = r.route_key();
+            inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == tenant_id && b.route_key == rk)
+        });
+        if participant.kind == "bot" {
+            if known_human.is_some() {
+                return Err(HubError::invalid_input(
+                    "Participant kind \"bot\" conflicts with server user identity",
+                ));
+            }
+            if let (Some(pid_bot), Some(route)) = (bot_by_pid, participant.route.as_ref()) {
+                if route.route_key() != pid_bot.route_key {
+                    return Err(HubError::invalid_input(
+                        "Participant route conflicts with registered bot participantId",
+                    ));
+                }
+            }
         }
-        if participant.kind == "human" && known_bot.is_some() {
+        if participant.kind == "human" && (bot_by_pid.is_some() || bot_by_route.is_some()) {
             return Err(HubError::invalid_input(
                 "Participant kind \"human\" conflicts with server bot identity",
             ));
@@ -11185,18 +11314,31 @@ impl HubEngine {
         {
             return human_acct == owner_account_id;
         }
-        let rk = participant
-            .route
-            .as_ref()
-            .map(|r| r.route_key())
-            .unwrap_or_else(|| participant.participant_id.clone());
-        if let Some(bot) = inner
+        let bot_by_pid = inner
             .event_log
             .bots
             .iter()
-            .find(|b| b.tenant_id == tenant_id && b.route_key == rk)
-        {
-            return bot.route.account_id == owner_account_id;
+            .find(|b| b.tenant_id == tenant_id && b.route_key == participant.participant_id);
+        let bot_by_route = participant.route.as_ref().and_then(|r| {
+            let rk = r.route_key();
+            inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == tenant_id && b.route_key == rk)
+        });
+        if bot_by_pid.is_some() || bot_by_route.is_some() {
+            if let Some(b) = bot_by_pid {
+                if b.route.account_id != owner_account_id {
+                    return false;
+                }
+            }
+            if let Some(b) = bot_by_route {
+                if b.route.account_id != owner_account_id {
+                    return false;
+                }
+            }
+            return true;
         }
         participant.kind == "human"
             && creator_actor_id == Some(participant.participant_id.as_str())
@@ -11847,6 +11989,7 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let pos = inner
@@ -12357,8 +12500,13 @@ impl HubEngine {
                 if let Some((prev_cid, prev_rec)) = prev_connector {
                     inner.vault.records.insert(prev_cid, prev_rec);
                 }
-                // Compensating rollback on disk vault so restart never observes split-brain state.
-                let _ = self.persist_vault(&inner);
+                if let Err(comp_err) = self.persist_vault(&inner) {
+                    inner.pending_compensation.vault_rollback_pending = true;
+                    return Err(HubError::internal(format!(
+                        "Event log persist failed ({}) and compensating vault rollback failed ({}); locked fail-closed until storage recovery completes",
+                        e.message, comp_err.message
+                    )));
+                }
                 return Err(e);
             }
         } else if let Err(e) = self.persist_event_log(&inner) {
@@ -15557,6 +15705,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let res = inner.vault.enroll(ctx, input);
         let mut view = match res {
@@ -15702,6 +15851,7 @@ impl HubEngine {
     ) -> HubResult<CloudConnectorPublicView> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        self.reconcile_pending_compensation_locked(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
 
         let prev_key_version = inner
@@ -16246,6 +16396,7 @@ impl HubEngine {
         ctx: &RequestContext,
         connector_id: &str,
     ) -> HubResult<CloudConnectorPublicView> {
+        self.ensure_storage_consistent()?;
         let inner = self.inner.read().unwrap();
         inner.vault.get(ctx, connector_id)
     }
@@ -16258,6 +16409,7 @@ impl HubEngine {
         let now = now_ms();
         let view = {
             let mut inner = self.inner.write().unwrap();
+            self.reconcile_pending_compensation_locked(&mut inner)?;
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
             let mut v = inner.vault.revoke(ctx, connector_id)?;
             let (bot_rec, prev_name) = self.upsert_bot_directory_locked(

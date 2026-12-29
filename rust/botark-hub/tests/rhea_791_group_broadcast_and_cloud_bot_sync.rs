@@ -33,7 +33,7 @@ use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -41,25 +41,35 @@ use tokio_tungstenite::tungstenite::Message;
 
 struct FaultyStorageBackend {
     inner: InMemoryStorageBackend,
-    fail_next_vault_save: AtomicBool,
-    fail_next_event_log_save: AtomicBool,
-    fail_next_security_save: AtomicBool,
-    arm_security_fail_after_event_log_save: AtomicBool,
+    fail_vault_saves_remaining: AtomicUsize,
+    fail_event_log_saves_remaining: AtomicUsize,
+    fail_security_saves_remaining: AtomicUsize,
+    arm_vault_fails_on_next_event_log_fail: AtomicUsize,
+    arm_security_fails_on_next_event_log_fail: AtomicUsize,
     vault_save_count: AtomicUsize,
     event_log_save_count: AtomicUsize,
+    security_save_count: AtomicUsize,
 }
 
 impl FaultyStorageBackend {
     fn new() -> Self {
         Self {
             inner: InMemoryStorageBackend::new(),
-            fail_next_vault_save: AtomicBool::new(false),
-            fail_next_event_log_save: AtomicBool::new(false),
-            fail_next_security_save: AtomicBool::new(false),
-            arm_security_fail_after_event_log_save: AtomicBool::new(false),
+            fail_vault_saves_remaining: AtomicUsize::new(0),
+            fail_event_log_saves_remaining: AtomicUsize::new(0),
+            fail_security_saves_remaining: AtomicUsize::new(0),
+            arm_vault_fails_on_next_event_log_fail: AtomicUsize::new(0),
+            arm_security_fails_on_next_event_log_fail: AtomicUsize::new(0),
             vault_save_count: AtomicUsize::new(0),
             event_log_save_count: AtomicUsize::new(0),
+            security_save_count: AtomicUsize::new(0),
         }
+    }
+
+    fn take_failure(counter: &AtomicUsize) -> bool {
+        counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+            .is_ok()
     }
 }
 
@@ -73,17 +83,25 @@ impl StorageBackend for FaultyStorageBackend {
     }
 
     fn save_event_log(&self, snapshot: &EventLogSnapshot) -> HubResult<()> {
-        if self.fail_next_event_log_save.swap(false, Ordering::SeqCst) {
+        if Self::take_failure(&self.fail_event_log_saves_remaining) {
+            let vault_cascade = self
+                .arm_vault_fails_on_next_event_log_fail
+                .swap(0, Ordering::SeqCst);
+            if vault_cascade > 0 {
+                self.fail_vault_saves_remaining
+                    .fetch_add(vault_cascade, Ordering::SeqCst);
+            }
+            let sec_cascade = self
+                .arm_security_fails_on_next_event_log_fail
+                .swap(0, Ordering::SeqCst);
+            if sec_cascade > 0 {
+                self.fail_security_saves_remaining
+                    .fetch_add(sec_cascade, Ordering::SeqCst);
+            }
             return Err(HubError::internal("injected save_event_log failure"));
         }
         self.inner.save_event_log(snapshot)?;
         self.event_log_save_count.fetch_add(1, Ordering::SeqCst);
-        if self
-            .arm_security_fail_after_event_log_save
-            .swap(false, Ordering::SeqCst)
-        {
-            self.fail_next_security_save.store(true, Ordering::SeqCst);
-        }
         Ok(())
     }
 
@@ -100,10 +118,12 @@ impl StorageBackend for FaultyStorageBackend {
     }
 
     fn save_security_state(&self, snapshot: &SecurityStateSnapshot) -> HubResult<()> {
-        if self.fail_next_security_save.swap(false, Ordering::SeqCst) {
+        if Self::take_failure(&self.fail_security_saves_remaining) {
             return Err(HubError::internal("injected save_security_state failure"));
         }
-        self.inner.save_security_state(snapshot)
+        self.inner.save_security_state(snapshot)?;
+        self.security_save_count.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     fn load_users_state(&self) -> HubResult<Option<UserAuthStateSnapshot>> {
@@ -119,7 +139,7 @@ impl StorageBackend for FaultyStorageBackend {
     }
 
     fn save_connectors_vault(&self, snapshot: &VaultSnapshotFile) -> HubResult<()> {
-        if self.fail_next_vault_save.swap(false, Ordering::SeqCst) {
+        if Self::take_failure(&self.fail_vault_saves_remaining) {
             return Err(HubError::internal("injected save_connectors_vault failure"));
         }
         self.inner.save_connectors_vault(snapshot)?;
@@ -877,6 +897,65 @@ async fn group_creation_and_add_participant_enforce_server_identity_and_owner_on
     assert_eq!(st_kc3, 400, "bot disguised as human must be rejected: {err_kc3}");
     assert_eq!(err_kc3["code"], "INVALID_INPUT");
 
+    // Neg 5b (P1-1): Registered bot ID declared as `kind: "human"` WITH a separate valid-format
+    // unregistered `route` (and NO other owner_only bot in the group) -> MUST still fail 400!
+    let unregistered_decoy_route = json!({
+        "hubId": hub_id,
+        "providerId": "gemini",
+        "accountId": "acct_acl_owner",
+        "botId": "unregistered-decoy-791"
+    });
+    let (st_kc4, err_kc4) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Disguised Bot As Human With Decoy Route",
+            "participants": [
+                {
+                    "participantId": owner_only_rk,
+                    "kind": "human",
+                    "role": "member",
+                    "displayName": "Bot Disguised With Route",
+                    "route": unregistered_decoy_route
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_kc4, 400,
+        "registered bot participantId as human with decoy route must fail 400: {err_kc4}"
+    );
+    assert_eq!(err_kc4["code"], "INVALID_INPUT");
+
+    // Neg 5c (P1-1): Registered bot ID declared as `kind: "bot"` with conflicting `route` -> 400
+    let (st_kc5, err_kc5) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &owner_tok,
+        json!({
+            "kind": "group",
+            "title": "Conflicting Bot Route",
+            "participants": [
+                {
+                    "participantId": owner_only_rk,
+                    "kind": "bot",
+                    "role": "bot",
+                    "displayName": "Conflicting Route",
+                    "route": unregistered_decoy_route
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_kc5, 400,
+        "registered bot participantId with conflicting route must fail 400: {err_kc5}"
+    );
+    assert_eq!(err_kc5["code"], "INVALID_INPUT");
+
     // Neg 6: Unknown stranger omitting `accountId` + owner_only bot -> 403 ISOLATED_ACCOUNT_DENIED
     let (st3, err3) = post_json(
         &client,
@@ -1045,7 +1124,48 @@ async fn group_creation_and_add_participant_enforce_server_identity_and_owner_on
     .await;
     assert_eq!(st_add_bot, 403, "adding owner_only bot to group with peer (omitted accountId) must fail: {err_add_bot}");
     assert_eq!(err_add_bot["code"], "ISOLATED_ACCOUNT_DENIED");
-    // Peer MUST receive ZERO frames from the rejected add_participant
+
+    // P1-1 on `add_participant` in a group with NO owner_only bot: registered bot ID declared as
+    // `human` WITH a separate valid-format unregistered `route` -> MUST fail 400 INVALID_INPUT!
+    let (st_add_kc1, err_add_kc1) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, shared_grp_id),
+        &owner_tok,
+        json!({
+            "participantId": owner_only_rk,
+            "kind": "human",
+            "role": "member",
+            "displayName": "Bot Disguised Add With Decoy Route",
+            "route": unregistered_decoy_route
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_add_kc1, 400,
+        "add_participant bot ID as human with decoy route must fail 400: {err_add_kc1}"
+    );
+    assert_eq!(err_add_kc1["code"], "INVALID_INPUT");
+
+    let (st_add_kc2, err_add_kc2) = post_json(
+        &client,
+        &format!("{}/conversations/{}/participants", api, shared_grp_id),
+        &owner_tok,
+        json!({
+            "participantId": owner_only_rk,
+            "kind": "bot",
+            "role": "bot",
+            "displayName": "Bot Conflicting Route Add",
+            "route": unregistered_decoy_route
+        }),
+    )
+    .await;
+    assert_eq!(
+        st_add_kc2, 400,
+        "add_participant bot ID with conflicting route must fail 400: {err_add_kc2}"
+    );
+    assert_eq!(err_add_kc2["code"], "INVALID_INPUT");
+
+    // Peer MUST receive ZERO frames from the rejected add_participant attempts
     assert_ws_barrier_clean(&mut ws_peer, "peer WS after rejected owner_only add_participant").await;
 
     server_handle.abort();
@@ -1383,8 +1503,8 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
 
     // Case A: First write (`save_connectors_vault`) fails -> 500, zero memory mutation, zero WS broadcast, restart clean
     backing_store
-        .fail_next_vault_save
-        .store(true, Ordering::SeqCst);
+        .fail_vault_saves_remaining
+        .store(1, Ordering::SeqCst);
     let (st_fail1, _) = patch_json(
         &client,
         &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
@@ -1420,8 +1540,8 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
     // 500, memory rolled back, compensating vault rollback on storage, zero WS broadcast, restart consistent!
     let vault_saves_before_b = backing_store.vault_save_count.load(Ordering::SeqCst);
     backing_store
-        .fail_next_event_log_save
-        .store(true, Ordering::SeqCst);
+        .fail_event_log_saves_remaining
+        .store(1, Ordering::SeqCst);
     let (st_fail2, _) = patch_json(
         &client,
         &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
@@ -1478,6 +1598,87 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
         assert_eq!(dir_bot.display_name, "Stable Original");
         assert_eq!(dir_bot.config_version, initial_cv);
     }
+
+    // Case B2 (P1-2 consecutive failure): Vault write succeeds -> EventLog fails -> compensating
+    // Vault rollback ALSO fails -> Hub MUST fail-closed on reads & startup until storage recovers,
+    // then startup reconciliation & in-process recovery converge Vault and Directory cleanly!
+    backing_store
+        .fail_event_log_saves_remaining
+        .store(1, Ordering::SeqCst);
+    backing_store
+        .arm_vault_fails_on_next_event_log_fail
+        .store(4, Ordering::SeqCst);
+    let (st_fail_consec, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_route_key(&route_key)),
+        &tok,
+        patch_body.clone(),
+    )
+    .await;
+    assert_eq!(
+        st_fail_consec, 500,
+        "consecutive event_log + compensating vault failure must return 500"
+    );
+    assert_ws_barrier_clean(
+        &mut ws_web,
+        "WS must stay silent on consecutive vault compensation failure",
+    )
+    .await;
+
+    // While storage is still failing (3 vault failures left): reads MUST fail closed (500)
+    let (st_fc_conn, _) = get_json(&client, &format!("{}/connectors", api), &tok).await;
+    assert_eq!(
+        st_fc_conn, 500,
+        "GET /connectors must fail closed while vault compensation is pending"
+    );
+    let (st_fc_dir, _) = get_json(&client, &format!("{}/directory/bots", api), &tok).await;
+    assert_eq!(
+        st_fc_dir, 500,
+        "GET /directory/bots must fail closed while vault compensation is pending"
+    );
+    // Restart while storage is still failing (1 vault failure left) MUST fail closed instead of serving split-brain
+    assert!(
+        HubEngine::new(
+            base_cfg.clone(),
+            Arc::clone(&backing_store) as Arc<dyn StorageBackend>
+        )
+        .is_err(),
+        "restart must fail closed if split-brain vault reconciliation write fails"
+    );
+
+    // Storage has now recovered (0 failures remaining): restart reconciles disk Vault back to pre-change Directory
+    {
+        let restarted = HubEngine::new(
+            base_cfg.clone(),
+            Arc::clone(&backing_store) as Arc<dyn StorageBackend>,
+        )
+        .expect("restart must succeed and reconcile split-brain vault once storage recovers");
+        let inner = restarted.inner.read().unwrap();
+        let rec = inner.vault.records.get(&conn_id).unwrap();
+        assert_eq!(rec.alias, "Stable Original");
+        assert_eq!(rec.config.avatar.as_ref().unwrap().value, "hex");
+        assert_eq!(rec.config_version, initial_cv);
+        let dir_bot = inner
+            .event_log
+            .bots
+            .iter()
+            .find(|b| b.route_key == route_key)
+            .unwrap();
+        assert_eq!(dir_bot.display_name, "Stable Original");
+        assert_eq!(dir_bot.config_version, initial_cv);
+    }
+
+    // Live hub self-heals pending flag on next read and serves consistent pre-change state
+    let (st_rec_conn, conns_rec) = get_json(&client, &format!("{}/connectors", api), &tok).await;
+    assert_eq!(st_rec_conn, 200, "live hub must self-heal after storage recovers: {conns_rec}");
+    let c_rec = conns_rec["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["connectorId"] == conn_id)
+        .unwrap();
+    assert_eq!(c_rec["alias"], "Stable Original");
+    assert_eq!(c_rec["configVersion"].as_u64().unwrap(), initial_cv);
 
     // Case C: Retry same request after storage recovers -> 200, broadcasts `bot.updated`, restart consistent!
     let (st_retry, retry_res) = patch_json(
@@ -1596,10 +1797,12 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
         "participants": []
     });
 
-    // 1. Fail on `save_event_log` -> 500, zero WS frame, zero uncommitted conversation
+    // 1. Single failure: `save_security_state` succeeds, `save_event_log` fails -> compensating
+    // `save_security_state` rollback succeeds, 500, zero WS frame, zero uncommitted conversation
+    let sec_saves_before_step1 = backing_store.security_save_count.load(Ordering::SeqCst);
     backing_store
-        .fail_next_event_log_save
-        .store(true, Ordering::SeqCst);
+        .fail_event_log_saves_remaining
+        .store(1, Ordering::SeqCst);
     let (st1, _) = post_json(
         &client,
         &format!("{}/api/hub/v1/conversations", base),
@@ -1608,14 +1811,22 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
     )
     .await;
     assert_eq!(st1, 500);
+    // 1 auth_device + 1 replay + 1 forward idempotency + 1 compensating rollback = +4
+    assert_eq!(
+        backing_store.security_save_count.load(Ordering::SeqCst),
+        sec_saves_before_step1 + 4,
+        "expected auth_device + replay + forward idempotency + compensating rollback security_state saves"
+    );
     assert_ws_barrier_clean(&mut ws_web, "no WS on create event_log failure").await;
 
-    // 2. Fail on `save_security_state` AFTER `save_event_log` succeeds (bypassing replay check's earlier save_security_state) ->
-    // 500, compensating event_log rollback, zero WS frame
-    let ev_saves_before_step2 = backing_store.event_log_save_count.load(Ordering::SeqCst);
+    // 2. Consecutive failure (P1-2): `save_security_state` succeeds -> `save_event_log` fails ->
+    // compensating `save_security_state` ALSO fails -> fail-closed on reads & startup until storage recovers!
     backing_store
-        .arm_security_fail_after_event_log_save
-        .store(true, Ordering::SeqCst);
+        .fail_event_log_saves_remaining
+        .store(1, Ordering::SeqCst);
+    backing_store
+        .arm_security_fails_on_next_event_log_fail
+        .store(4, Ordering::SeqCst);
     let (st2, _) = post_json(
         &client,
         &format!("{}/api/hub/v1/conversations", base),
@@ -1624,16 +1835,50 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
     )
     .await;
     assert_eq!(st2, 500);
-    assert_eq!(
-        backing_store.event_log_save_count.load(Ordering::SeqCst),
-        ev_saves_before_step2 + 2,
-        "expected 1 forward event_log save + 1 compensating rollback event_log save"
+    assert!(
+        hub.inner
+            .read()
+            .unwrap()
+            .pending_compensation
+            .security_state_rollback_pending,
+        "failed compensating rollback must leave detectable pending_compensation flag"
     );
-    assert_ws_barrier_clean(&mut ws_web, "no WS on create security_state failure").await;
+    assert_ws_barrier_clean(&mut ws_web, "no WS on consecutive security_state compensation failure")
+        .await;
 
-    // Restart check: backing_store has ZERO phantom group after compensating rollback
+    // While storage is still failing (3 security_state failures left):
+    // direct barrier, HTTP reads, and restart MUST all fail closed!
+    assert!(
+        hub.ensure_storage_consistent().is_err(),
+        "ensure_storage_consistent must fail closed while compensating security_state write fails"
+    );
+    let (st_fc_prev, _) = get_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations/previews", base),
+        &tok_web,
+    )
+    .await;
+    assert_eq!(
+        st_fc_prev, 500,
+        "GET /conversations/previews must fail closed while security_state compensation is pending"
+    );
+    // Restart while storage is still failing (1 failure left) MUST fail closed instead of keeping dangling idempotency
+    assert!(
+        HubEngine::new(
+            base_cfg.clone(),
+            Arc::clone(&backing_store) as Arc<dyn StorageBackend>
+        )
+        .is_err(),
+        "restart must fail closed if dangling createConversation idempotency pruning fails to persist"
+    );
+
+    // Storage has now recovered (0 failures left): restart prunes dangling idempotency & has ZERO phantom group!
     {
-        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store) as Arc<dyn StorageBackend>).unwrap();
+        let restarted = HubEngine::new(
+            base_cfg.clone(),
+            Arc::clone(&backing_store) as Arc<dyn StorageBackend>,
+        )
+        .expect("restart must succeed and prune dangling idempotency once storage recovers");
         let inner = restarted.inner.read().unwrap();
         assert!(
             inner
@@ -1643,9 +1888,18 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
                 .all(|c| c.title != "Retry Resilient Group"),
             "failed group creation must not survive on storage"
         );
+        assert!(
+            inner
+                .security_state
+                .idempotency
+                .iter()
+                .all(|e| !e.key.ends_with("idem_retry_persist_791")),
+            "dangling createConversation idempotency entry must be pruned on restart"
+        );
     }
 
-    // 3. Retry with the SAME `idempotencyKey` -> MUST NOT hit uncommitted ledger entry; returns 201 & broadcasts `conversation.created`!
+    // 3. Retry with the SAME `idempotencyKey` -> self-heals pending flag, MUST NOT hit stale ledger;
+    // returns 201 deduplicated=false & broadcasts `conversation.created`!
     let (st3, ok_res) = post_json(
         &client,
         &format!("{}/api/hub/v1/conversations", base),
@@ -1661,6 +1915,273 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
     assert_eq!(ws_created["conversationId"], grp_id);
     assert_eq!(ws_created["event"]["type"], "conversation.created");
     assert_eq!(ws_created["event"]["payload"]["title"], "Retry Resilient Group");
+
+    // Final restart check: committed group AND idempotency entry both survive cleanly
+    {
+        let restarted = HubEngine::new(
+            base_cfg,
+            Arc::clone(&backing_store) as Arc<dyn StorageBackend>,
+        )
+        .unwrap();
+        let inner = restarted.inner.read().unwrap();
+        assert!(inner
+            .event_log
+            .conversations
+            .iter()
+            .any(|c| c.conversation_id == grp_id && c.title == "Retry Resilient Group"));
+    }
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn direct_dm_creation_and_canonical_upgrade_persist_failure_rollback_and_retry() {
+    let master = generate_master_key_base64url();
+    let hub_id = "hub-rhea791-dm-retry";
+    let backing_store = Arc::new(FaultyStorageBackend::new());
+    let base_cfg = HubConfig {
+        hub_id: hub_id.into(),
+        bootstrap_token: "bootstrap-r791-dm-123456".into(),
+        master_key_base64url: master,
+        ..HubConfig::default()
+    };
+    let hub = HubEngine::new(
+        base_cfg.clone(),
+        Arc::clone(&backing_store) as Arc<dyn StorageBackend>,
+    )
+    .unwrap();
+    hub.create_user(
+        "dm_owner_791",
+        "SynthPass!791Dm",
+        Some("DM Owner"),
+        Some("default"),
+        Some("acct_dm_791"),
+        Some("usr_dm_791"),
+        Some("admin"),
+    )
+    .unwrap();
+
+    let state = AppState {
+        hub: Arc::clone(&hub),
+        delegation: DelegationEngine::new(),
+    };
+    let app = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{}", addr);
+    let ws_base = format!("ws://{}", addr);
+    let api = format!("{}/api/hub/v1", base);
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let client = reqwest::Client::new();
+    let tok_mac = login_device(
+        &client,
+        &base,
+        "dm_owner_791",
+        "SynthPass!791Dm",
+        None,
+        "DM Mac",
+        "mac",
+    )
+    .await["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tok_web = login_device(
+        &client,
+        &base,
+        "dm_owner_791",
+        "SynthPass!791Dm",
+        None,
+        "DM Web",
+        "web",
+    )
+    .await["accessToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Register two owner_only local bots: one for new canonical DM creation, one for existing DM upgrade
+    let (st_reg, reg_res) = post_json(
+        &client,
+        &format!("{}/directory/bots/batch", api),
+        &tok_mac,
+        json!({
+            "bots": [
+                {
+                    "botId": "dm-create-bot-791",
+                    "displayName": "DM Create Bot",
+                    "providerId": "grok",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": "node-dm-791",
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready"
+                },
+                {
+                    "botId": "dm-upgrade-bot-791",
+                    "displayName": "DM Upgrade Bot",
+                    "providerId": "grok",
+                    "locality": "desktop_local_node",
+                    "executionNodeId": "node-dm-791",
+                    "visibilityScope": "owner_only",
+                    "connectorState": "ready"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_reg, 201, "{reg_res}");
+    let bots = reg_res["bots"].as_array().unwrap();
+    let create_rk = bots
+        .iter()
+        .find(|b| b["route"]["botId"] == "dm-create-bot-791")
+        .unwrap()["routeKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let upgrade_bot = bots
+        .iter()
+        .find(|b| b["route"]["botId"] == "dm-upgrade-bot-791")
+        .unwrap();
+    let upgrade_rk = upgrade_bot["routeKey"].as_str().unwrap().to_string();
+    let upgrade_route = upgrade_bot["route"].clone();
+
+    let mut ws_web = open_ws(&client, &base, &ws_base, &tok_web).await;
+
+    // --- Subcase A: New canonical DM persist failure -> rollback, zero WS frame, retry creates & broadcasts ---
+    backing_store
+        .fail_event_log_saves_remaining
+        .store(1, Ordering::SeqCst);
+    let (st_dm_fail, _) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &tok_mac,
+        json!({ "targetRouteKey": create_rk }),
+    )
+    .await;
+    assert_eq!(st_dm_fail, 500);
+    assert_ws_barrier_clean(&mut ws_web, "no WS on failed new canonical DM persist").await;
+
+    let (st_dm_ok, dm_ok) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &tok_mac,
+        json!({ "targetRouteKey": create_rk }),
+    )
+    .await;
+    assert_eq!(st_dm_ok, 201, "retry new canonical DM must succeed: {dm_ok}");
+    assert_eq!(dm_ok["created"], true);
+    let created_dm_id = dm_ok["conversation"]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ws_dm = next_json_frame(&mut ws_web).await;
+    assert_eq!(ws_dm["conversationId"], created_dm_id);
+    assert_eq!(ws_dm["event"]["type"], "conversation.created");
+
+    // --- Subcase B: Existing non-canonical DM upgrade persist failure -> restores `direct_dm_canonical = false`,
+    // so retry actually persists `direct_dm_canonical = true` to storage (verified across restart)! ---
+    let (st_leg, leg_res) = post_json(
+        &client,
+        &format!("{}/conversations", api),
+        &tok_mac,
+        json!({
+            "kind": "dm",
+            "title": "Legacy DM To Upgrade",
+            "participants": [
+                {
+                    "participantId": upgrade_rk,
+                    "kind": "bot",
+                    "role": "bot",
+                    "displayName": "DM Upgrade Bot",
+                    "route": upgrade_route
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_leg, 201, "legacy DM create failed: {leg_res}");
+    let legacy_dm_id = leg_res["data"]["conversationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(leg_res["data"]["directDmCanonical"], false);
+    let ws_leg = next_json_frame(&mut ws_web).await;
+    assert_eq!(ws_leg["conversationId"], legacy_dm_id);
+    assert_eq!(ws_leg["event"]["type"], "conversation.created");
+
+    // Inject persist failure during canonical upgrade
+    backing_store
+        .fail_event_log_saves_remaining
+        .store(1, Ordering::SeqCst);
+    let (st_upg_fail, _) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &tok_mac,
+        json!({ "targetRouteKey": upgrade_rk }),
+    )
+    .await;
+    assert_eq!(st_upg_fail, 500, "canonical upgrade persist failure must return 500");
+
+    // Verify in-memory `direct_dm_canonical` was rolled back to `false` (NOT left dirty!)
+    {
+        let inner = hub.inner.read().unwrap();
+        let conv = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.conversation_id == legacy_dm_id)
+            .unwrap();
+        assert!(
+            !conv.direct_dm_canonical,
+            "failed canonical upgrade must restore direct_dm_canonical=false in memory"
+        );
+    }
+
+    // Retry after storage recovers -> MUST actually persist (`event_log_save_count` +1) and survive restart!
+    let ev_saves_before_retry = backing_store.event_log_save_count.load(Ordering::SeqCst);
+    let (st_upg_ok, upg_ok) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &tok_mac,
+        json!({ "targetRouteKey": upgrade_rk }),
+    )
+    .await;
+    assert_eq!(st_upg_ok, 200, "canonical upgrade retry must succeed: {upg_ok}");
+    assert_eq!(upg_ok["created"], false);
+    assert_eq!(upg_ok["conversation"]["conversationId"], legacy_dm_id);
+    assert_eq!(upg_ok["conversation"]["directDmCanonical"], true);
+    assert_eq!(
+        backing_store.event_log_save_count.load(Ordering::SeqCst),
+        ev_saves_before_retry + 1,
+        "retry after rolled-back canonical upgrade must actually persist to event_log"
+    );
+
+    // Restart check: upgraded `direct_dm_canonical = true` is durably persisted on storage
+    {
+        let restarted = HubEngine::new(
+            base_cfg,
+            Arc::clone(&backing_store) as Arc<dyn StorageBackend>,
+        )
+        .unwrap();
+        let inner = restarted.inner.read().unwrap();
+        let conv = inner
+            .event_log
+            .conversations
+            .iter()
+            .find(|c| c.conversation_id == legacy_dm_id)
+            .unwrap();
+        assert!(
+            conv.direct_dm_canonical,
+            "restarted hub must observe persisted direct_dm_canonical=true"
+        );
+    }
 
     server_handle.abort();
 }
