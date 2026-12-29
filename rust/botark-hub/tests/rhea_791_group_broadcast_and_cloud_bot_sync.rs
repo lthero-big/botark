@@ -1312,7 +1312,7 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
         allow_loopback_connectors: true,
         ..HubConfig::default()
     };
-    let hub = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store)).unwrap();
+    let hub = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store) as Arc<dyn StorageBackend>).unwrap();
     hub.create_user(
         "dw_owner_791",
         "SynthPass!791Dw",
@@ -1475,7 +1475,7 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
 
     // Restart simulation after Case B: reloaded Hub from backing_store MUST show pre-change state on BOTH vault & directory
     {
-        let restarted = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store)).unwrap();
+        let restarted = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store) as Arc<dyn StorageBackend>).unwrap();
         let inner = restarted.inner.read().unwrap();
         let rec = inner.vault.records.get(&conn_id).unwrap();
         assert_eq!(rec.alias, "Stable Original");
@@ -1510,7 +1510,7 @@ async fn directory_vault_double_write_failure_rolls_back_atomically_across_ws_re
 
     // Restart simulation after Case C: BOTH vault and directory match the committed edit
     {
-        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store)).unwrap();
+        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store) as Arc<dyn StorageBackend>).unwrap();
         let inner = restarted.inner.read().unwrap();
         let rec = inner.vault.records.get(&conn_id).unwrap();
         assert_eq!(rec.alias, "Should Rollback");
@@ -1542,7 +1542,7 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
         master_key_base64url: master,
         ..HubConfig::default()
     };
-    let hub = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store)).unwrap();
+    let hub = HubEngine::new(base_cfg.clone(), Arc::clone(&backing_store) as Arc<dyn StorageBackend>).unwrap();
     hub.create_user(
         "retry_owner_791",
         "SynthPass!791Retry",
@@ -1645,7 +1645,7 @@ async fn group_creation_persist_failure_rolls_back_and_idempotent_retry_broadcas
 
     // Restart check: backing_store has ZERO phantom group after compensating rollback
     {
-        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store)).unwrap();
+        let restarted = HubEngine::new(base_cfg, Arc::clone(&backing_store) as Arc<dyn StorageBackend>).unwrap();
         let inner = restarted.inner.read().unwrap();
         assert!(
             inner
