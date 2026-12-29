@@ -1,10 +1,14 @@
+import { AccountAuthMethodsPanel } from '@/components/hub-client/auth/AccountAuthMethodsPanel'
+import { UnifiedDeviceManager } from '@/components/hub-client/UnifiedDeviceManager'
+import { hubSessionLabel, useStableHubAuth } from './hubSessionView'
+import { usePrefsStore } from '@/store/prefsStore'
 import { act, createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useBotStore } from '@/store/botStore'
-import { createEmptyScopedHubData, useHubConnectionStore } from '@/store/hubConnectionStore'
+import { createEmptyScopedHubData, useHubConnectionStore, wsRetryDelay } from '@/store/hubConnectionStore'
 import { setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
-import { BOT_GROUP_SYNC_CAPABILITY } from './hubClient'
+import { BOT_GROUP_SYNC_CAPABILITY, desktopAuthFailure, HubClientError } from './hubClient'
 import { createTestHub, localBot, seedBaseline, testDoc, trackAsyncWork, ACCOUNT, HUB, SCOPE, USER_FIELDS_CAPABILITY } from './_botSettingsTestHub'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { findBotSettingsConflicts } from './botSettingsSync'
@@ -472,5 +476,112 @@ describe('group sync recovers after the directory could not be read', () => {
     expect(duringRead).toBeNull()
     expect(readFor()).toBe(SCOPE)
     expect(useHubConnectionStore.getState().getActiveScopedData()!.botGroups!.map((g) => g.name)).toEqual(['Renamed'])
+  })
+})
+
+describe('RHEA-859 connection recovery', () => {
+  it('distinguishes local, cold-start interruption, reconnect and explicit revocation without scope data', () => {
+    const locale = usePrefsStore.getState().locale
+    usePrefsStore.setState({ locale: 'zh' })
+    try {
+      const profile = { hubId: HUB, connectionState: 'offline' as const }
+      expect(hubSessionLabel(null, false, 'disconnected')).toBe('仅本机模式')
+      expect(hubSessionLabel(profile, false, 'disconnected')).toBe('仅本机模式')
+      expect(hubSessionLabel(profile, true, 'disconnected')).toBe('连接暂时中断')
+      expect(hubSessionLabel(profile, true, 'reconnecting')).toBe('服务器重连中')
+      expect(hubSessionLabel({ ...profile, connectionState: 'revoked' }, false, 'revoked')).toBe('授权已失效，需重新登录')
+    } finally { usePrefsStore.setState({ locale }) }
+  })
+
+  it('loads identities and devices once across profile replacements and again on token change', async () => {
+    await createTestHub({ desktop: false })
+    const fetch = vi.fn(async (_url: string) => Response.json({ ok: false }, { status: 503 }))
+    vi.stubGlobal('fetch', fetch)
+    function Auth() {
+      const profile = useHubConnectionStore(s => s.getActiveProfile())
+      const session = useHubConnectionStore(s => s.getActiveSession())
+      const params = useStableHubAuth(profile, session)
+      return createElement('div', null,
+        params && createElement(AccountAuthMethodsPanel, { auth: params }),
+        createElement(UnifiedDeviceManager, {}))
+    }
+    root = createRoot(testDoc.createElement('div') as unknown as Element)
+    await act(async () => root!.render(createElement(Auth)))
+    const replace = (accessToken: string) => act(async () => {
+      useHubConnectionStore.setState(s => ({
+        profiles: s.profiles.map(p => ({ ...p, accounts: p.accounts.map(a => ({ ...a, accessToken })) }))
+      }))
+    })
+    await replace('synthetic')
+    await replace('synthetic')
+    const paths = () => fetch.mock.calls.map(([url]) => new URL(url).pathname).sort()
+    expect(paths()).toEqual(['/api/hub/v1/auth/devices', '/api/hub/v1/auth/identities'])
+    fetch.mockClear()
+    await replace('rotated')
+    expect(paths()).toEqual(['/api/hub/v1/auth/devices', '/api/hub/v1/auth/identities'])
+  })
+
+  it('treats gateways and desktop timeouts as transient even with an HTTP status', () => {
+    for (const status of [502, 503, 504]) {
+      expect(new HubClientError(status, 'DEVICE_REVOKED', '').code).toBe('NETWORK_ERROR')
+      expect(desktopAuthFailure({ statusCode: status, errorCode: 'timeout', errorMessage: '' }).code).toBe('NETWORK_ERROR')
+    }
+    expect(new HubClientError(0, 'network_error', '').code).toBe('NETWORK_ERROR')
+    expect(new HubClientError(401, 'DEVICE_REVOKED', '').code).toBe('DEVICE_REVOKED')
+  })
+
+  it('jitters reconnects with a bounded delay', () => {
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0)
+    expect(wsRetryDelay(0)).toBe(1000)
+    expect(wsRetryDelay(3)).toBe(8000)
+    random.mockReturnValue(0.999999)
+    expect(wsRetryDelay(100)).toBe(60000)
+  })
+
+  it('coalesces node events, keeps mixed directory invalidations and skips unrelated reads', async () => {
+    const hub = await createTestHub({ desktop: false })
+    const st = useHubConnectionStore.getState()
+    function emit(domain: string, configSeq: number) {
+      st.applyLiveWsEventForTest(HUB, ACCOUNT, {
+        conversationId: '', opaqueCursor: '',
+        event: { eventId: String(configSeq), conversationId: '', visibleSeq: 0, type: 'config.changed',
+          actorId: 'hub', occurredAtMs: Date.now(), payload: { domain, configSeq } }
+      })
+    }
+    emit('node', 1)
+    emit('node', 2)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(hub.requests.map(r => new URL(r.url).pathname)).toEqual(['/api/hub/v1/nodes/status'])
+    hub.requests.length = 0
+    emit('bot', 3)
+    emit('node', 4)
+    await vi.advanceTimersByTimeAsync(200)
+    expect(hub.requests.map(r => new URL(r.url).pathname).sort()).toEqual([
+      '/api/hub/v1/accounts/policy', '/api/hub/v1/directory/bots/availability', '/api/hub/v1/nodes/status'
+    ])
+  })
+
+  it('reads only nodes at heartbeat expiry', async () => {
+    const hub = await createTestHub({ desktop: false })
+    const scope = useHubConnectionStore.getState().getActiveScopedData()!
+    useHubConnectionStore.setState({ scopedData: { [SCOPE]: { ...scope, nodes: [{
+      hubId: HUB, tenantId: hub.item.tenantId, nodeId: 'n', accountId: ACCOUNT, ownerId: 'owner',
+      displayName: 'Mac', platform: 'mac', status: 'online', exposedBotKeys: [], lastHeartbeatAtMs: Date.now()
+    }] } } })
+    await mount()
+    await advance(90_001)
+    expect(hub.requests.map(r => new URL(r.url).pathname)).toEqual(['/api/hub/v1/nodes/status'])
+  })
+
+  it('ignores identical directory snapshots during reconcile', async () => {
+    const hub = await createTestHub({})
+    const spy = vi.spyOn(useHubConnectionStore.getState(), 'changeLocalGrant').mockResolvedValue()
+    setSync(false)
+    await mount()
+    const count = spy.mock.calls.length
+    expect(count).toBeGreaterThan(0)
+    await act(async () => { hub.deliver(); await settle() })
+    await advance(300)
+    expect(spy).toHaveBeenCalledTimes(count)
   })
 })

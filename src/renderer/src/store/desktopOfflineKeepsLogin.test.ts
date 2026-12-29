@@ -153,6 +153,16 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     expectLoginKept(clearSession)
   })
 
+  it.each([502, 503, 504])('gateway %s preserves the account and cursor without refreshing credentials', async statusCode => {
+    const { issueWsTicket, refreshSession, clearSession } = setup(HOUR)
+    issueWsTicket.mockResolvedValue({ ...noResponse, statusCode, errorCode: 'invalid_json_response' })
+    await connect()
+    expectLoginKept(clearSession)
+    expect(useHubConnectionStore.getState().wsStatus).toBe('reconnecting')
+    expect(useHubConnectionStore.getState().profiles[0]?.connectionState).toBe('offline')
+    expect(refreshSession).not.toHaveBeenCalled()
+  })
+
   it('token refresh: goes offline, then refreshes and asks for a ticket once the Hub is back', async () => {
     const { issueWsTicket, refreshSession, clearSession } = setup(EXPIRED)
     refreshSession.mockResolvedValue(noResponse)

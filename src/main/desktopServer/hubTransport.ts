@@ -15,6 +15,9 @@ import {
   type DesktopServerTestConnectionResult
 } from '@shared/desktopServerBridge'
 
+// Node pools sockets by origin and TLS options. Keep the per-Hub limit across all callers.
+export const hubHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4 })
+
 const DEFAULT_REQUEST_TIMEOUT_MS = 8_000
 const MAX_JSON_RESPONSE_BYTES = 2 * 1024 * 1024
 const MAX_BINARY_RESPONSE_BYTES = 20 * 1024 * 1024
@@ -258,6 +261,7 @@ export async function sendSecureHubJsonRequest(
             method: options.method,
             headers,
             timeout: timeoutMs,
+            agent: hubHttpsAgent,
             // Strict TLS 1.3 and strict certificate validation (fail-closed; never bypassable).
             minVersion: 'TLSv1.3',
             rejectUnauthorized: true

@@ -1,3 +1,4 @@
+import { useStableHubAuth } from '@/services/hubSessionView'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Archive,
@@ -116,15 +117,7 @@ export function UnifiedDeviceManager({
   const logoutCurrentUser = useHubConnectionStore((s) => s.logoutCurrentUser)
   const refreshAuthDirectory = useHubConnectionStore((s) => s.refreshAuthDirectory)
 
-  const resolvedAuth: HubAuthParams | null = useMemo(() => {
-    if (authOverride !== undefined) return authOverride
-    if (!activeProfile || !activeSession) return null
-    return {
-      endpointUrl: activeProfile.endpointUrl,
-      accessToken: activeSession.accessToken,
-      clockOffsetMs: activeProfile.clockOffsetMs
-    }
-  }, [authOverride, activeProfile, activeSession])
+  const resolvedAuth = useStableHubAuth(activeProfile, activeSession, authOverride)
 
   const serverLabel = useMemo(() => {
     if (serverLabelOverride) return serverLabelOverride

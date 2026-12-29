@@ -1,3 +1,4 @@
+import { hubSessionLabel, useStableHubAuth } from '@/services/hubSessionView'
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useMemo, useRef, useState } from 'react'
 import {
@@ -88,19 +89,13 @@ export function SettingsView() {
   const passwordChangePending = Boolean(
     hubSession?.mustChangePassword || hubSession?.user?.mustChangePassword
   )
-  const hasHubSession = Boolean(hubProfile?.hubId && hubSession && hubScope && !passwordChangePending)
+  const hasHubSession = Boolean(hubProfile?.hubId && hubSession && !passwordChangePending)
+  const scopeReady = hasHubSession && Boolean(hubScope)
   const currentHubUser = hubScope?.authMe?.user ?? hubSession?.user ?? null
-  const canViewAdmin = hasHubSession && isAdminRole(currentHubUser?.role)
-  const activeAuthParams =
-    hubProfile && hubSession && !passwordChangePending
-      ? {
-          endpointUrl: hubProfile.endpointUrl,
-          accessToken: hubSession.accessToken,
-          clockOffsetMs: hubProfile.clockOffsetMs,
-          hubId: hubProfile.hubId ?? undefined,
-          accountId: hubSession.accountId
-        }
-      : null
+  const canViewAdmin = scopeReady && isAdminRole(currentHubUser?.role)
+  const activeAuthParams = useStableHubAuth(hubProfile, passwordChangePending ? null : hubSession)
+  const wsStatus = useHubConnectionStore(s => s.wsStatus)
+  const statusLabel = hubSessionLabel(hubProfile, Boolean(hubSession), wsStatus)
 
   const allAccounts = useMemo(() => Object.values(accounts), [accounts])
   const accountsByPlatform = useMemo(() => {
@@ -232,15 +227,15 @@ export function SettingsView() {
             >
               <div className="flex min-w-0 flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 font-medium text-ink">
-                  {hasHubSession ? (
+                  {!statusLabel ? (
                     <Wifi className="size-3.5 text-status-online-ink" aria-hidden />
                   ) : (
                     <WifiOff className="size-3.5 text-ink-muted" aria-hidden />
                   )}
                   <span>
-                    {hasHubSession && hubProfile
+                    {statusLabel ?? (hubProfile
                       ? desktopCopy('当前服务器：{0}', 'Active server: {0}', [hubProfile.displayName])
-                      : desktopCopy('当前仅本机模式', 'Local-only mode')}
+                      : desktopCopy('仅本机模式', 'Local-only mode'))}
                   </span>
                 </span>
                 {hubRuntimeTag && (
@@ -261,7 +256,9 @@ export function SettingsView() {
                   onClick={() => openTab('server-connection')}
                   className="shrink-0 rounded-lg px-2 py-1 text-[11.5px] font-medium text-accent-600 hover:bg-hover"
                 >
-                  {hasHubSession ? desktopCopy('切换服务器', 'Switch server') : desktopCopy('连接服务器', 'Connect server')}
+                  {hasHubSession && statusLabel
+                    ? desktopCopy('连接设置', 'Connection settings')
+                    : hasHubSession ? desktopCopy('切换服务器', 'Switch server') : desktopCopy('连接服务器', 'Connect server')}
                 </button>
               )}
             </div>
@@ -282,11 +279,11 @@ export function SettingsView() {
               <div className="space-y-4 animate-veil-in" data-testid="settings-server-sync-panel">
                 <ServerConnectionPanel onConnected={() => setSettingsOpen(false)} />
 
-                {hasHubSession && activeAuthParams && (
+                {scopeReady && activeAuthParams && (
                   <AccountAuthMethodsPanel auth={activeAuthParams} />
                 )}
 
-                {hasHubSession && (
+                {scopeReady && (
                   <div className="overflow-hidden rounded-2xl border border-line bg-canvas">
                     <LunaGovernanceInspector
                       activeTab="security"
@@ -440,7 +437,7 @@ export function SettingsView() {
                   )}
                 </div>
 
-                {hasHubSession ? (
+                {scopeReady ? (
                   directorySubTab === 'admin' && canViewAdmin && activeAuthParams ? (
                     <AdminGovernancePanel currentUser={currentHubUser} auth={activeAuthParams} />
                   ) : (

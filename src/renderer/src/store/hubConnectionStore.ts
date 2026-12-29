@@ -1079,6 +1079,24 @@ function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeP
 // Runtime WebSocket & refresh-mutex handles (kept outside serializable Zustand state)
 let activeWs: LiveHubWsHandle | null = null
 let activeWsScope: string | null = null
+export function wsRetryDelay(attempt: number): number {
+  const ceiling = Math.min(60_000, 2000 * 2 ** Math.min(attempt, 5))
+  return Math.round(ceiling * (0.5 + Math.random() / 2))
+}
+
+function visibleNodes(nodes: ScopedHubData['nodes'], visible: ScopedHubData['bots'],
+  hubId: string, accountId: string, tenantId: string) {
+  return nodes.filter(n => n.hubId === hubId && n.tenantId === tenantId).flatMap(n => {
+    if (n.accountId === accountId) return [n]
+    const allowed = (key: string) => visible.some(b => b.routeKey === key && b.executionNodeId === n.nodeId &&
+      b.route.accountId === n.accountId && b.visibilityScope === 'shared_workspace')
+    const exposedBotKeys = n.exposedBotKeys.filter(allowed)
+    const catalogBotKeys = (n.catalogBotKeys ?? []).filter(allowed)
+    const directDmBotKeys = (n.directDmBotKeys ?? []).filter(allowed)
+    return exposedBotKeys.length || catalogBotKeys.length ? [{ ...n, exposedBotKeys, catalogBotKeys, directDmBotKeys }] : []
+  })
+}
+
 let wsReconnectTimer: ReturnType<typeof setTimeout> | null = null
 let wsReconnectAttempt = 0
 let wsManualClosed = false
@@ -1502,6 +1520,7 @@ export interface HubConnectionStoreState {
     request: (auth: HubAuthParams) => Promise<T>,
     apply?: (scope: ScopedHubData, result: T) => Partial<ScopedHubData>
   ) => Promise<T>
+  readonly refreshNodes: () => Promise<void>
   /** `quiet` is for automatic retries, which would otherwise repeat the same error notice. */
   readonly syncActiveHub: (options?: { readonly quiet?: boolean }) => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
@@ -1936,9 +1955,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
       const scopeKey = st.getActiveScopeKey()
       if (!scopeKey) return
-      wsReconnectAttempt = 0
+      if (wsReconnectTimer !== null) return
       set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
-      scheduleDebouncedWsReconnect(scopeKey, 150)
+      scheduleDebouncedWsReconnect(scopeKey, wsRetryDelay(wsReconnectAttempt))
     }
     window.addEventListener('online', tryHealthReconnect)
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -2639,7 +2658,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
         updateAndPersist((st) => ({
           profiles: st.profiles.map((p) =>
-            p.id === profileId
+            p.id === profileId && p.connectionState !== 'revoked' && st.activeAccountId === accountId
               ? { ...p, connectionState: 'offline', lastError: err.friendlyMessage }
               : p
           )
@@ -2658,18 +2677,71 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     if (bridge) void pruneLocalNode(bridge, hubId, accountId, key => key === routeKey).catch(() => undefined)
   }
 
-  const scheduleDirectorySync = (scopeKey: string) => {
-    const existingTimer = configSyncDebounceTimers.get(scopeKey)
-    if (existingTimer) clearTimeout(existingTimer)
+  // Keep the union of domains in a burst. A node heartbeat must never hide a broader invalidation.
+  const pendingDomains = new Map<string, Set<unknown>>()
+  const directoryReads = new Set<string>()
+  const scheduleDirectorySync = (scopeKey: string, domain?: unknown) => {
+    const domains = pendingDomains.get(scopeKey) ?? new Set<unknown>()
+    domains.add(domain)
+    pendingDomains.set(scopeKey, domains)
+    if (configSyncDebounceTimers.has(scopeKey)) return
     const timer = setTimeout(() => {
       configSyncDebounceTimers.delete(scopeKey)
-      if (get().wsStatus === 'revoked') return
-      if (get().getActiveScopeKey() !== scopeKey) return
-      void get().syncActiveHub()
+      const st = get()
+      if (st.wsStatus === 'revoked' || st.getActiveScopeKey() !== scopeKey) {
+        pendingDomains.delete(scopeKey)
+        return
+      }
+      // A partial read must not supersede an in-flight full snapshot (notably at startup).
+      if (st.syncing || directoryReads.has(scopeKey) || nodeReads.has(scopeKey)) {
+        scheduleDirectorySync(scopeKey, domain)
+        return
+      }
+      pendingDomains.delete(scopeKey)
+      const known = ['node', 'bot', 'directory', 'bot_group', 'bot_groups', 'policy']
+      if ([...domains].some(d => typeof d !== 'string' || !known.includes(d))) {
+        void st.syncActiveHub()
+      } else if (domains.size === 1 && domains.has('node')) {
+        void st.refreshNodes()
+      } else {
+        directoryReads.add(scopeKey)
+        void refreshDirectory(scopeKey).finally(() => directoryReads.delete(scopeKey))
+      }
     }, 150)
     configSyncDebounceTimers.set(scopeKey, timer)
   }
 
+  // Bot visibility depends on policy and node grants. Read those together, without
+  // fetching conversations, identities, devices, collaboration history or workspaces.
+  const refreshDirectory = async (key: string) => {
+    const session = get().getActiveSession()
+    const scope = get().getActiveScopedData()
+    if (!session || !scope || session.mustChangePassword || session.user?.mustChangePassword) return
+    const { hubId, accountId } = scope
+    const epoch = ++directoryEpoch
+    try {
+      const [bots, policy, nodes, groups] = await runAuthed(async (auth, profile) => {
+        const [items, rules, statuses] = await Promise.all([
+          fetchDirectoryBots(auth), fetchAccountPolicy(auth), fetchExecutionNodes(auth)
+        ])
+        const groups = profile.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)
+          ? await fetchHubBotGroups(auth).then(r => r.groups).catch(() => undefined)
+          : undefined
+        return [items, rules, statuses, groups] as const
+      })
+      if (epoch !== directoryEpoch || get().getActiveScopeKey() !== key) return
+      const visible = workspaceDirectory(bots, policy, hubId, accountId, session.tenantId)
+      updateScopeData(hubId, accountId, prev => reprojectScopedDataFromDirectory({
+        ...prev, bots: visible, policy, nodes: visibleNodes(nodes, visible, hubId, accountId, session.tenantId),
+        ...(groups ? { botGroups: groups } : {})
+      }))
+      set({ botGroupsReadFor: groups ? key : null })
+    } catch {
+      // runAuthed handles network recovery and revocation.
+    }
+  }
+
+  const nodeReads = new Map<string, Promise<void>>()
   const applyLiveWsEvent = (
     hubId: string,
     accountId: string,
@@ -2819,7 +2891,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         void usePromptStore.getState().refreshFromHub()
         return
       }
-      scheduleDirectorySync(scopeKey)
+      scheduleDirectorySync(scopeKey, ev.payload.domain)
       return
     }
 
@@ -2934,7 +3006,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       // Refresh from the scoped directory even if config.changed has the same sequence.
       const currentBot = get().scopedData[scopeKey]?.bots.find(b => b.routeKey === routeKey)
       if (!currentBot) {
-        scheduleDirectorySync(scopeKey)
+        scheduleDirectorySync(scopeKey, 'bot')
         return
       }
       const { connectorState, executionCapability, visibilityScope, workspaceId } = ev.payload
@@ -3101,8 +3173,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         )
       }))
 
-      // Reuse 150ms debounced full sync so authoritative `systemInstruction` & directory state converge
-      scheduleDirectorySync(scopeKey)
+      scheduleDirectorySync(scopeKey, 'bot')
       return
     }
 
@@ -5534,6 +5605,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (debounceTimer) {
         clearTimeout(debounceTimer)
         configSyncDebounceTimers.delete(key)
+        pendingDomains.delete(key)
       }
       const collabTimer = collabRefreshDebounceTimers.get(`${key}::collab`)
       if (collabTimer) {
@@ -5879,6 +5951,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       if (debounceTimer) {
         clearTimeout(debounceTimer)
         configSyncDebounceTimers.delete(key)
+        pendingDomains.delete(key)
       }
       const collabTimer = collabRefreshDebounceTimers.get(`${key}::collab`)
       if (collabTimer) {
@@ -6137,6 +6210,26 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       return result
     },
 
+    refreshNodes: async () => {
+      const key = get().getActiveScopeKey()
+      const session = get().getActiveSession()
+      const scope = get().getActiveScopedData()
+      if (!key || !scope || !session || session.mustChangePassword || session.user?.mustChangePassword) return
+      const pending = nodeReads.get(key)
+      if (pending) return pending
+      const epoch = directoryEpoch
+      const generation = wsGeneration
+      const { hubId, accountId } = scope
+      const read = runAuthed(auth => fetchExecutionNodes(auth)).then(nodes => {
+        if (epoch !== directoryEpoch || generation !== wsGeneration || get().getActiveScopeKey() !== key) return
+        updateScopeData(hubId, accountId, prev => ({
+          ...prev, nodes: visibleNodes(nodes, prev.bots, hubId, accountId, session.tenantId)
+        }))
+      }).catch(() => undefined).finally(() => nodeReads.delete(key))
+      nodeReads.set(key, read)
+      return read
+    },
+
     syncActiveHub: async (options) => {
       if (getDesktopServerProfilesBridge()) {
         await ensureDesktopVaultHydrated()
@@ -6206,14 +6299,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         if (epoch !== directoryEpoch || get().getActiveScopeKey() !== makeHubScopeKey(hubId, accountId)) return
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]
         const visible = workspaceDirectory(bots, policy, hubId, accountId, session.tenantId)
-        const scopedNodes = nodes.filter(n => n.hubId === hubId && n.tenantId === session.tenantId).flatMap(n => {
-          if (n.accountId === accountId) return [n]
-          const allowed = (key: string) => visible.some(b => b.routeKey === key && b.executionNodeId === n.nodeId &&
-            b.route.accountId === n.accountId && b.visibilityScope === 'shared_workspace')
-          const exposedBotKeys = n.exposedBotKeys.filter(allowed)
-          const catalogBotKeys = (n.catalogBotKeys ?? []).filter(allowed)
-          return exposedBotKeys.length || catalogBotKeys.length ? [{ ...n, exposedBotKeys, catalogBotKeys }] : []
-        })
+        const scopedNodes = visibleNodes(nodes, visible, hubId, accountId, session.tenantId)
         const existingConvId = currentScoped?.activeConversationId
         const nextActiveConvId =
           existingConvId && previews.some((p) => p.conversationId === existingConvId)
@@ -6523,7 +6609,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
               return
             }
             set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
-            const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
+            const delayMs = wsRetryDelay(wsReconnectAttempt)
             wsReconnectAttempt += 1
             scheduleDebouncedWsReconnect(scopeKey, delayMs)
           }
@@ -6558,7 +6644,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
 
         if (isRecoverable) {
           set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
-          const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
+          const delayMs = wsRetryDelay(wsReconnectAttempt)
           wsReconnectAttempt += 1
           scheduleDebouncedWsReconnect(scopeKey, delayMs)
           if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') {
