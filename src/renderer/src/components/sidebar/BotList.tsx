@@ -20,7 +20,7 @@ import {
   resolveDmPrimaryBotRoute,
   resolveLiveConversationTitle
 } from '@/lib/botDisplayName'
-import { dismissLostGroupEdits, getBotGroupLinks, setUnsentGroupEdits, useBotGroupLinksVersion } from '@/lib/botGroupLinks'
+import { dismissLostGroupEdits, getBotGroupLinks, getLostGroupEditsElsewhere, setUnsentGroupEdits, useBotGroupLinksVersion } from '@/lib/botGroupLinks'
 import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
 import {
   getHubBotAppearance,
@@ -447,29 +447,37 @@ function HubBotGroupItems({ view, bot, testIdSuffix, onDone }: {
   )
 }
 
-/** Edits to shared groups that are not on the Hub yet, and those the Hub's values replaced. */
-function GroupEditStatus({ scopeKey, connected }: { scopeKey: string; connected: boolean }) {
-  const version = useBotGroupLinksVersion()
-  void version
-  const { unsent, lost } = getBotGroupLinks(scopeKey)
-  const lostText = connected && lost ? describeGroupEdits(lost) : ''
-  if (lostText) {
-    return (
-      <div role="status" data-testid="sidebar-lost-group-edits" className="px-2 text-[11.5px] leading-4 text-status-attention-ink">
-        {desktopCopy('离开此账号前这些改动没有同步，已按云端恢复：{0}。', 'These changes were not synced before you left this account, so the Hub’s version was restored: {0}.', [lostText])}
-        <button type="button" data-testid="sidebar-lost-group-edits-dismiss" className="ml-1 rounded underline hover:text-ink" onClick={() => dismissLostGroupEdits(scopeKey)}>
-          {desktopCopy('知道了', 'Got it')}
-        </button>
-      </div>
-    )
-  }
-  if (connected || (!unsent && !hasUnsentGroups(scopeKey))) return null
+/** Edits to shared groups that are not on the Hub yet, and those the Hub's values replace. */
+function GroupEditStatus({ scopeKey, shared, connected }: { scopeKey: string | null; shared: boolean; connected: boolean }) {
+  void useBotGroupLinksVersion()
+  const { unsent, lost, order } = getBotGroupLinks(scopeKey ?? '')
+  const lostHere = connected && lost ? describeGroupEdits(lost) : ''
+  const elsewhere = getLostGroupEditsElsewhere(scopeKey)
+  const lostElsewhere = elsewhere ? describeGroupEdits(elsewhere) : ''
+  const line = 'px-2 text-[11.5px] leading-4 text-status-attention-ink'
   return (
-    <p role="status" data-testid="sidebar-unsent-group-edits" className="px-2 text-[11.5px] leading-4 text-status-attention-ink">
-      {unsent
-        ? desktopCopy('未同步：{0}。连接恢复后会自动同步；在那之前切换账号或退出登录，这些改动会丢失。', 'Not synced: {0}. This syncs when you reconnect, but is lost if you switch accounts or sign out first.', [describeGroupEdits(unsent)])
-        : desktopCopy('分组改动未同步，连接恢复后会自动同步。', 'Group changes are not synced yet and will sync when you reconnect.')}
-    </p>
+    <>
+      {(lostHere || lostElsewhere) && (
+        <div role="status" data-testid="sidebar-lost-group-edits" className={line}>
+          {lostHere && desktopCopy('离开此账号前这些改动没有同步，已按云端恢复：{0}。', 'These changes were not synced before you left this account, so the Hub’s version was restored: {0}.', [lostHere])}
+          {lostElsewhere && desktopCopy('切换账号前这些改动没有同步到原账号：{0}。切回后以云端为准。', 'These changes were not synced to the previous account: {0}. The Hub’s version applies when you switch back.', [lostElsewhere])}
+          <button type="button" data-testid="sidebar-lost-group-edits-dismiss" className="ml-1 rounded underline hover:text-ink" onClick={dismissLostGroupEdits}>
+            {desktopCopy('知道了', 'Got it')}
+          </button>
+        </div>
+      )}
+      {shared && !connected && (order === undefined ? (
+        <p role="status" data-testid="sidebar-untracked-group-edits" className={line}>
+          {desktopCopy('此账号还没有同步过分组。连接后以云端为准，现在做的移动、改名和排序不会保留。', 'Groups of this account are not synced yet. The Hub’s version applies once connected, so moves, renames and a new order made now are not kept.')}
+        </p>
+      ) : (unsent || hasUnsentGroups(scopeKey!)) && (
+        <p role="status" data-testid="sidebar-unsent-group-edits" className={line}>
+          {unsent
+            ? desktopCopy('未同步：{0}。连接恢复后会自动同步；在那之前切换账号或退出登录，这些改动会丢失。', 'Not synced: {0}. This syncs when you reconnect, but is lost if you switch accounts or sign out first.', [describeGroupEdits(unsent)])
+            : desktopCopy('分组改动未同步，连接恢复后会自动同步。', 'Group changes are not synced yet and will sync when you reconnect.')}
+        </p>
+      ))}
+    </>
   )
 }
 
@@ -994,7 +1002,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
   const settingsBaselineVersion = useBotSettingsBaselineVersion()
   const groupLinksVersion = useBotGroupLinksVersion()
   useEffect(() => {
-    if (unsentScope && localToRouteKey.size) setUnsentGroupEdits(unsentScope, findUnsentGroupEdits(unsentScope, (id) => localToRouteKey.get(id)))
+    if (unsentScope && (localToRouteKey.size || !bots.length)) setUnsentGroupEdits(unsentScope, findUnsentGroupEdits(unsentScope, (id) => localToRouteKey.get(id)))
   }, [unsentScope, localToRouteKey, bots, groups, settingsBaselineVersion, groupLinksVersion])
 
   const openHubDmRouteKeys = useMemo(() => {
@@ -1488,7 +1496,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             </section>
           )}
 
-          {view.target?.mac && <GroupEditStatus scopeKey={view.target.scopeKey} connected={hubConnected} />}
+          <GroupEditStatus scopeKey={hubScopeKey} shared={Boolean(view.target?.mac)} connected={hubConnected} />
 
           {sections.map(({ group, bots: groupBots, dms, remoteBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
             // A match inside a collapsed group must not stay hidden.
