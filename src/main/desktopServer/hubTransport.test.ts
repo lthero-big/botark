@@ -2,11 +2,11 @@ import { execFileSync } from 'node:child_process'
 import { X509Certificate } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { createServer } from 'node:https'
+import https, { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
-import { hubHttpsAgent, sendSecureHubJsonRequest } from './hubTransport'
+import { expect, it, vi } from 'vitest'
+import { claimHttpsAgent, postCollabJob, hubHttpsAgent, sendSecureHubJsonRequest } from './hubTransport'
 
 it('reuses at most four sockets per TLS origin', () => {
   expect(hubHttpsAgent).toMatchObject({ keepAlive: true, maxSockets: 4, maxCachedSessions: 0 })
@@ -44,5 +44,26 @@ it('checks the certificate pin on successive fresh TLS 1.3 connections', async (
     hubHttpsAgent.options.ca = previous
     server.close()
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('isolates long claims from the normal TLS pool and 8s timeout', async () => {
+  const request = vi.spyOn(https, 'request').mockImplementation(() => { throw Error('captured') })
+  const params = {
+    endpointUrl: 'https://hub.example.test', accessToken: 'synthetic', nodeId: 'node',
+    platform: 'linux', status: 'online', displayName: 'node', exposedBotKeys: []
+  } as const
+  try {
+    expect(claimHttpsAgent).not.toBe(hubHttpsAgent)
+    for (const action of ['claim', 'heartbeat', 'complete'] as const) {
+      const claim = action === 'claim'
+      await expect(postCollabJob(params, action, claim ? { waitMs: 20000 } : {}, claim ? undefined : 'lease'))
+        .rejects.toThrow('captured')
+      expect(request).toHaveBeenLastCalledWith(expect.any(URL), expect.objectContaining({
+        timeout: claim ? 28000 : 8000, agent: claim ? claimHttpsAgent : hubHttpsAgent
+      }), expect.any(Function))
+    }
+  } finally {
+    request.mockRestore()
   }
 })

@@ -15,6 +15,7 @@ import type {
   DesktopExecutionNodeStatusView
 } from '@shared/desktopServerBridge'
 import {
+  DesktopHubTransportError,
   postExecutionNodeStatus,
   postCollabJob,
   type PostExecutionNodeStatusParams,
@@ -234,7 +235,7 @@ export class LocalExecutionNodeManager {
     return task
   }
 
-  /** Same-machine instant wake signal so local Mac DM posts bypass the 2s claim poll interval. */
+  /** Wake a local relay waiting for its legacy Hub fallback timer. */
   wakeRelayNow(): boolean {
     if (!this.enabled || this.status !== 'online' || !this.relay) return false
     return this.relay.wakeNow()
@@ -354,7 +355,14 @@ export class LocalExecutionNodeManager {
         Math.abs(this.now() - result.node.lastHeartbeatAtMs) <= 90_000 &&
         this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key)) &&
         directDmConfirmed) {
-      this.relay?.start(params, this.hubId, this.accountId, secret.deviceId)
+      const ref = { hubId: this.hubId, accountId: this.accountId }
+      this.relay?.start(params, ref.hubId, ref.accountId, secret.deviceId, async () => {
+        const latest = await this.store.readSessionSecretForMain(ref)
+        const current = this.store.getProfile(ref.hubId)
+        if (!latest || latest.deviceId !== secret.deviceId || current?.endpointUrl !== params.endpointUrl ||
+            current.trustedCertPinSha256 !== params.trustedCertPinSha256) return undefined
+        return latest.accessToken
+      })
     } else {
       this.relay?.stop()
     }
@@ -415,12 +423,13 @@ export class LocalRelayWorker {
   private readonly activeRouteSlots = new Set<string>()
   private readonly activeControllers = new Set<AbortController>()
   private readonly routeQueues = new Map<string, Promise<void>>()
-  private timer?: ReturnType<typeof setInterval>
+  private timer?: ReturnType<typeof setTimeout>
   private params?: PostExecutionNodeStatusParams
   private hubId?: string
   private accountId?: string
   private deviceId?: string
-  private claiming = false
+  private claim?: AbortController
+  private readToken?: () => Promise<string | undefined>
   private claimFailures = 0
   private retryAfter = 0
   private generation = 0
@@ -431,33 +440,47 @@ export class LocalRelayWorker {
   ) {}
 
   isRunning(): boolean {
-    return Boolean(this.timer)
+    return Boolean(this.params)
   }
 
-  start(params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string): void {
+  start(
+    params: PostExecutionNodeStatusParams, hubId: string, accountId: string, deviceId?: string,
+    readToken?: () => Promise<string | undefined>
+  ): void {
+    const old = this.params
+    if (old && (hubId !== this.hubId || accountId !== this.accountId || deviceId !== this.deviceId ||
+        old.endpointUrl !== params.endpointUrl || old.nodeId !== params.nodeId ||
+        old.trustedCertPinSha256 !== params.trustedCertPinSha256 ||
+        JSON.stringify(old.exposedBotKeys) !== JSON.stringify(params.exposedBotKeys) ||
+        JSON.stringify(old.directDmBotKeys) !== JSON.stringify(params.directDmBotKeys))) this.stop()
+    if (!this.adapters.size || !(params.exposedBotKeys.length || params.directDmBotKeys?.length)) return
+    const running = this.isRunning()
     this.params = params
+    this.readToken = readToken
     this.hubId = hubId
     this.accountId = accountId
     this.deviceId = deviceId
-    const hasRelayKeys = params.exposedBotKeys.length > 0 || (params.directDmBotKeys?.length ?? 0) > 0
-    if (this.timer || !this.adapters.size || !hasRelayKeys) return
-    this.timer = setInterval(() => {
-      void this.poll()
-    }, 2000)
-    this.timer.unref?.()
-    void this.poll()
+    if (!running) void this.poll()
   }
 
-  /** Trigger an immediate claim cycle (same-machine instant wake signal, bypassing 2s poll). */
+  // Notify wakes an outstanding claim. Only bypass the idle timer, never failure backoff.
   wakeNow(): boolean {
-    if (!this.timer || !this.params) return false
-    void this.poll()
+    if (!this.params) return false
+    if (!this.claim && Date.now() >= this.retryAfter) void this.poll()
     return true
   }
 
+  private schedulePoll(delay: number): void {
+    this.timer = setTimeout(() => void this.poll(), delay)
+    this.timer.unref?.()
+  }
+
   stop(): void {
-    if (this.timer) clearInterval(this.timer)
+    if (this.timer) clearTimeout(this.timer)
     this.timer = undefined
+    this.claim?.abort()
+    this.claim = undefined
+    this.readToken = undefined
     this.generation++
     this.claimFailures = this.retryAfter = 0
     this.params = undefined
@@ -472,44 +495,65 @@ export class LocalRelayWorker {
   }
 
   private async poll(): Promise<void> {
-    if (Date.now() < this.retryAfter || this.claiming || !this.params || !this.hubId || !this.accountId) return
+    if (this.claim || !this.params || !this.hubId || !this.accountId) return
+    if (this.timer) clearTimeout(this.timer)
+    this.timer = undefined
     const freeSlots = MAX_CONCURRENT_RELAY_JOBS - this.activeRouteSlots.size
-    if (freeSlots <= 0) return
-    this.claiming = true
+    if (freeSlots <= 0) return this.schedulePoll(2000)
+    const claim = new AbortController()
+    this.claim = claim
+    let delay = 0
     const generation = this.generation
-    const params = this.params
+    let params = this.params
     const hub = this.hubId
     const account = this.accountId
     const deviceId = this.deviceId
     try {
       const claimBody: Record<string, unknown> = {
         maxJobs: freeSlots,
-        waitMs: 0,
+        waitMs: 20_000,
         exposedBotKeys: params.exposedBotKeys,
         supportedProviders: [...this.adapters.keys()]
       }
       if (params.directDmBotKeys?.length) {
         claimBody['directDmBotKeys'] = params.directDmBotKeys
       }
-      const res = await this.post(params, 'claim', claimBody)
+      let started = performance.now()
+      const send = () => this.post(params, 'claim', claimBody, undefined, claim.signal)
+      const res = await send().catch(async (error: unknown) => {
+        if (claim.signal.aborted || !(error instanceof DesktopHubTransportError) || error.statusCode !== 401) {
+          throw error
+        }
+        // The Hub authenticates again after Notify. Retry once with a fresh nonce only
+        // if this same device has rotated credentials since the original dispatch.
+        const token = this.readToken ? await this.readToken() : this.params?.accessToken
+        if (claim.signal.aborted || !token || token === params.accessToken) throw error
+        params = { ...params, accessToken: token }
+        this.params = params
+        started = performance.now()
+        return send()
+      })
       if (generation !== this.generation) return
       this.claimFailures = this.retryAfter = 0
       const leases = Array.isArray(res['leases']) ? (res['leases'] as LocalNodeCollabJobLease[]) : []
-      if (!leases.length || !this.timer) return
+      // Older Hubs ignore waitMs and return immediately.
+      if (performance.now() - started < 1500) delay = 2000
 
       for (const job of leases) {
         const route = job.targetRoute
-        if (!route) continue
+        if (!route || route.hubId !== hub || route.accountId !== account) continue
+        if ((this.seen.get(job.dedupKey) ?? 0) > (params.now ?? Date.now)()) continue
         const routeKey = formatBotRouteKey(route)
         const slotKey = `${route.providerId}::${routeKey}`
         if (this.activeRouteSlots.size >= MAX_CONCURRENT_RELAY_JOBS && !this.activeRouteSlots.has(slotKey)) {
           break
         }
+        delay = 0
         const prevChain = this.routeQueues.get(slotKey) ?? Promise.resolve()
         const task = prevChain
           .catch(() => undefined)
           .then(async () => {
-            if (!this.timer || generation !== this.generation) return
+            if (generation !== this.generation) return
             this.activeRouteSlots.add(slotKey)
             const controller = new AbortController()
             this.activeControllers.add(controller)
@@ -532,10 +576,15 @@ export class LocalRelayWorker {
     } catch {
       if (generation === this.generation) {
         this.claimFailures = Math.min(5, this.claimFailures + 1)
-        this.retryAfter = Date.now() + Math.min(60_000, 2000 * 2 ** this.claimFailures)
+        claim.abort()
+        delay = Math.min(60_000, 2000 * 2 ** this.claimFailures)
+        this.retryAfter = Date.now() + delay
       }
     } finally {
-      this.claiming = false
+      if (generation === this.generation) {
+        this.claim = undefined
+        this.schedulePoll(delay)
+      }
     }
   }
 

@@ -6318,17 +6318,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           authMe,
           authDevicesRes,
           collabProbe, workspaceList
-        ] = await runAuthed(async (auth) =>
-          Promise.all([
+        ] = await runAuthed(async (auth) => {
+          // A wake heartbeat can change availability while the node snapshot is in flight.
+          const nodeSnapshot = fetchExecutionNodes(auth)
+          return Promise.all([
             fetchConversationPreviews(auth),
             // Groups are read after the Bots, so a group that a Bot was just moved to is in the list.
-            fetchDirectoryBots(auth).then(async (items) => ({
+            nodeSnapshot.then(() => fetchDirectoryBots(auth)).then(async (items) => ({
               items,
               groups: profile.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)
                 ? await fetchHubBotGroups(auth).then((res) => res.groups).catch(() => undefined)
                 : undefined
             })),
-            fetchExecutionNodes(auth),
+            nodeSnapshot,
             fetchAccountPolicy(auth),
             fetchWorkspaceContacts(auth),
             fetchHubDelegations(auth),
@@ -6354,7 +6356,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
               }),
             listWorkspaces(auth).catch(() => undefined)
           ])
-        )
+        })
 
         if (epoch !== directoryEpoch || get().getActiveScopeKey() !== makeHubScopeKey(hubId, accountId)) return
         const currentScoped = get().scopedData[makeHubScopeKey(hubId, accountId)]

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { LocalExecutionNodeManager, LocalRelayWorker, type IsolatedExecutor } from './localExecutionNode'
+import { DesktopHubTransportError } from './hubTransport'
 import type { PostExecutionNodeStatusParams, postCollabJob } from './hubTransport'
 
 const params: PostExecutionNodeStatusParams = {
@@ -271,7 +272,7 @@ it('executes distinct bots concurrently and supports instant wakeNow() without 2
   await vi.advanceTimersByTimeAsync(150)
   worker.stop()
 
-  expect(claimCall).toBe(2)
+  expect(claimCall).toBe(3) // immediately refill after receiving leases
   expect(maxObservedConcurrency).toBe(2)
   expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_101' }), 'njl_101')
   expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_102' }), 'njl_102')
@@ -296,6 +297,75 @@ it('backs off failed claims across timer and wake, resets on empty success and s
   worker.wakeNow()
   await vi.advanceTimersByTimeAsync(10000)
   expect(post).toHaveBeenCalledTimes(4)
-  expect(post.mock.calls.every(([, action, body]) => action === 'claim' && body.waitMs === 0)).toBe(true)
+  expect(post.mock.calls.every(([, action, body]) => action === 'claim' && body.waitMs === 20_000)).toBe(true)
+  worker.stop()
+})
+
+it('coalesces wakes, aborts on reconfiguration and stop, and ignores stale completions', async () => {
+  vi.useFakeTimers()
+  let release!: () => void
+  const post = vi.fn<typeof postCollabJob>()
+    .mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ leases: [] }) }))
+    .mockImplementation(() => new Promise(() => {}))
+  const worker = new LocalRelayWorker(new Map([['meta-muse', vi.fn<IsolatedExecutor>()]]), post)
+  worker.start(params, 'hub', 'acct')
+  worker.wakeNow()
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(post).toHaveBeenCalledOnce()
+  worker.start({ ...params, nodeId: 'other' }, 'hub', 'acct')
+  expect(post.mock.calls[0][4]?.aborted).toBe(true)
+  release()
+  await vi.advanceTimersByTimeAsync(3000)
+  worker.wakeNow()
+  expect(post).toHaveBeenCalledTimes(2)
+  worker.stop()
+  expect(post.mock.calls[1][4]?.aborted).toBe(true)
+  expect(worker.wakeNow()).toBe(false)
+})
+
+it('throttles instant empty responses but renews a completed long wait immediately', async () => {
+  vi.useFakeTimers()
+  const post = vi.fn<typeof postCollabJob>().mockResolvedValueOnce({ leases: [] })
+    .mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve({ leases: [] }), 20000)))
+    .mockResolvedValue({ leases: [] })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', vi.fn<IsolatedExecutor>()]]), post)
+  worker.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(1999)
+  expect(post).toHaveBeenCalledOnce()
+  await vi.advanceTimersByTimeAsync(20002)
+  expect(post).toHaveBeenCalledTimes(3)
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(post).toHaveBeenCalledTimes(8)
+  worker.stop()
+})
+
+it.each(['rotated', params.accessToken, undefined])('handles claim 401 with latest token %s', async token => {
+  vi.useFakeTimers()
+  const rejected = new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+  const post = vi.fn<typeof postCollabJob>().mockRejectedValue(rejected)
+  const read = vi.fn(async () => token)
+  const worker = new LocalRelayWorker(new Map([['meta-muse', vi.fn<IsolatedExecutor>()]]), post)
+  worker.start(params, 'hub', 'acct', 'device', read)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(read).toHaveBeenCalledOnce()
+  const expected = token === 'rotated' ? [params.accessToken, token] : [params.accessToken]
+  worker.wakeNow()
+  await vi.advanceTimersByTimeAsync(3998)
+  expect(post.mock.calls.map(([p]) => p.accessToken)).toEqual(expected)
+  expect(worker.isRunning()).toBe(true)
+  expect(post.mock.calls[0][4]?.aborted).toBe(true)
+  worker.stop()
+})
+
+it('continues polling with the rotated token after a successful retry', async () => {
+  vi.useFakeTimers()
+  const post = vi.fn<typeof postCollabJob>()
+    .mockRejectedValueOnce(new DesktopHubTransportError('relay_rejected', 'unauthorized', 401))
+    .mockResolvedValue({ leases: [] })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', vi.fn<IsolatedExecutor>()]]), post)
+  worker.start(params, 'hub', 'acct', 'device', async () => 'new')
+  await vi.advanceTimersByTimeAsync(2001)
+  expect(post.mock.calls.map(([p]) => p.accessToken)).toEqual([params.accessToken, 'new', 'new'])
+  expect(worker.isRunning()).toBe(true)
   worker.stop()
 })
