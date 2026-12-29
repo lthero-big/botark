@@ -38,7 +38,7 @@ const preview = (conversationId: string, kind: 'dm' | 'group', title: string, un
   ...(botId ? { primaryBotRoute: route(botId) } : {})
 })
 
-async function render(input: { capabilities?: string[]; sidebarCollapsed?: boolean; talked?: Partial<HubBotDirectoryItem> } = {}) {
+async function render(input: { capabilities?: string[]; sidebarCollapsed?: boolean; talked?: Partial<HubBotDirectoryItem>; pinned?: boolean } = {}) {
   const base = await createTestHub({ capabilities: input.capabilities ?? ['bot-group-sync-v1'], desktop: false })
   const bot = (botId: string, displayName: string, groupId?: string) => ({
     ...base.item, route: route(botId), routeKey: key(botId), displayName, groupId, locality: 'cloud_bot', executionNodeId: undefined
@@ -55,7 +55,7 @@ async function render(input: { capabilities?: string[]; sidebarCollapsed?: boole
         ...createEmptyScopedHubData(HUB, ACCOUNT),
         botGroups: [{ groupId: 'g1', name: 'One', sortOrder: 0 }, { groupId: 'g2', name: 'Two', sortOrder: 1 }],
         bots: [{ ...bot('talked', 'Talked', 'g2'), ...input.talked }, bot('silent', 'Silent', 'g2'), bot('loose', 'Loose')],
-        previews: [preview('dm-1', 'dm', 'Talked', 3, 'talked'), preview('dm-x', 'dm', 'Unknown', 0, 'gone'), preview('room', 'group', 'Room', 5)]
+        previews: [{ ...preview('dm-1', 'dm', 'Talked', 3, 'talked'), pinned: input.pinned },  preview('dm-x', 'dm', 'Unknown', 0, 'gone'), { ...preview('room', 'group', 'Room', 5), pinned: input.pinned }]
       } as never
     }
   })
@@ -116,6 +116,19 @@ describe('sidebar with shared groups', () => {
     expect(findByTestId(container, 'section-exception-g1')).toBeUndefined()
     await act(async () => useHubConnectionStore.setState({ wsStatus: 'disconnected' }))
     expect(findByTestId(container, 'section-exception-g2')).toBeUndefined()
+  })
+
+  it.each([false, true])('shows a pinned chat with a Bot at the top only, while group chats stay (rail: %s)', async (sidebarCollapsed) => {
+    await render({ pinned: true, sidebarCollapsed })
+    expect(has(container, 'hub-conv-row-dm-1')).toBe(true)
+    if (sidebarCollapsed) return
+    const top = findByTestId(container, 'sidebar-pinned')!
+    expect(has(top, 'hub-conv-row-dm-1')).toBe(true)
+    expect(has(section('g2'), 'hub-conv-row-dm-1')).toBe(false)
+    expect(has(top, 'hub-conv-row-room')).toBe(false)
+    expect(has(findByTestId(container, 'sidebar-hub-conversations'), 'hub-conv-row-room')).toBe(true)
+    // A Bot without a chat can be pinned from its own menu.
+    expect(has(container, 'hub-bot-pin-silent')).toBe(true)
   })
 
   it('lists group chats without repeating group names, and offers no move that would show nothing', async () => {
@@ -207,6 +220,20 @@ describe('unsynced group edits on the Mac', () => {
     await clickNode(findByTestId(container, 'sidebar-lost-group-edits-dismiss')!)
     expect(findByTestId(container, 'sidebar-lost-group-edits')).toBeUndefined()
   })
+  it('marks a pin that is only on this Mac, and one that is not synced yet', async () => {
+    await renderMac()
+    const label = () => findByTestId(container, 'sidebar-pin-state-local-a')?.textContent
+    expect(label()).toBeUndefined()
+    await act(async () => useBotStore.getState().setBotPinned('local-a', true, false))
+    expect(label()).toBe('置顶仅本机')
+    expect(has(container, 'sidebar-share-pin-local-a')).toBe(true)
+    await act(async () => useHubConnectionStore.setState({ wsStatus: 'disconnected' }))
+    await clickNode(findByTestId(container, 'sidebar-share-pin-local-a')!)
+    await vi.waitFor(() => expect(label()).toBe('置顶未同步'))
+    expect(findByTestId(container, 'sidebar-unsent-group-edits')?.textContent).toContain('置顶「A」')
+    await act(async () => useBotStore.getState().setBotPinned('local-a', true, true))
+  })
+
   it('warns that edits are not kept while an account that never synced is offline', async () => {
     await renderMac(false)
     expect(findByTestId(container, 'sidebar-untracked-group-edits')).toBeUndefined()

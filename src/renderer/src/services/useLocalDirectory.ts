@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from 'react'
 import { useBotGroupLinksVersion } from '@/lib/botGroupLinks'
+import { useBotPinsVersion } from '@/lib/botPins'
 import { clearBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { setDirectoryBotAvatars } from '@/lib/hubBotAppearance'
 import { useHubConversationPrefsVersion } from '@/lib/hubConversationPrefs'
@@ -7,6 +8,7 @@ import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useAccountSyncSettingsStore } from './accountSyncSettings'
 import { syncBotGroups } from './botGroupSync'
+import { syncBotPins } from './botPinSync'
 import { syncLocalBotSettings } from './botSettingsSync'
 import { BOT_GROUP_SYNC_CAPABILITY } from './hubClient'
 import { localGrant, localRoutes } from './localNodeAccess'
@@ -164,6 +166,18 @@ export function useLocalDirectory() {
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
   }, [scope?.bots, scope?.botGroups, scope?.policy, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
+
+  // Bot pins. Also repeated, since a write that failed leaves nothing that would start another pass.
+  const chatPins = JSON.stringify(scope?.previews.filter(p => p.kind === 'dm').map(p => [p.conversationId, p.pinned]))
+  const botPins = useBotStore(s => JSON.stringify(s.bots.map(b => [b.id, b.pinned, b.pinOnAccount])))
+  const pinsVersion = useBotPinsVersion()
+  useEffect(() => {
+    if (!connected || !directoryLoaded || !groupsRead || !crossDeviceSyncEnabled || !session?.deviceId || !window.botark?.executionNode) return
+    const { deviceId } = session
+    const timer = setTimeout(() => void syncBotPins(deviceId), 250)
+    const retry = setInterval(() => void syncBotPins(deviceId), 30_000)
+    return () => { clearTimeout(timer); clearInterval(retry) }
+  }, [scope?.bots, scope?.hubId, scope?.accountId, chatPins, botPins, pinsVersion, directoryLoaded, groupsRead, session?.deviceId, connected, crossDeviceSyncEnabled])
 
   // The web has no local Bots; it only uploads groups its conversations already used.
   useEffect(() => {

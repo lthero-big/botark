@@ -80,6 +80,8 @@ export interface Bot {
   unread: number
   /** Local-only: shown in the sidebar Pinned row. */
   pinned?: boolean
+  /** The pin belongs to a Hub account. Such a pin is never sent to another account. */
+  pinOnAccount?: boolean
   /** Platform-side group chat / room (e.g. Grok room, DS Bot room); listed under Group chats instead of Workspace. */
   isGroup?: boolean
 }

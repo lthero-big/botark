@@ -9,11 +9,13 @@ import { MenuItem, MenuLabel, MenuSeparator } from '@/components/ui/Menu'
 import { resolveBotIdentity } from '@/lib/botIdentity'
 import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
+import { desktopCopy } from '@/lib/desktopCopy'
 import { previewTextSnippet } from '@/lib/format'
 import { resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
 import { formatSessionGroupName } from '@/components/settings/settingsTabs'
 import { useBotGroups } from '@/services/botGroups'
+import { setBotPin } from '@/services/botPinSync'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -33,6 +35,8 @@ interface BotListItemProps {
   activity?: BotActivity
   selected: boolean
   layout?: BotRowLayout
+  /** `device`: pinned on this Mac only. `pending`: the change is not on the Hub yet. */
+  pinState?: 'device' | 'pending'
   onSelect: (botId: string) => void
 }
 
@@ -86,6 +90,7 @@ export const BotListItem = memo(function BotListItem({
   activity,
   selected,
   layout = 'expanded',
+  pinState,
   onSelect
 }: BotListItemProps) {
   const renameBot = useBotStore((s) => s.renameBot)
@@ -94,7 +99,6 @@ export const BotListItem = memo(function BotListItem({
   const allBots = useBotStore((s) => s.bots)
   const allAccounts = useBotStore((s) => s.accounts)
   const moveBotToGroup = useBotStore((s) => s.moveBotToGroup)
-  const togglePinBot = useBotStore((s) => s.togglePinBot)
   const identityEntries = useAccountIdentityStore((s) => s.entries)
   const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
   const locale = usePrefsStore((s) => s.locale)
@@ -178,6 +182,12 @@ export const BotListItem = memo(function BotListItem({
     requestAnimationFrame(() => rowRef.current?.focus())
   }
 
+  const pinNote = pinState && (
+    <span data-testid={`sidebar-pin-state-${bot.id}`} className="shrink-0 text-[10px] leading-3.5 font-normal text-ink-muted">
+      {pinState === 'device' ? desktopCopy('置顶仅本机', 'Pinned here only') : desktopCopy('置顶未同步', 'Pin not synced')}
+    </span>
+  )
+
   const titleEditor = (
     <InlineEdit
       value={bot.name}
@@ -190,9 +200,14 @@ export const BotListItem = memo(function BotListItem({
 
   const menuContent = (
     <>
-      <MenuItem onSelect={() => togglePinBot(bot.id)}>
+      <MenuItem onSelect={() => void setBotPin(bot.id, !bot.pinned)}>
         {bot.pinned ? <PinOff aria-hidden /> : <Pin aria-hidden />} {bot.pinned ? t('Unpin') : t('Pin')}
       </MenuItem>
+      {pinState === 'device' && (
+        <MenuItem data-testid={`sidebar-share-pin-${bot.id}`} onSelect={() => void setBotPin(bot.id, true)}>
+          <Pin aria-hidden /> {desktopCopy('置顶到所有设备', 'Pin on all devices')}
+        </MenuItem>
+      )}
       <MenuItem
         onSelect={() => {
           setMenuOpen(false)
@@ -252,15 +267,18 @@ export const BotListItem = memo(function BotListItem({
         title={bot.name}
         titleNode={
           isPinnedTile ? (
-            showDisambiguation ? (
+            showDisambiguation || pinNote ? (
               <span className="flex flex-col items-center" data-route-key={identity.routeKey}>
                 <span className="max-w-full truncate">{bot.name}</span>
-                <span
-                  data-testid={`sidebar-disambiguate-${bot.id}`}
-                  className="mt-0.5 max-w-full truncate text-[10px] leading-3.5 font-normal text-ink-muted"
-                >
-                  · {identity.disambiguationBadge}
-                </span>
+                {showDisambiguation && (
+                  <span
+                    data-testid={`sidebar-disambiguate-${bot.id}`}
+                    className="mt-0.5 max-w-full truncate text-[10px] leading-3.5 font-normal text-ink-muted"
+                  >
+                    · {identity.disambiguationBadge}
+                  </span>
+                )}
+                {pinNote}
               </span>
             ) : undefined
           ) : !isCollapsedRail ? (
@@ -283,6 +301,7 @@ export const BotListItem = memo(function BotListItem({
                   · {identity.disambiguationBadge}
                 </span>
               )}
+              {pinNote}
               {showAbnormalExecBadge && (
                 <span
                   data-testid={`sidebar-exec-badge-${bot.id}`}
