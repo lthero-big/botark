@@ -165,7 +165,7 @@ export function BotDetailDrawer({
             <h3 className="truncate text-[14px] font-semibold text-ink">{displayName}</h3>
             <p className="truncate text-[11.5px] text-ink-muted">
               {providerDisplayLabel(platformId)}
-              {hubBot?.accountAlias ? ` · ${hubBot.accountAlias}` : localAccount?.displayName ? ` · ${localAccount.displayName}` : ''}
+              {hubBot?.accountAlias && hubBot.accountAlias !== hubBot.route.accountId ? ` · ${hubBot.accountAlias}` : localAccount?.displayName ? ` · ${localAccount.displayName}` : ''}
             </p>
           </div>
         </div>

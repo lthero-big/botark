@@ -8,6 +8,8 @@ interface AppShellProps {
   main: ReactNode
   aside: ReactNode
   asideOpen: boolean
+  /** Changes with the page shown in `main`. */
+  pageKey: string | null
 }
 
 function dragWidth(start: { x: number; width: number }, clientX: number): number {
@@ -111,7 +113,7 @@ function SidebarGrip({ sidebarRef }: { sidebarRef: RefObject<HTMLElement | null>
  * Three columns: the sidebar on the canvas, then the conversation and the
  * details panel on one white surface.
  */
-export function AppShell({ sidebar, main, aside, asideOpen }: AppShellProps) {
+export function AppShell({ sidebar, main, aside, asideOpen, pageKey }: AppShellProps) {
   const sidebarRef = useRef<HTMLElement>(null)
   const sidebarWidth = useBotStore((s) => s.sidebarWidth)
   const sidebarCollapsed = useBotStore((s) => s.sidebarCollapsed)
@@ -135,6 +137,11 @@ export function AppShell({ sidebar, main, aside, asideOpen }: AppShellProps) {
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
   }, [])
+
+  // On a phone the open drawer would cover the page it was just used to open.
+  useEffect(() => {
+    if (isNarrow) useBotStore.setState({ sidebarCollapsed: true })
+  }, [pageKey, isNarrow])
 
   return (
     <div className="relative flex h-full w-full overflow-hidden bg-canvas text-ink">

@@ -220,6 +220,18 @@ describe('unsynced group edits on the Mac', () => {
     await clickNode(findByTestId(container, 'sidebar-lost-group-edits-dismiss')!)
     expect(findByTestId(container, 'sidebar-lost-group-edits')).toBeUndefined()
   })
+  it('lists a Bot renamed while offline', async () => {
+    await renderMac()
+    setBotSettingsBaseline(SCOPE, useHubConnectionStore.getState().getActiveScopedData()!.bots[0]!.routeKey, { name: 'A' })
+    const note = () => findByTestId(container, 'sidebar-unsent-bot-settings')?.textContent
+    await act(async () => useBotStore.getState().renameBot('local-a', 'A2'))
+    expect(note()).toBeUndefined()
+    await act(async () => useHubConnectionStore.setState({ wsStatus: 'disconnected' }))
+    await vi.waitFor(() => expect(note()).toContain('改名「A2」'))
+    await act(async () => useBotStore.getState().renameBot('local-a', 'A'))
+    expect(note()).toBeUndefined()
+  })
+
   it('marks a pin that is only on this Mac, and one that is not synced yet', async () => {
     await renderMac()
     const label = () => findByTestId(container, 'sidebar-pin-state-local-a')?.textContent

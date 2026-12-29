@@ -96,6 +96,7 @@ import { LongMessageInlineView } from '@/components/rich/LongMessageInlineView'
 import { RichMessageCard } from '@/components/rich/RichMessageCard'
 import { ArkDrawerToggleSvg } from '@/components/ui/ArkGlyphs'
 import { BotAvatar } from '@/components/ui/Avatar'
+import { HubBotAvatar } from '@/components/unified-bot/HubBotAvatar'
 import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { IconButton } from '@/components/ui/IconButton'
@@ -2384,7 +2385,7 @@ export function LunaChatPane({
           headerTestId={`collab-event-toggle-${msg.messageId}`}
           leading={
             <span className="inline-flex items-center gap-1" aria-hidden>
-              <BotAvatar
+              <HubBotAvatar
                 emoji=""
                 seed={callerSeed}
                 platformId={callerPlatform}
@@ -2392,7 +2393,7 @@ export function LunaChatPane({
                 ringClassName="ring-surface"
               />
               <ArrowRight className="size-3 text-ink-faint" />
-              <BotAvatar
+              <HubBotAvatar
                 emoji=""
                 seed={targetSeed}
                 platformId={targetPlatform}
@@ -2529,7 +2530,7 @@ export function LunaChatPane({
           headerTestId="inline-collab-toggle"
           leading={
             <span className="inline-flex items-center gap-1" aria-hidden>
-              <BotAvatar
+              <HubBotAvatar
                 emoji=""
                 seed={primaryBotParticipant?.route ? buildBotRouteKey(primaryBotParticipant.route) : activeConvId}
                 platformId={primaryPlatformId}
@@ -2537,7 +2538,7 @@ export function LunaChatPane({
                 ringClassName="ring-surface"
               />
               <ArrowRight className="size-3 text-ink-faint" />
-              <BotAvatar
+              <HubBotAvatar
                 emoji=""
                 seed={firstDel.targetRouteKey}
                 platformId={targetPlatform}
@@ -3858,7 +3859,7 @@ export function LunaChatPane({
                     className="flex items-start gap-2.5"
                   >
                     <div className="shrink-0 pt-0.5">
-                      <BotAvatar
+                      <HubBotAvatar
                         emoji=""
                         seed={run.botRouteKey}
                         platformId={runPlatformId}
@@ -4018,7 +4019,7 @@ export function LunaChatPane({
                       isHighlighted ? 'bg-active text-ink' : 'text-ink-secondary hover:bg-hover hover:text-ink'
                     )}
                   >
-                    <BotAvatar
+                    <HubBotAvatar
                       emoji=""
                       seed={cand.routeKey}
                       platformId={candPlatform}

@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { isFriendCollabRunActive, type FriendCollabRun } from '@shared/hub/friendCollab'
 import type { DesktopLiveRunStopResult, DesktopLiveRunView } from '@shared/dispatchMcp'
+import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
@@ -501,6 +502,7 @@ export function LiveRunsOverviewPanel(props: LiveRunsOverviewPanelProps) {
     <div className="flex min-h-0 flex-1 flex-col bg-main">
       <PaneHeader className="justify-between border-b border-line px-4">
         <div className="flex min-w-0 items-center gap-2">
+          <OpenSidebarButton />
           <Activity className="size-[18px] shrink-0 text-status-busy-ink" aria-hidden />
           <h1 ref={headingRef} tabIndex={-1} className="truncate text-[15px] font-semibold tracking-tight text-ink outline-none">
             {t('liveRunsOverview.title')}

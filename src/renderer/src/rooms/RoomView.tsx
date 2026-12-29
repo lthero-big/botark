@@ -39,6 +39,7 @@ import { focusRoomMessage, ROOM_FOCUS_EVENT, takeRoomMessageFocus } from './room
 import { MarkdownText } from '@/components/chat/MarkdownText'
 import { MediaPreview } from '@/components/chat/MediaPreview'
 import { NativeDocumentDialog, type NativeDocumentTarget } from '@/components/chat/NativeDocumentDialog'
+import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import {
   ArkComposeNewSvg,
@@ -282,7 +283,7 @@ function CreateRoom() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PaneHeader>
-        <span />
+        <OpenSidebarButton />
       </PaneHeader>
 
       <div className="flex min-h-0 flex-1 overflow-y-auto px-6 pb-8">
@@ -1153,6 +1154,7 @@ export function RoomView({ id }: { id: string }) {
       {/* Quiet Grok Bot 3-Zone Header */}
       <PaneHeader className="gap-3 pr-3">
         <div className="no-drag flex min-w-0 flex-1 items-center gap-2">
+          <OpenSidebarButton />
           {speaker && !speakerReplyVisible ? (
             <span
               role="status"

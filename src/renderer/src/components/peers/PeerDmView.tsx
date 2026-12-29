@@ -1,3 +1,4 @@
+import { OpenSidebarButton } from '@/components/layout/OpenSidebarButton'
 import { useState } from 'react'
 import type { PeerSyncPeerView } from '@shared/peerSync'
 import { Button } from '@/components/ui/Button'
@@ -21,7 +22,8 @@ export function PeerDmView({ peerId }: { peerId: string }) {
   return (
     <div className="flex h-full min-h-0 flex-col bg-main">
       <header className="flex items-center justify-between border-b border-line px-4 py-3">
-        <div>
+        <OpenSidebarButton />
+        <div className="mr-auto max-md:ml-2">
           <h1 className="text-[15px] font-semibold text-ink">{peer.label || tr('Peer')}</h1>
           <p className="text-[12px] text-ink-secondary">
             {peer.sas ? `${tr('SAS')} ${peer.sas}` : tr('Waiting for the safety number')}
