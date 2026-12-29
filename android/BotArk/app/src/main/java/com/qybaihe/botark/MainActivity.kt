@@ -82,6 +82,7 @@ import com.qybaihe.botark.ui.screens.SyncSettingsScreen
 import com.qybaihe.botark.ui.screens.ACTIVE_HUB
 import com.qybaihe.botark.ui.screens.HubDirectory
 import com.qybaihe.botark.ui.screens.HubManagementActions
+import com.qybaihe.botark.ui.screens.rememberComposerTemplates
 import com.qybaihe.botark.ui.screens.selectedHub
 import com.qybaihe.botark.ui.screens.rememberHubHome
 import kotlinx.coroutines.Dispatchers
@@ -412,6 +413,10 @@ private fun BotArkRoot(
         expandHub = ServerEntry.expandPanel
         currentTab = ServerEntry.tab
     }
+    val composerTemplates = rememberComposerTemplates(
+        desktop = state.promptTemplates,
+        active = activeBotId != null || activeRoomId != null
+    )
     var openHubRoom by remember { mutableStateOf<String?>(null) }
     var hubHomeRefreshTick by remember { mutableStateOf(0) }
     val hubHome = rememberHubHome(
@@ -524,7 +529,7 @@ private fun BotArkRoot(
                 )
             } else {
                 ChatScreen(
-                    state = state,
+                    state = state.copy(promptTemplates = composerTemplates),
                     botId = activeBotId!!,
                     onBack = { activeBotId = null },
                     onSend = { bot, text, attachments -> viewModel.sendMessage(bot, text, attachments) },
@@ -538,7 +543,7 @@ private fun BotArkRoot(
             }
         } else if (activeRoomId != null && currentTab == MainTab.ROOMS) {
             RoomChatScreen(
-                state = state,
+                state = state.copy(promptTemplates = composerTemplates),
                 roomId = activeRoomId!!,
                 onBack = { activeRoomId = null },
                 onSend = { roomId, text -> viewModel.sendRoomMessage(roomId, text) },
