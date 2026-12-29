@@ -329,7 +329,7 @@ impl Env {
 
     /// Calls to one friend run one after another, so parallel turns need different friends.
     async fn add_friends(&self) {
-        for name in ["Alfa", "Bravo", "Carol"] {
+        for name in ["Alfa", "Bravo", "Carol", "Delta"] {
             self.add_gemini(&format!("gemini-{}", name.to_lowercase()), name, &self.gemini.url).await;
         }
         self.gemini.requests.lock().unwrap().clear();
@@ -1435,6 +1435,14 @@ async fn withdrawing_one_bot_does_not_end_the_poll_for_the_others() {
     let keys = add_side_bot(&env).await;
     let body = json!({"waitMs": 15_000, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
     let path = format!("/nodes/{NODE}/collab-jobs/claim");
+    // SideBot is working on a turn, so withdrawing it also ends that turn and wakes the poll.
+    let (st, v) = env.post(&env.web, "/conversations/direct", json!({ "targetRouteKey": keys[1] })).await;
+    assert_eq!(st, 201, "{v}");
+    let side_conv = v["conversation"]["conversationId"].as_str().unwrap();
+    let (st, v) = env.post(&env.web, &format!("/conversations/{side_conv}/messages"), json!({ "text": "你好" })).await;
+    assert_eq!(st, 201, "{v}");
+    let (_, v) = env.post(&env.mac, &path, body.clone()).await;
+    assert_eq!(v["leases"][0]["targetRouteKey"], keys[1], "{v}");
     let ((st, v), _) = tokio::join!(env.post(&env.mac, &path, body.clone()), async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let side = keys[1].as_str().unwrap().replace(':', "%3A");
@@ -1588,6 +1596,18 @@ async fn preview_and_directive_follow_one_rule_after_an_older_release_saved_the_
         assert_eq!(v["replyMessage"]["text"], "晴天。");
     }
     assert_eq!((env.calls(), env.runs().len()), (0, 0));
+
+    // A session that no recorded turn explains: what it was told is unknown, so assume the worst.
+    let env = Env::new().await;
+    env.say("今天天气怎么样").await;
+    assert_eq!(env.complete(&env.lease().await, "晴天。").await.0, 200);
+    for c in env.hub().inner.write().unwrap().event_log.bot_cursors.values_mut() {
+        c.provider_session_id = Some("session-of-unknown-origin".into());
+    }
+    env.say("明天呢").await;
+    let l = env.lease().await;
+    let (_, v) = env.update(&l, "heartbeat", json!({"phase":"streaming","progressPreview":"多云"})).await;
+    assert!(v["progressPreview"].is_null(), "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1612,7 +1632,7 @@ async fn named_requests_and_directives_share_one_limit() {
     env.wait_until("four calls", |e| e.calls() == 4).await;
     let queued = |e: &Env| e.jobs().iter().filter(|j| j.1 == GroupRelayJobState::Queued).count();
     assert_eq!(queued(&env), 1, "the third named request waits in the queue");
-    for (l, name) in hop1[2..].iter().zip(["Alfa", "Bravo", "Carol", "Gemini Main"]) {
+    for (l, name) in hop1[2..].iter().zip(["Delta", "Bravo", "Carol", "Gemini Main"]) {
         let (st, v) = env.complete(l, &directive(json!([name]), "1+1=?")).await;
         assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
     }
