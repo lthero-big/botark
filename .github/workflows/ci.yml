@@ -648,7 +648,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: pr1, ref: b73a320f89b4afa83bbc92e7c24499749f12669b }
+          - { label: pr2, ref: 4b8860282e3ff921eea54077042dc26973423a45 }
     runs-on: ubuntu-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
