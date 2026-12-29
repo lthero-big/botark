@@ -173,6 +173,17 @@ describe('the cloud Bot form', () => {
     expect(hub.connector).toMatchObject({ alias: 'Renamed', config: { model: 'm1' } })
   })
 
+  it('loading models as the first step on the page keeps the saved model, too', async () => {
+    const hub = await setup()
+    await mount(createElement(WebCloudConnectorStep, { platformId: 'gemini', onSuccess: () => {} }))
+    await click('refresh-models-btn-c1')
+    await type(NAME, 'Renamed')
+    await submit()
+    expect(hub.patches).toHaveLength(1)
+    expect(hub.patches[0]!.config).not.toHaveProperty('model')
+    expect(hub.connector.config.model).toBe('m1')
+  })
+
   it('a model list that arrives after another Bot was opened is not put into its form', async () => {
     const hub = await open()
     const release = hub.holdModels()

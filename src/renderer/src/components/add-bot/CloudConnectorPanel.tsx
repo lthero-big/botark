@@ -315,10 +315,10 @@ export function WebCloudConnectorStep({
 
   const submitIdempotencyKeyRef = useRef<string>(createIdempotencyKey(`conn_${platformId}`))
   const [editingConnectorId, setEditingConnectorId] = useState<string | null>(null)
-  /** What the form showed when this edit started. */
   /** For answers that arrive later: the form may show another Bot by then. */
   const editingIdRef = useRef(editingConnectorId)
   editingIdRef.current = editingConnectorId
+  /** What the form showed when this edit started. */
   const [editBase, setEditBase] = useState<{ connector: HubCloudConnectorView; form: ConnectorForm } | null>(null)
   const [conflict, setConflict] = useState<ConnectorConflict | null>(null)
   /** A model list loaded during this edit. */
