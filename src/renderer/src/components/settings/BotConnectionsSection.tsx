@@ -37,6 +37,7 @@ import { platformIcon } from '@/lib/platformIcons'
 import { isGroupChatBot } from '@/lib/sidebarSections'
 import { mergeWorkspaceBots } from '@/lib/workspaceOverview'
 import { DEFAULT_ACCOUNT_IDENTITY_META, useAccountIdentityStore } from '@/store/accountIdentityStore'
+import { moveHubBotToGroup, useBotGroups } from '@/services/botGroups'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
@@ -82,7 +83,8 @@ export function BotConnectionsSection({
   onSelectTab
 }: BotConnectionsSectionProps) {
   const tr = useT()
-  const groups = useBotStore((s) => s.groups)
+  const groupsView = useBotGroups()
+  const { groups } = groupsView
   const bots = useBotStore((s) => s.bots)
   const accounts = useBotStore((s) => s.accounts)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
@@ -494,14 +496,17 @@ export function BotConnectionsSection({
                                   className="flex shrink-0 items-center gap-1"
                                   onClick={(e) => e.stopPropagation()}
                                 >
-                                  {localBot && !groupChat && groups.length > 0 && (
+                                  {!groupChat && groups.length > 0 && (localBot || (groupsView.target && item.hubBot)) && (
                                     <Select
                                       size="xs"
                                       variant="pill"
-                                      value={localBot.groupId}
-                                      onValueChange={(next) => moveBotToGroup(localBot.id, next)}
-                                      aria-label={desktopCopy('会话分组（仅本设备侧栏）', 'Session group (this device)')}
-                                      title={desktopCopy('会话分组（仅本设备侧栏）', 'Session group (this device)')}
+                                      value={localBot ? localBot.groupId : groupsView.groupIdOf(item.hubBot!.groupId) ?? ''}
+                                      onValueChange={(next) => {
+                                        if (localBot) moveBotToGroup(localBot.id, next)
+                                        else void moveHubBotToGroup(item.hubBot!.routeKey, next)
+                                      }}
+                                      aria-label={desktopCopy('会话分组', 'Session group')}
+                                      title={desktopCopy('会话分组', 'Session group')}
                                       className="max-w-32"
                                       options={groups.map((g) => ({
                                         value: g.id,

@@ -1,3 +1,4 @@
+import { clearBotGroupLinks } from '@/lib/botGroupLinks'
 import { rosterAvatarPatch } from '@/lib/rosterAvatar'
 import { localRevision, localSource } from '@/lib/localQuote'
 import { thoughtTools } from '@adapters/gemini/adapter'
@@ -230,7 +231,8 @@ export interface BotHubState {
   /** Local drag-reorder: place `groupId` before `beforeId` (or at the end when `null`). */
   reorderGroup: (groupId: string, beforeId: string | null) => void
   /** Drop a section; its bots move to another section. Keeps at least one. */
-  removeGroup: (groupId: string) => void
+  /** Its Bots move to `receivingId`, or to the first other group. */
+  removeGroup: (groupId: string, receivingId?: string) => void
   moveBotToGroup: (botId: string, groupId: string) => void
   togglePinBot: (botId: string) => void
   /** Local drag-reorder: place `botId` before `beforeId` (or at end) inside `groupId`. */
@@ -1578,7 +1580,7 @@ export const useBotStore = create<BotHubState>()(
       const next = name.trim()
       if (!next) return
       set((state) => ({
-        groups: state.groups.map((g) => (g.id === groupId ? { ...g, name: next } : g))
+        groups: state.groups.map((g) => (g.id === groupId && g.name !== next ? { id: g.id, name: next } : g))
       }))
     },
 
@@ -1595,16 +1597,17 @@ export const useBotStore = create<BotHubState>()(
         return { groups: rest }
       }),
 
-    removeGroup: (groupId) =>
+    removeGroup: (groupId, receivingId) =>
       set((state) => {
         if (state.groups.length <= 1) return state
         if (!state.groups.some((g) => g.id === groupId)) return state
-        const fallback = state.groups.find((g) => g.id !== groupId)
+        const others = state.groups.filter((g) => g.id !== groupId)
+        const fallback = others.find((g) => g.id === receivingId) ?? others[0]
         if (!fallback) return state
         const { [groupId]: _collapsed, ...collapsedGroups } = state.collapsedGroups
         return {
           groups: state.groups.filter((g) => g.id !== groupId),
-          bots: state.bots.map((b) => (b.groupId === groupId ? { ...b, groupId: fallback.id } : b)),
+          bots: state.bots.map((b) => (b.groupId === groupId ? { ...b, groupId: fallback.id, groupFromHub: true } : b)),
           collapsedGroups
         }
       }),
@@ -1613,7 +1616,7 @@ export const useBotStore = create<BotHubState>()(
       set((state) => {
         if (!state.groups.some((g) => g.id === groupId)) return state
         return {
-          bots: state.bots.map((b) => (b.id === botId ? { ...b, groupId } : b)),
+          bots: state.bots.map((b) => (b.id === botId && b.groupId !== groupId ? { ...b, groupId, groupFromHub: undefined } : b)),
           collapsedGroups: { ...state.collapsedGroups, [groupId]: false }
         }
       }),
@@ -1627,7 +1630,7 @@ export const useBotStore = create<BotHubState>()(
         const bot = state.bots.find((b) => b.id === botId)
         if (!bot || !state.groups.some((g) => g.id === groupId)) return state
         const rest = state.bots.filter((b) => b.id !== botId)
-        const moved = { ...bot, groupId }
+        const moved = bot.groupId === groupId ? bot : { ...bot, groupId, groupFromHub: undefined }
         let at = beforeId ? rest.findIndex((b) => b.id === beforeId) : -1
         if (at < 0) {
           const lastInGroup = rest.map((b) => b.groupId).lastIndexOf(groupId)
@@ -4223,6 +4226,7 @@ export const useBotStore = create<BotHubState>()(
         selectedBotId: null,
         collapsedGroups: {}
       })
+      clearBotGroupLinks()
       flushWorkspacePersistence()
     }
   }

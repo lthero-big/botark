@@ -11,7 +11,6 @@ export interface LocalGrant {
   displayName: string
   providerId: HubPlatformId
   selectedAgentId?: string
-  groupId?: string
   connectorState: NonNullable<HubBotDirectoryItem['connectorState']>
 }
 
@@ -35,7 +34,6 @@ export function localGrant(bot: Bot, account?: BotAccount): LocalGrant {
     displayName: bot.name,
     providerId: bot.platformId,
     ...(bot.selectedAgentId ? { selectedAgentId: bot.selectedAgentId } : {}),
-    ...(bot.groupId ? { groupId: bot.groupId } : {}),
     connectorState: resolveConnectorStateFromLocalAccount(matchedAccount)
   }
 }
@@ -77,7 +75,6 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
       locality: 'desktop_local_node',
       visibilityScope,
       workspaceId: mode.workspaceId,
-      ...(grant.groupId ? { groupId: grant.groupId } : {}),
       connectorState: grant.connectorState,
       enabled: true,
       acceptsDelegation: supportsLocalAutoCollabRelay(grant.providerId),
@@ -112,9 +109,6 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
       if (mode.syncMetadata) {
         if (grant.displayName && bot.displayName !== grant.displayName) {
           patch.displayName = grant.displayName
-        }
-        if (grant.groupId !== undefined && (bot.groupId ?? undefined) !== grant.groupId) {
-          patch.groupId = grant.groupId
         }
       }
       if (Object.keys(patch).length > 0) {

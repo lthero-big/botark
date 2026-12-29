@@ -2,9 +2,10 @@ import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBot
 import { HubBotAvatarDialog } from '@/components/unified-bot/HubBotAvatarDialog'
 import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
-import { memo, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import { AlertTriangle, ChevronRight, FolderInput, MoreHorizontal, Palette, Pencil, Pin, PinOff, Plus, SlidersHorizontal, Sparkles, Trash2, Users, UsersRound } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import type { HubBotDirectoryItem } from '@shared/hub/types'
 import { resolveConversationSurface } from '@shared/hub/friendCollab'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
 import { buildBotRouteKey } from '@shared/richMessage'
@@ -41,6 +42,10 @@ import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { moveBetweenBotRows } from '@/lib/rowNavigation'
 import { getBotStatus, lastMessage } from '@/lib/selectors'
 import { isGroupChatBot } from '@/lib/sidebarSections'
+import {
+  addBotGroup, moveHubBotToGroup, removeBotGroup, renameBotGroup, reorderBotGroup, useBotGroupCounts, useBotGroups,
+  type BotGroupsView
+} from '@/services/botGroups'
 import type { HubConversationPreview } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
@@ -60,6 +65,7 @@ import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import type { Bot, BotGroup } from '@/types'
 import { BotListItem, formatShortTime } from './BotListItem'
 import { ConfigureSectionsDialog } from './ConfigureSectionsDialog'
+import { groupDeletionText } from './GroupDeleteConfirm'
 import { SidebarRow, type SidebarRowLayout } from './SidebarRow'
 import { formatSessionGroupName } from '@/components/settings/settingsTabs'
 import { t } from '@/lib/i18n'
@@ -109,7 +115,10 @@ export async function deleteHubConversationAction(
 
 function SectionHeader({
   group,
+  view,
   botCount,
+  itemCount,
+  unread,
   exceptionCount,
   collapsed,
   onToggle,
@@ -117,16 +126,19 @@ function SectionHeader({
   onGroupDragEnd
 }: {
   group: BotGroup
+  view: BotGroupsView
+  /** Bots that move when the group is deleted. */
   botCount: number
+  itemCount: number
+  unread: number
   exceptionCount: number
   collapsed: boolean
   onToggle: () => void
   onGroupDragStart: (event: DragEvent<HTMLButtonElement>) => void
   onGroupDragEnd: () => void
 }) {
-  const renameGroup = useBotStore((s) => s.renameGroup)
-  const removeGroup = useBotStore((s) => s.removeGroup)
-  const groups = useBotStore((s) => s.groups)
+  const { groups } = view
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [renaming, setRenaming] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const toggleRef = useRef<HTMLButtonElement>(null)
@@ -153,7 +165,7 @@ function SectionHeader({
             label={t('Section name')}
             maxLength={40}
             className="h-7 w-full text-[12px] font-medium"
-            onCommit={(name) => renameGroup(group.id, name)}
+            onCommit={(name) => void renameBotGroup(group.id, name)}
             onDone={handleRenameDone}
           />
         </div>
@@ -184,8 +196,17 @@ function SectionHeader({
                 {exceptionCount}
               </span>
             )}
-            {collapsed && botCount > 0 && (
-              <span className="text-[11px] tabular-nums opacity-70">{botCount}</span>
+            {collapsed && unread > 0 && (
+              <span
+                data-testid={`section-unread-${group.id}`}
+                aria-label={desktopCopy('{0} 条未读', '{0} unread', [unread])}
+                className="grid h-[18px] min-w-[18px] place-items-center rounded-full bg-accent-600 px-1.5 text-[11px] font-medium text-white tabular-nums"
+              >
+                {unread > 99 ? '99+' : unread}
+              </span>
+            )}
+            {collapsed && itemCount > 0 && (
+              <span className="text-[11px] tabular-nums opacity-70">{itemCount}</span>
             )}
             <ChevronRight
               aria-hidden
@@ -199,7 +220,13 @@ function SectionHeader({
       )}
 
       {!renaming && (
-        <Menu open={menuOpen} onOpenChange={setMenuOpen}>
+        <Menu
+          open={menuOpen}
+          onOpenChange={(open) => {
+            setMenuOpen(open)
+            if (!open) setConfirmDelete(false)
+          }}
+        >
           <MenuTrigger
             aria-label={`Section actions for ${group.name}`}
             className={cn(
@@ -222,12 +249,25 @@ function SectionHeader({
             <MenuSeparator />
             <MenuItem
               danger
+              data-testid={`section-delete-${group.id}`}
               disabled={only}
-              onSelect={() => {
-                if (!only) removeGroup(group.id)
+              className={cn(confirmDelete && 'max-w-64 bg-status-error/10 data-[highlighted]:bg-status-error/15')}
+              onSelect={(event) => {
+                if (only) return
+                if (!confirmDelete) {
+                  event.preventDefault()
+                  setConfirmDelete(true)
+                  return
+                }
+                void removeBotGroup(group.id)
               }}
             >
-              <Trash2 aria-hidden /> {only ? t('Keep one section') : t('Delete section')}
+              <Trash2 aria-hidden />{' '}
+              {only
+                ? t('Keep one section')
+                : confirmDelete
+                  ? desktopCopy('再次点击删除，{0}', 'Click again to delete. {0}', [groupDeletionText(view, group.id, botCount)])
+                  : t('Delete section')}
             </MenuItem>
           </MenuContent>
         </Menu>
@@ -375,6 +415,35 @@ function formatHubRunLabel(run: ActiveHubBotRun): string {
   return '思考中…'
 }
 
+/** Menu items that move a cloud Bot, or one on another device, for the whole account. */
+function HubBotGroupItems({ view, bot, testIdSuffix, onDone }: {
+  view: BotGroupsView
+  bot: HubBotDirectoryItem
+  testIdSuffix: string
+  onDone?: () => void
+}) {
+  const others = view.groups.filter((g) => g.id !== view.groupIdOf(bot.groupId))
+  if (!others.length) return null
+  return (
+    <>
+      <MenuSeparator />
+      <MenuLabel>{t('Move to section')}</MenuLabel>
+      {others.map((g) => (
+        <MenuItem
+          key={g.id}
+          data-testid={`hub-conv-move-group-${g.id}-${testIdSuffix}`}
+          onSelect={() => {
+            onDone?.()
+            void moveHubBotToGroup(bot.routeKey, g.id)
+          }}
+        >
+          <FolderInput aria-hidden /> {formatSessionGroupName(g.name)}
+        </MenuItem>
+      ))}
+    </>
+  )
+}
+
 const HubConversationRow = memo(function HubConversationRow({
   conv,
   scopeKey,
@@ -385,6 +454,7 @@ const HubConversationRow = memo(function HubConversationRow({
   layout,
   platformId,
   routeKey,
+  hubBot,
   availability,
   activeRuns,
   onOpen
@@ -398,6 +468,8 @@ const HubConversationRow = memo(function HubConversationRow({
   layout: SidebarRowLayout
   platformId: PlatformId
   routeKey?: string
+  /** This account's Bot in a DM. */
+  hubBot?: HubBotDirectoryItem
   availability: ReturnType<typeof resolveBotAvailability> | null
   activeRuns: readonly ActiveHubBotRun[]
   onOpen: (conversationId: string) => void
@@ -406,7 +478,10 @@ const HubConversationRow = memo(function HubConversationRow({
   const [renaming, setRenaming] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [avatarEditorOpen, setAvatarEditorOpen] = useState(false)
-  const groups = useBotStore((s) => s.groups)
+  const view = useBotGroups()
+  const { groups } = view
+  // A DM is shown in its Bot's group on every device; anything else is grouped on this device only.
+  const followsBot = Boolean(view.target) && conv.kind === 'dm'
   const appearanceVersion = useHubBotAppearanceVersion()
   void appearanceVersion
   const assignedLocalGroupId = getLocalHubConversationGroupId(scopeKey, conv.conversationId)
@@ -532,7 +607,10 @@ const HubConversationRow = memo(function HubConversationRow({
           </>
         )}
       </MenuItem>
-      {groups.length > 0 && (
+      {followsBot && hubBot && (
+        <HubBotGroupItems view={view} bot={hubBot} testIdSuffix={conv.conversationId} onDone={() => setMenuOpen(false)} />
+      )}
+      {!followsBot && groups.length > 0 && (
         <>
           <MenuSeparator />
           <MenuLabel>移动到会话分组（仅本设备）</MenuLabel>
@@ -718,6 +796,22 @@ const HubConversationRow = memo(function HubConversationRow({
   )
 })
 
+function RemoteBotMenu({ view, bot }: { view: BotGroupsView; bot: HubBotDirectoryItem }) {
+  return (
+    <Menu>
+      <MenuTrigger
+        aria-label={desktopCopy('{0} 的操作', 'Actions for {0}', [bot.displayName])}
+        className="press-icon grid size-6 shrink-0 place-items-center rounded-full text-ink-muted opacity-0 group-hover:opacity-100 hover:bg-hover hover:text-ink focus-visible:opacity-100 data-[state=open]:opacity-100"
+      >
+        <MoreHorizontal className="size-3.5" />
+      </MenuTrigger>
+      <MenuContent align="end" className="min-w-44">
+        <HubBotGroupItems view={view} bot={bot} testIdSuffix={bot.route.botId} />
+      </MenuContent>
+    </Menu>
+  )
+}
+
 function openNewGroupChat() {
   useUnifiedSurfaceStore.getState().setActiveSurface('bot')
   const state = useBotStore.getState()
@@ -743,14 +837,16 @@ export type SidebarKindFilter = 'all' | 'dm' | 'group'
 
 export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter }) {
   useDesktopLocale()
-  const groups = useBotStore((s) => s.groups)
+  useHubBotAppearanceVersion()
+  const view = useBotGroups()
+  const { groups } = view
+  const shared = Boolean(view.target)
+  const groupCounts = useBotGroupCounts(view)
   const bots = useBotStore((s) => s.bots)
   const collapsed = useBotStore((s) => s.collapsedGroups)
   const sidebarCollapsed = useBotStore((s) => s.sidebarCollapsed)
   const toggleGroup = useBotStore((s) => s.toggleGroup)
-  const addGroup = useBotStore((s) => s.addGroup)
   const reorderBot = useBotStore((s) => s.reorderBot)
-  const reorderGroup = useBotStore((s) => s.reorderGroup)
   const localRooms = useRooms((s) => s.rooms)
   const peerState = usePeerSyncState()
   const peerRooms = peerState?.rooms ?? []
@@ -923,6 +1019,190 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     void selectHubConversation(conversationId)
   }
 
+  const activeScopeKey = hubScopeKey ?? `${hubScope?.hubId}::${hubScope?.accountId}`
+
+  const dmRouteKey = useCallback((conv: HubConversationPreview): string | undefined => {
+    const fullConv = hubScope?.conversationsById[conv.conversationId]
+    const route =
+      fullConv?.participants.find((p) => p.kind === 'bot')?.route ?? resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
+    return route ? buildBotRouteKey(route) : undefined
+  }, [hubScope])
+
+  /** Conversations that do not already have a row as a local Bot. */
+  const hubRows = useMemo(
+    () => filteredHubPreviews.filter((conv) => {
+      const routeKey = conv.kind === 'dm' ? dmRouteKey(conv) : undefined
+      return !routeKey || !routeKeyToLocalBotId.has(routeKey)
+    }),
+    [filteredHubPreviews, dmRouteKey, routeKeyToLocalBotId]
+  )
+
+  const groupOfDm = useCallback((conv: HubConversationPreview) => {
+    const bot = hubBotDirByRouteKey.get(dmRouteKey(conv) ?? '')
+    return view.groupIdOf(bot?.route.accountId === hubScope?.accountId ? bot?.groupId : undefined)
+  }, [dmRouteKey, hubBotDirByRouteKey, view, hubScope?.accountId])
+
+  const renderHubConv = (conv: (typeof hubRows)[number], layout: 'expanded' | 'collapsed') => {
+    if (!hubScope) return null
+    const fullConv = hubScope.conversationsById[conv.conversationId]
+    const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
+    const primaryBotRoute =
+      primaryBotParticipant?.route ??
+      resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
+    const routeKey = primaryBotRoute
+      ? buildBotRouteKey(primaryBotRoute)
+      : undefined
+    const dirEntry = routeKey ? hubBotDirByRouteKey.get(routeKey) : undefined
+    const platformId: PlatformId = isKnownPlatformId(primaryBotRoute?.providerId)
+      ? primaryBotRoute.providerId
+      : isKnownPlatformId(primaryBotParticipant?.platformId)
+        ? primaryBotParticipant.platformId
+        : 'grok'
+    const availability =
+      conv.kind === 'dm'
+        ? dirEntry
+          ? resolveHubBotAvailability({
+              bot: dirEntry,
+              nodes: hubScope.nodes
+            })
+          : resolveBotAvailability({
+              providerId: platformId,
+              providerAuthState: 'unauthenticated',
+              nodeHealth: 'offline'
+            })
+        : null
+    const selected =
+      activeSurface === 'hub-conversation' &&
+      hubScope.activeConversationId === conv.conversationId &&
+      !settingsOpen &&
+      !canvasOpen &&
+      !liveRunsOpen
+
+    return (
+      <HubConversationRow
+        key={conv.conversationId}
+        conv={conv}
+        scopeKey={activeScopeKey}
+        effectiveTitle={conv.effectiveTitle}
+        pinned={conv.effectivePinned}
+        canManageConversation={canManageHubConversations}
+        selected={selected}
+        layout={layout}
+        platformId={platformId}
+        routeKey={routeKey}
+        hubBot={conv.kind === 'dm' && dirEntry?.route.accountId === hubScope.accountId ? dirEntry : undefined}
+        availability={availability}
+        activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
+        onOpen={openHubConversation}
+      />
+    )
+  }
+
+  const renderHubConvLi = (conv: (typeof hubRows)[number]) => {
+    const row = renderHubConv(conv, 'expanded')
+    return row ? <li key={conv.conversationId}>{row}</li> : null
+  }
+
+  const openRemoteBot = (hb: HubBotDirectoryItem) => {
+    usePeerSelection.getState().clear()
+    useBotStore.setState({
+      settingsOpen: false,
+      canvasOpen: false,
+      liveRunsOpen: false,
+      webSessionOpen: false,
+      webSessionTargetUrl: null
+    })
+    setActiveSurface('hub-conversation')
+    void openDirectDm({
+      targetRoute: hb.route,
+      targetRouteKey: hb.routeKey
+    })
+  }
+
+  const isRemoteBotSelected = (hb: HubBotDirectoryItem) => {
+    if (!hubScope) return false
+    const activeConv = hubScope.activeConversationId
+      ? hubScope.conversationsById[hubScope.activeConversationId]
+      : undefined
+    const activePreview = hubScope.activeConversationId
+      ? hubScope.previews.find((p) => p.conversationId === hubScope.activeConversationId)
+      : undefined
+    const activeRoute =
+      activeConv?.kind === 'dm' || activePreview?.kind === 'dm'
+        ? resolveDmPrimaryBotRoute(hubScope, activePreview, activeConv)
+        : null
+    return (
+      activeSurface === 'hub-conversation' &&
+      Boolean(activeRoute && buildBotRouteKey(activeRoute) === hb.routeKey) &&
+      !settingsOpen &&
+      !canvasOpen &&
+      !liveRunsOpen
+    )
+  }
+
+  const renderCollapsedRemoteBot = (hb: HubBotDirectoryItem) => {
+    if (!hubScope) return null
+    const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
+    const appearance = getHubBotAppearance(activeScopeKey, hb.routeKey)
+    const avatarStatus = summary.isHealthyNormal
+      ? 'online'
+      : summary.exceptionTone === 'error'
+        ? 'error'
+        : 'offline'
+    return (
+      <SidebarRow
+        key={hb.routeKey}
+        layout="collapsed"
+        selected={isRemoteBotSelected(hb)}
+        menuOpen={false}
+        renaming={false}
+        title={hb.displayName}
+        titleAttr={hb.displayName}
+        rowTestId={`sidebar-remote-bot-${hb.route.botId}`}
+        avatar={
+          <BotAvatar
+            emoji=""
+            seed={hb.routeKey}
+            avatar={appearance?.avatar}
+            avatarShape={appearance?.avatarShape}
+            avatarColor={appearance?.avatarColor}
+            platformId={hb.providerId as PlatformId}
+            status={avatarStatus}
+            size="md"
+            ringClassName="ring-canvas"
+          />
+        }
+        onClick={() => openRemoteBot(hb)}
+      />
+    )
+  }
+
+  const renderRemoteBotLi = (hb: HubBotDirectoryItem) => {
+    if (!hubScope) return null
+    const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
+    const isDup = remoteDuplicateNames.has(normalizeBotNameForDisambiguation(hb.displayName))
+    const isSelected = isRemoteBotSelected(hb)
+    return (
+      <li key={hb.routeKey}>
+        <UnifiedBotRow
+          id={hb.routeKey}
+          routeKey={hb.routeKey}
+          displayName={hb.displayName}
+          platformId={hb.providerId as PlatformId}
+          seed={hb.routeKey}
+          shortAlias={hb.accountAlias || undefined}
+          showAlias={isDup}
+          exceptionReason={summary.isHealthyNormal ? undefined : summary.shortReason}
+          exceptionTone={summary.exceptionTone}
+          selected={isSelected}
+          testId={`sidebar-remote-bot-${hb.route.botId}`}
+          trailing={shared && groups.length > 1 ? <RemoteBotMenu view={view} bot={hb} /> : undefined}
+          onClick={() => openRemoteBot(hb)}
+        />
+      </li>
+    )
+  }
+
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropAt, setDropAt] = useState<string | null>(null)
   const [groupDragId, setGroupDragId] = useState<string | null>(null)
@@ -965,7 +1245,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
   }
 
   const finishGroupDrag = () => {
-    if (groupDragId && groupDrop) reorderGroup(groupDragId, groupDrop.beforeId)
+    if (groupDragId && groupDrop) void reorderBotGroup(groupDragId, groupDrop.beforeId)
     setGroupDragId(null)
     setGroupDrop(null)
   }
@@ -976,7 +1256,10 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
     () =>
       groups.map((group, index) => ({
         group,
-        bots: filteredBots.filter((b) => b.groupId === group.id && !b.pinned),
+        bots: filteredBots.filter((b) => !b.pinned &&
+          (b.groupId === group.id || (index === 0 && !groups.some((g) => g.id === b.groupId)))),
+        dms: shared ? hubRows.filter((c) => c.kind === 'dm' && groupOfDm(c) === group.id) : [],
+        remoteBots: shared ? remoteOnlyHubBots.filter((b) => view.groupIdOf(b.groupId) === group.id) : [],
         localRooms:
           index === 0 && kindFilter !== 'dm'
             ? localRooms.filter(
@@ -1002,15 +1285,16 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
               )
             : []
       })),
-    [filteredBots, groups, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
+    [filteredBots, groups, shared, hubRows, groupOfDm, remoteOnlyHubBots, view, localRooms, visiblePeerRooms, archivedPeerRooms, peerPinned, normalizedQuery, kindFilter]
   )
   const pinnedCount = pinnedBots.length + pinnedRooms.length + pinnedPeerRooms.length
 
   // Compact Rail Mode (Grok Bot `isCollapsed`)
   if (sidebarCollapsed) {
-    const hasUnpinned = sections.some(
-      (s) => s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length > 0
-    )
+    const sectionTotal = (s: (typeof sections)[number]) =>
+      s.bots.length + s.dms.length + s.remoteBots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length
+    const hasUnpinned = sections.some((s) => sectionTotal(s) > 0)
+    const visibleSections = sections.filter((s) => !collapsed[s.group.id] && sectionTotal(s) > 0)
     return (
       <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-y-auto" onKeyDown={moveBetweenBotRows}>
         <div className="flex flex-col items-center gap-1.5 py-1">
@@ -1031,41 +1315,37 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           {pinnedCount > 0 && hasUnpinned && (
             <div className="my-1 h-px w-6 rounded-full bg-ink/10" aria-hidden />
           )}
-          {sections
-            .filter((s) => !collapsed[s.group.id])
-            .map((s, idx) => {
-              const total = s.bots.length + s.localRooms.length + s.peerRooms.length + s.archivedPeerRooms.length
-              if (total === 0) return null
-              return (
-                <div key={s.group.id} className="flex flex-col items-center gap-1">
-                  {idx > 0 && total > 0 && (
-                    <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
-                  )}
-                  {s.bots.map((bot) => (
-                    <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
-                  ))}
-                  {s.localRooms.map((room) => (
-                    <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
-                  ))}
-                  {s.peerRooms.map((room) => (
-                    <PeerRoomSidebarItem
-                      key={`peer:${room.roomId}`}
-                      room={room}
-                      transcript={peerState?.roomTranscripts[room.roomId]}
-                      layout="collapsed"
-                    />
-                  ))}
-                  {s.archivedPeerRooms.map((room) => (
-                    <PeerRoomSidebarItem
-                      key={`peer-archived:${room.roomId}`}
-                      room={room}
-                      transcript={peerState?.roomTranscripts[room.roomId]}
-                      layout="collapsed"
-                    />
-                  ))}
-                </div>
-              )
-            })}
+          {visibleSections.map((s, idx) => (
+            <div key={s.group.id} className="flex flex-col items-center gap-1">
+              {idx > 0 && (
+                <div className="my-0.5 h-px w-5 rounded-full bg-ink/10" aria-hidden />
+              )}
+              {s.bots.map((bot) => (
+                <BotRow key={bot.id} bot={bot} layout="collapsed" mappedRouteKey={localToRouteKey.get(bot.id)} />
+              ))}
+              {s.dms.map((conv) => renderHubConv(conv, 'collapsed'))}
+              {s.remoteBots.map(renderCollapsedRemoteBot)}
+              {s.localRooms.map((room) => (
+                <RoomSidebarItem key={`room:${room.id}`} room={room} layout="collapsed" />
+              ))}
+              {s.peerRooms.map((room) => (
+                <PeerRoomSidebarItem
+                  key={`peer:${room.roomId}`}
+                  room={room}
+                  transcript={peerState?.roomTranscripts[room.roomId]}
+                  layout="collapsed"
+                />
+              ))}
+              {s.archivedPeerRooms.map((room) => (
+                <PeerRoomSidebarItem
+                  key={`peer-archived:${room.roomId}`}
+                  room={room}
+                  transcript={peerState?.roomTranscripts[room.roomId]}
+                  layout="collapsed"
+                />
+              ))}
+            </div>
+          ))}
           <div className="mt-1 flex flex-col items-center gap-1 border-t border-ink/[0.06] pt-1.5">
             <button
               type="button"
@@ -1155,15 +1435,17 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
             </section>
           )}
 
-          {sections.map(({ group, bots: groupBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
-            const isCollapsed = collapsed[group.id] === true
+          {sections.map(({ group, bots: groupBots, dms, remoteBots, localRooms: groupRooms, peerRooms: groupPeerRooms, archivedPeerRooms: groupArchivedPeerRooms }) => {
+            // A match inside a collapsed group must not stay hidden.
+            const isCollapsed = collapsed[group.id] === true && !normalizedQuery
             const listId = `group-${group.id}`
             const isGroupDragging = groupDragId === group.id
             const showTopDrop = groupDragId !== null && !isGroupDragging && groupDrop?.beforeId === group.id
-            const itemCount = groupBots.length + groupRooms.length + groupPeerRooms.length + groupArchivedPeerRooms.length
+            const itemCount = groupBots.length + dms.length + remoteBots.length + groupRooms.length + groupPeerRooms.length + groupArchivedPeerRooms.length
             return (
               <section
                 key={group.id}
+                data-testid={`section-${group.id}`}
                 aria-labelledby={`${listId}-label`}
                 className={cn(
                   'relative',
@@ -1200,7 +1482,14 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
               >
                 <SectionHeader
                   group={group}
-                  botCount={itemCount}
+                  view={view}
+                  botCount={groupCounts.get(group.id) ?? 0}
+                  itemCount={itemCount}
+                  unread={
+                    groupBots.reduce((n, b) => n + (b.unread ?? 0), 0) +
+                    dms.reduce((n, c) => n + (c.unreadCount ?? 0), 0) +
+                    groupRooms.reduce((n, room) => n + (room.unread ?? 0), 0)
+                  }
                   exceptionCount={groupBots.filter((b) => {
                     const st = getBotStatus(b, accounts)
                     return st === 'error' || st === 'attention'
@@ -1255,6 +1544,8 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                         <BotRow bot={bot} layout="expanded" mappedRouteKey={localToRouteKey.get(bot.id)} />
                       </li>
                     ))}
+                    {dms.map(renderHubConvLi)}
+                    {remoteBots.map(renderRemoteBotLi)}
                     {groupRooms.map((room) => (
                       <li key={`room:${room.id}`}>
                         <RoomSidebarItem room={room} layout="expanded" />
@@ -1295,85 +1586,23 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
           })}
 
           {/* Unified Remote / Cloud Hub Bots — shown once without splitting by execution locality (`RHEA-768 P0-4`) */}
-          {hubScope && remoteOnlyHubBots.length > 0 && (
+          {hubScope && !shared && remoteOnlyHubBots.length > 0 && (
             <section
               aria-label="云端与跨端可用 Bot"
               data-testid="sidebar-unified-remote-bots"
               className="flex flex-col gap-0.5 pt-1"
             >
               <ul className="flex flex-col gap-0.5" role="list">
-                {remoteOnlyHubBots.map((hb) => {
-                  const summary = summarizeHubBotAvailability(hb, hubScope.nodes, hubConnected, 'direct_dm')
-                  const isDup = remoteDuplicateNames.has(normalizeBotNameForDisambiguation(hb.displayName))
-                  const activeConv = hubScope.activeConversationId
-                    ? hubScope.conversationsById[hubScope.activeConversationId]
-                    : undefined
-                  const activePreview = hubScope.activeConversationId
-                    ? hubScope.previews.find((p) => p.conversationId === hubScope.activeConversationId)
-                    : undefined
-                  const activeRoute =
-                    activeConv?.kind === 'dm' || activePreview?.kind === 'dm'
-                      ? resolveDmPrimaryBotRoute(hubScope, activePreview, activeConv)
-                      : null
-                  const isSelected =
-                    activeSurface === 'hub-conversation' &&
-                    Boolean(activeRoute && buildBotRouteKey(activeRoute) === hb.routeKey) &&
-                    !settingsOpen &&
-                    !canvasOpen &&
-                    !liveRunsOpen
-                  return (
-                    <li key={hb.routeKey}>
-                      <UnifiedBotRow
-                        id={hb.routeKey}
-                        routeKey={hb.routeKey}
-                        displayName={hb.displayName}
-                        platformId={hb.providerId as PlatformId}
-                        seed={hb.routeKey}
-                        shortAlias={hb.accountAlias || undefined}
-                        showAlias={isDup}
-                        exceptionReason={summary.isHealthyNormal ? undefined : summary.shortReason}
-                        exceptionTone={summary.exceptionTone}
-                        selected={isSelected}
-                        testId={`sidebar-remote-bot-${hb.route.botId}`}
-                        onClick={() => {
-                          usePeerSelection.getState().clear()
-                          useBotStore.setState({
-                            settingsOpen: false,
-                            canvasOpen: false,
-                            liveRunsOpen: false,
-                            webSessionOpen: false,
-                            webSessionTargetUrl: null
-                          })
-                          setActiveSurface('hub-conversation')
-                          void openDirectDm({
-                            targetRoute: hb.route,
-                            targetRouteKey: hb.routeKey
-                          })
-                        }}
-                      />
-                    </li>
-                  )
-                })}
+                {remoteOnlyHubBots.map(renderRemoteBotLi)}
               </ul>
             </section>
           )}
 
           {/* Hub conversations (deduplicated against local Bots; preserves custom DM titles, runs & local grouping) */}
           {hubScope && (() => {
-            const deduplicatedHubPreviews = filteredHubPreviews.filter((conv) => {
-              if (conv.kind !== 'dm') return true
-              const fullConv = hubScope.conversationsById[conv.conversationId]
-              const primaryBotRoute =
-                fullConv?.participants.find((p) => p.kind === 'bot')?.route ??
-                resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
-              const rk = primaryBotRoute ? buildBotRouteKey(primaryBotRoute) : undefined
-              if (rk && routeKeyToLocalBotId.has(rk)) {
-                return false
-              }
-              return true
-            })
-            if (deduplicatedHubPreviews.length === 0) return null
-            const activeScopeKey = hubScopeKey ?? `${hubScope.hubId}::${hubScope.accountId}`
+            const deduplicatedHubPreviews = shared ? hubRows.filter((c) => c.kind !== 'dm') : hubRows
+            // Keep the section while DMs are shown in their groups, since group chats are started from it.
+            if (deduplicatedHubPreviews.length === 0 && (!shared || kindFilter === 'dm' || normalizedQuery)) return null
             const validGroupIds = new Set(groups.map((g) => g.id))
             const unassignedHubPreviews: typeof deduplicatedHubPreviews = []
             const hubPreviewsByGroupId = new Map<string, typeof deduplicatedHubPreviews>()
@@ -1387,61 +1616,6 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
                 unassignedHubPreviews.push(conv)
               }
             }
-            const renderHubConvLi = (conv: (typeof deduplicatedHubPreviews)[number]) => {
-              const fullConv = hubScope.conversationsById[conv.conversationId]
-              const primaryBotParticipant = fullConv?.participants.find((p) => p.kind === 'bot')
-              const primaryBotRoute =
-                primaryBotParticipant?.route ??
-                resolveDmPrimaryBotRoute(hubScope, conv, fullConv)
-              const routeKey = primaryBotRoute
-                ? buildBotRouteKey(primaryBotRoute)
-                : undefined
-              const dirEntry = routeKey ? hubBotDirByRouteKey.get(routeKey) : undefined
-              const platformId: PlatformId = isKnownPlatformId(primaryBotRoute?.providerId)
-                ? primaryBotRoute.providerId
-                : isKnownPlatformId(primaryBotParticipant?.platformId)
-                  ? primaryBotParticipant.platformId
-                  : 'grok'
-              const availability =
-                conv.kind === 'dm'
-                  ? dirEntry
-                    ? resolveHubBotAvailability({
-                        bot: dirEntry,
-                        nodes: hubScope.nodes
-                      })
-                    : resolveBotAvailability({
-                        providerId: platformId,
-                        providerAuthState: 'unauthenticated',
-                        nodeHealth: 'offline'
-                      })
-                  : null
-              const selected =
-                activeSurface === 'hub-conversation' &&
-                hubScope.activeConversationId === conv.conversationId &&
-                !settingsOpen &&
-                !canvasOpen &&
-                !liveRunsOpen
-
-              return (
-                <li key={conv.conversationId}>
-                  <HubConversationRow
-                    conv={conv}
-                    scopeKey={activeScopeKey}
-                    effectiveTitle={conv.effectiveTitle}
-                    pinned={conv.effectivePinned}
-                    canManageConversation={canManageHubConversations}
-                    selected={selected}
-                    layout="expanded"
-                    platformId={platformId}
-                    routeKey={routeKey}
-                    availability={availability}
-                    activeRuns={activeBotRunsByConversationId[conv.conversationId] ?? EMPTY_HUB_RUNS}
-                    onOpen={openHubConversation}
-                  />
-                </li>
-              )
-            }
-
             return (
               <CollapsibleSection
                 id={`bot-group:hub-synced:${activeScopeKey}`}
@@ -1524,7 +1698,7 @@ export function BotList({ kindFilter = 'all' }: { kindFilter?: SidebarKindFilter
         <div className="flex min-w-0 items-center gap-0.5">
           <button
             type="button"
-            onClick={() => addGroup()}
+            onClick={() => void addBotGroup()}
             className="press inline-flex h-7 min-w-0 items-center gap-1.5 rounded-lg px-2 text-[12px] font-medium text-ink-muted transition-colors hover:bg-hover hover:text-ink-secondary"
           >
             <Plus className="size-3.5 shrink-0" aria-hidden />

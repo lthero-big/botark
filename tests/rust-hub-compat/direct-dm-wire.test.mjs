@@ -299,6 +299,8 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     })
     const directory = await web.fetchDirectoryBots(owner)
     expect(directory.find((b) => b.routeKey === keys[0])).toMatchObject({ ...patch, displayName: 'New' })
+    await web.deleteHubBotGroup(owner, second.group.groupId)
+    expect((await web.fetchHubBotGroups(mac)).groups.map((g) => g.name)).toEqual(['Renamed'])
     expect(directory.find((b) => b.routeKey === keys[3])).toMatchObject({
       directDmCapability: 'catalog_only_manual_bridge',
     })

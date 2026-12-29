@@ -2,7 +2,7 @@
  * Last name and built-in avatar this desktop and the Hub agreed on (RHEA-791 1a).
  *
  * It tells an old local value apart from a new one, so a web rename is never
- * written back. Only names and preset avatars are stored, per Hub account and route key.
+ * written back. Only names, preset avatars and Hub group IDs are stored, per Hub account and route key.
  */
 import { useSyncExternalStore } from 'react'
 
@@ -10,6 +10,8 @@ export interface BotSettingsBaseline {
   readonly name?: string
   /** `<shape>/<color>` of the built-in avatar. */
   readonly avatar?: string
+  /** Hub ID of the Bot's group. */
+  readonly group?: string
   /** Directory version the values were seen at. Older snapshots are ignored. */
   readonly configVersion?: number
 }
@@ -59,6 +61,25 @@ export function setBotSettingsBaseline(scopeKey: string, routeKey: string, patch
       [routeKey]: { ...current, ...patch, ...(configVersion ? { configVersion } : {}) }
     }
   })
+}
+
+/** Forget agreed group assignments for matching scopes while keeping name, avatar and configVersion. */
+export function forgetAgreedBotGroups(matches: (scopeKey: string) => boolean): void {
+  const all = readAll()
+  const stale = Object.keys(all).filter(
+    (key) => matches(key) && Object.values(all[key]!).some((entry) => entry.group !== undefined)
+  )
+  if (!stale.length) return
+  const next: Scoped = { ...all }
+  for (const key of stale) {
+    const kept: Record<string, BotSettingsBaseline> = {}
+    for (const [routeKey, { group: _group, ...rest }] of Object.entries(all[key]!)) {
+      if (Object.keys(rest).length) kept[routeKey] = rest
+    }
+    if (Object.keys(kept).length) next[key] = kept
+    else delete next[key]
+  }
+  writeAll(next)
 }
 
 /** Forget routes that are about to be published again, or a whole scope on logout and revoke. */

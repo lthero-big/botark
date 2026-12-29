@@ -12,6 +12,8 @@ import { cn } from '@/lib/cn'
 import { previewTextSnippet } from '@/lib/format'
 import { resolveExecutionBadge } from '@/lib/platformCapabilities'
 import { platformIcon } from '@/lib/platformIcons'
+import { formatSessionGroupName } from '@/components/settings/settingsTabs'
+import { useBotGroups } from '@/services/botGroups'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -88,7 +90,7 @@ export const BotListItem = memo(function BotListItem({
 }: BotListItemProps) {
   const renameBot = useBotStore((s) => s.renameBot)
   const removeBot = useBotStore((s) => s.removeBot)
-  const groups = useBotStore((s) => s.groups)
+  const { groups } = useBotGroups()
   const allBots = useBotStore((s) => s.bots)
   const allAccounts = useBotStore((s) => s.accounts)
   const moveBotToGroup = useBotStore((s) => s.moveBotToGroup)
@@ -210,7 +212,7 @@ export const BotListItem = memo(function BotListItem({
             .filter((g) => g.id !== bot.groupId)
             .map((g) => (
               <MenuItem key={g.id} onSelect={() => moveBotToGroup(bot.id, g.id)}>
-                <FolderInput aria-hidden /> {g.name || t('Unallocated')}
+                <FolderInput aria-hidden /> {formatSessionGroupName(g.name)}
               </MenuItem>
             ))}
         </>

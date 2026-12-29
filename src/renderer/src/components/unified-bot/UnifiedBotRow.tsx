@@ -90,7 +90,8 @@ export function UnifiedBotRow({
         if (isInteractive) onClick?.()
       }}
       onKeyDown={(e) => {
-        if (!isInteractive) return
+        // Keys pressed in the trailing menu belong to the menu.
+        if (!isInteractive || e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           onClick?.()

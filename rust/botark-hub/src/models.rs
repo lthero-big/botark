@@ -1549,6 +1549,9 @@ pub struct BotGroupRecord {
     pub sort_order: i32,
     #[serde(default)]
     pub bot_route_keys: Vec<String>,
+    /// Chosen by the client that created the group, so that it can safely repeat the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_key: Option<String>,
     #[serde(default)]
     pub config_version: u64,
     pub created_at_ms: i64,
@@ -3243,6 +3246,23 @@ pub struct EventLogSnapshot {
         skip_serializing_if = "crate::hub_state::user_fields::ProtectedBotNames::is_empty"
     )]
     pub protected_bot_names: crate::hub_state::user_fields::ProtectedBotNames,
+    /// Bot groups pushed by old clients, which the Hub ignored (RHEA-791).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::hub_state::bot_groups::ReportedBotGroups::is_empty"
+    )]
+    pub reported_bot_groups: crate::hub_state::bot_groups::ReportedBotGroups,
+    /// Creation keys of deleted Bot groups, which must not be created again (RHEA-791).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_bot_groups: Vec<crate::hub_state::bot_groups::DeletedBotGroup>,
+}
+
+impl EventLogSnapshot {
+    /// Drops the Bot names and groups that a revoked device reported.
+    pub fn forget_device_reports(&mut self, tenant_id: &str, device_id: &str) {
+        self.protected_bot_names.forget_device(tenant_id, device_id);
+        self.reported_bot_groups.forget_device(tenant_id, device_id);
+    }
 }
 
 impl Default for EventLogSnapshot {
@@ -3283,6 +3303,8 @@ impl Default for EventLogSnapshot {
             prompt_templates: Vec::new(),
             prompt_templates_seeded: HashMap::new(),
             protected_bot_names: Default::default(),
+            reported_bot_groups: Default::default(),
+            deleted_bot_groups: Vec::new(),
         }
     }
 }

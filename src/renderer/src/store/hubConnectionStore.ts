@@ -76,7 +76,8 @@ import {
   listWorkspaces,
   manageWorkspace,
   openOrCreateDirectDm,
-  reorderHubBotGroups,
+  BOT_GROUP_SYNC_CAPABILITY,
+  fetchHubBotGroups,
   revokeLocalBots,
   patchLocalBot,
   type LocalBotPatch,
@@ -1337,6 +1338,8 @@ export interface HubConnectionStoreState {
   readonly wsManualDisconnected: boolean
   readonly wsLastRevokeReason: string | null
   readonly syncing: boolean
+  /** The scope whose Bot groups the last directory sync read. Not persisted: a saved list may be older than deletions here. */
+  readonly botGroupsReadFor: string | null
   readonly openingDirectDm: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
@@ -1491,10 +1494,14 @@ export interface HubConnectionStoreState {
     conversationId: string,
     jobId: string
   ) => Promise<{ ok: boolean; cancellationOutcome?: string; error?: string }>
-  readonly syncBotGroupsOrder: (
-    orders: readonly { groupId: string; sortOrder: number }[]
-  ) => Promise<boolean>
-  readonly syncActiveHub: () => Promise<void>
+  /** Send a Bot group request for `scopeKey` and put its result into that scope, unless the user has switched away. */
+  readonly requestBotGroups: <T>(
+    scopeKey: string,
+    request: (auth: HubAuthParams) => Promise<T>,
+    apply?: (scope: ScopedHubData, result: T) => Partial<ScopedHubData>
+  ) => Promise<T>
+  /** `quiet` is for automatic retries, which would otherwise repeat the same error notice. */
+  readonly syncActiveHub: (options?: { readonly quiet?: boolean }) => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
   readonly continueConversationRelay: (conversationId: string) => Promise<boolean>
@@ -1756,7 +1763,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         ...(active || removedActive ? {
           activeAccountId: null, activeBotRunsByConversationId: {},
           wsStatus: reason && !removeProfile ? 'revoked' as const : 'disconnected' as const,
-          wsLastRevokeReason: reason ?? null
+          wsLastRevokeReason: reason ?? null,
+          botGroupsReadFor: null
         } : {})
       }
     })
@@ -1774,7 +1782,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     // strictly preserve scopedData, offlineOutbox, composerDrafts, and readingPositions.
     set((st) => ({
       ...(st.getActiveScopeKey() === key
-        ? { wsStatus: 'disconnected' as const, activeBotRunsByConversationId: {} }
+        ? { wsStatus: 'disconnected' as const, botGroupsReadFor: null, activeBotRunsByConversationId: {} }
         : {}),
       profiles: st.profiles.map((p) => {
         if (p.hubId !== hubId) return p
@@ -1907,7 +1915,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     const scopeKey = st.getActiveScopeKey()
     if (!scopeKey) return
     wsReconnectAttempt = 0
-    set({ wsStatus: 'reconnecting' })
+    set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
     scheduleDebouncedWsReconnect(scopeKey, 120)
   }
 
@@ -1924,7 +1932,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const scopeKey = st.getActiveScopeKey()
       if (!scopeKey) return
       wsReconnectAttempt = 0
-      set({ wsStatus: 'reconnecting' })
+      set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
       scheduleDebouncedWsReconnect(scopeKey, 150)
     }
     window.addEventListener('online', tryHealthReconnect)
@@ -2955,8 +2963,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ? (ev.payload['avatar'] as { kind: string; value: string; color?: string })
           : undefined
       const payloadRole = typeof ev.payload['role'] === 'string' ? ev.payload['role'] : undefined
-      const payloadGroupId =
-        typeof ev.payload['groupId'] === 'string' ? ev.payload['groupId'] : undefined
+      const payloadGroupId = ev.payload['groupId']
       const payloadEnabled =
         typeof ev.payload['enabled'] === 'boolean' ? ev.payload['enabled'] : undefined
       const payloadOnlineStatus =
@@ -3005,7 +3012,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...(refreshAvailability ? { availability: undefined } : {}),
             ...(payloadAvatar !== undefined ? { avatar: payloadAvatar } : {}),
             ...(payloadRole !== undefined ? { role: payloadRole } : {}),
-            ...(payloadGroupId !== undefined ? { groupId: payloadGroupId } : {}),
+            ...(typeof payloadGroupId === 'string' || payloadGroupId === null
+              ? { groupId: payloadGroupId ?? undefined }
+              : {}),
             ...(payloadEnabled !== undefined ? { enabled: payloadEnabled } : {}),
             ...(payloadOnlineStatus !== undefined ? { onlineStatus: payloadOnlineStatus } : {}),
             ...(payloadAcceptsDelegation !== undefined
@@ -3483,6 +3492,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
     wsManualDisconnected: false,
     wsLastRevokeReason: null,
     syncing: false,
+    botGroupsReadFor: null,
     openingDirectDm: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
@@ -4152,7 +4162,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             return applied.profile
           }),
           pendingEndpointMigration: null,
-          ...(endpointChanged && isActive ? { wsStatus: 'disconnected' as const } : {})
+          ...(endpointChanged && isActive ? { wsStatus: 'disconnected' as const, botGroupsReadFor: null } : {})
         }))
 
         if (endpointChanged && isActive && activeAcct) {
@@ -4581,7 +4591,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
         }),
         pendingEndpointMigration: null,
-        ...(isActive ? { wsStatus: 'disconnected' as const } : {})
+        ...(isActive ? { wsStatus: 'disconnected' as const, botGroupsReadFor: null } : {})
       }))
 
       if (isActive && activeAcct) {
@@ -4735,7 +4745,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             st.pendingEndpointMigration?.existingProfileId === profileId
               ? null
               : st.pendingEndpointMigration,
-          ...(wasActive ? { wsStatus: 'disconnected' as const } : {})
+          ...(wasActive ? { wsStatus: 'disconnected' as const, botGroupsReadFor: null } : {})
         }
       })
       if (removingActive && getDesktopServerProfilesBridge()) {
@@ -5041,6 +5051,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             activeProfileId: profileId,
             activeAccountId: storedSession.accountId,
             wsLastRevokeReason: null,
+            botGroupsReadFor: null,
             scopedData: nextScoped
           }
         })
@@ -5243,6 +5254,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             activeProfileId: profileId,
             activeAccountId: storedSession.accountId,
             wsLastRevokeReason: null,
+            botGroupsReadFor: null,
             scopedData: nextScoped
           }
         })
@@ -5540,6 +5552,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         return {
           wsStatus: 'disconnected',
           wsLastRevokeReason: null,
+          botGroupsReadFor: null,
           activeBotRunsByConversationId: {},
           resolvedReferencesByScope: nextRefs,
           contextWindowsByScope: nextWindows,
@@ -5618,6 +5631,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeAccountId: resolvedAccountId,
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        botGroupsReadFor: null,
         activeBotRunsByConversationId: {},
         pendingSwitch: null
       }))
@@ -5655,6 +5669,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         activeAccountId: pending.targetAccountId,
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        botGroupsReadFor: null,
         activeBotRunsByConversationId: {},
         pendingSwitch: null
       }))
@@ -5680,6 +5695,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       updateAndPersist((st) => ({
         wsStatus: 'disconnected',
         wsManualDisconnected: true,
+        botGroupsReadFor: null,
         activeBotRunsByConversationId: {},
         profiles: st.profiles.map((p) =>
           p.id === profileId ? { ...p, connectionState: 'offline', lastError: '用户主动断开连接' } : p
@@ -5794,6 +5810,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           ? {
               wsStatus: 'disconnected' as const,
               wsManualDisconnected: false,
+              botGroupsReadFor: null,
               activeBotRunsByConversationId: {}
             }
           : {}),
@@ -5831,6 +5848,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       updateAndPersist((st) => ({
         wsStatus: 'disconnected',
         wsLastRevokeReason: null,
+        botGroupsReadFor: null,
         profiles: st.profiles.map((p) => {
           if (p.id !== profileId) return p
           const remaining = p.accounts.filter((a) => a.accountId !== accountId)
@@ -5884,6 +5902,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           wsStatus: 'revoked',
           wsManualDisconnected: false,
           wsLastRevokeReason: reason,
+          botGroupsReadFor: null,
           activeBotRunsByConversationId: {},
           resolvedReferencesByScope: Object.fromEntries(
             Object.entries(st.resolvedReferencesByScope).filter(([k]) => k !== key)
@@ -6102,23 +6121,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       }
     },
 
-    syncBotGroupsOrder: async (orders) => {
-      const profile = get().getActiveProfile()
-      const session = get().getActiveSession()
-      if (!profile?.hubId || !session) return false
-      try {
-        const res = await runAuthed((auth) => reorderHubBotGroups(auth, orders))
-        updateScopeData(profile.hubId, session.accountId, (prev) => ({
-          ...prev,
-          botGroups: res.groups ?? prev.botGroups
-        }))
-        return true
-      } catch {
-        return false
+    requestBotGroups: async (scopeKey, request, apply) => {
+      const result = await runAuthed((auth, profile, session) => {
+        if (get().getActiveScopeKey() !== scopeKey || !profile.hubId ||
+            makeHubScopeKey(profile.hubId, session.accountId) !== scopeKey) throw new Error('Scope changed')
+        return request(auth)
+      })
+      const scope = get().scopedData[scopeKey]
+      if (apply && scope && get().getActiveScopeKey() === scopeKey) {
+        // A directory read that started before this change would bring the old list back.
+        directoryEpoch++
+        updateScopeData(scope.hubId, scope.accountId, (prev) => ({ ...prev, ...apply(prev, result) }))
       }
+      return result
     },
 
-    syncActiveHub: async () => {
+    syncActiveHub: async (options) => {
       if (getDesktopServerProfilesBridge()) {
         await ensureDesktopVaultHydrated()
       }
@@ -6129,6 +6147,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
       const hubId = profile.hubId
       const accountId = session.accountId
 
+      let directorySynced = false
       const epoch = ++directoryEpoch
       set({ syncing: true })
       try {
@@ -6136,7 +6155,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           Boolean(profile.userAuthEnabled) || session.authMode === 'user_password' || session.authMode === 'oauth'
         const [
           previews,
-          bots,
+          { items: bots, groups: botGroups },
           nodes,
           policy,
           workspaceContacts,
@@ -6148,7 +6167,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
         ] = await runAuthed(async (auth) =>
           Promise.all([
             fetchConversationPreviews(auth),
-            fetchDirectoryBots(auth),
+            // Groups are read after the Bots, so a group that a Bot was just moved to is in the list.
+            fetchDirectoryBots(auth).then(async (items) => ({
+              items,
+              groups: profile.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)
+                ? await fetchHubBotGroups(auth).then((res) => res.groups).catch(() => undefined)
+                : undefined
+            })),
             fetchExecutionNodes(auth),
             fetchAccountPolicy(auth),
             fetchWorkspaceContacts(auth),
@@ -6207,6 +6232,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             ...prev,
             previews,
             bots: visible,
+            // A failed read keeps the last list for display, but says nothing about deleted groups.
+            ...(botGroups ? { botGroups } : {}),
             workspaceList,
             nodes: scopedNodes,
             connectors,
@@ -6233,6 +6260,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             lastSyncedAtMs: Date.now()
           })
         })
+        set({ botGroupsReadFor: botGroups ? activeScopeKeyForSync : null })
+        directorySynced = true
 
         if (authMe?.user) {
           updateAndPersist((st) => ({
@@ -6330,7 +6359,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           )
         }))
       } catch (err) {
-        if (err instanceof HubClientError && err.status !== 401 && !isRevokedAuthError(err)) {
+        if (!directorySynced && epoch === directoryEpoch) {
+          set({ botGroupsReadFor: null })
+        }
+        if (!options?.quiet && err instanceof HubClientError && err.status !== 401 && !isRevokedAuthError(err)) {
           pushNotice('error', err.friendlyMessage)
         }
       } finally {
@@ -6363,7 +6395,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           const selected = await waitForDesktopSelection({ hubId, accountId })
           if (generation !== wsGeneration || get().getActiveScopeKey() !== scopeKey) return
           if (!selected) {
-            set({ wsStatus: 'disconnected' })
+            set({ wsStatus: 'disconnected', botGroupsReadFor: null })
             return
           }
         }
@@ -6383,7 +6415,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           afterCursor,
           onReady: (frame) => {
             wsReconnectAttempt = 0
-            set({ wsStatus: 'connected', wsManualDisconnected: false })
+            // A read that started before the connection dropped may have finished since, or may still be running.
+            directoryEpoch++
+            set({ wsStatus: 'connected', wsManualDisconnected: false, botGroupsReadFor: null })
             if (get().getActiveScopeKey() === scopeKey) {
               const latestActiveConvId = get().scopedData[scopeKey]?.activeConversationId
               if (latestActiveConvId && latestActiveConvId !== targetConvId) {
@@ -6487,7 +6521,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
             if (generation !== wsGeneration || wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
               return
             }
-            set({ wsStatus: 'reconnecting' })
+            set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
             const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
             wsReconnectAttempt += 1
             scheduleDebouncedWsReconnect(scopeKey, delayMs)
@@ -6502,7 +6536,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           err.code === 'VAULT_SESSION_UNAVAILABLE' || isReauthRequiredError(err)
         )) {
           teardownActiveWs(true)
-          set({ wsStatus: 'disconnected' })
+          set({ wsStatus: 'disconnected', botGroupsReadFor: null })
           return
         }
         if (err instanceof HubClientError && isRevokedAuthError(err)) {
@@ -6510,7 +6544,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           return
         }
         if (err instanceof HubClientError && isNonDestructiveSecurityRejection(err)) {
-          set({ wsStatus: 'disconnected' })
+          set({ wsStatus: 'disconnected', botGroupsReadFor: null })
           return
         }
         const isRecoverable =
@@ -6522,7 +6556,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           err.status >= 500
 
         if (isRecoverable) {
-          set({ wsStatus: 'reconnecting' })
+          set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
           const delayMs = Math.min(15_000, 1000 * Math.pow(2, wsReconnectAttempt))
           wsReconnectAttempt += 1
           scheduleDebouncedWsReconnect(scopeKey, delayMs)
@@ -6537,7 +6571,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get) 
           }
           return
         }
-        set({ wsStatus: 'disconnected' })
+        set({ wsStatus: 'disconnected', botGroupsReadFor: null })
       }
     },
 

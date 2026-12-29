@@ -29,6 +29,8 @@ import {
 } from '@/lib/longMessageReading'
 import { clearVaultCredentials } from '@/lib/vaultClient'
 import { clearRoomPersistence, stopRoom, useRooms } from '@/rooms/roomStore'
+import { GroupDeleteConfirm } from '@/components/sidebar/GroupDeleteConfirm'
+import { addBotGroup, renameBotGroup, useBotGroupCounts, useBotGroups } from '@/services/botGroups'
 import { clearWorkspacePersistence, useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePrefsStore, type Locale, type ThemePref } from '@/store/prefsStore'
@@ -237,11 +239,11 @@ export function GeneralSettingsSection({
   const tr = useT()
   const { busy, setBusy, setError, setHint } = activity
   const setOnboardingOpen = useBotStore((s) => s.setOnboardingOpen)
-  const groups = useBotStore((s) => s.groups)
+  const groupsView = useBotGroups()
+  const { groups } = groupsView
+  const groupCounts = useBotGroupCounts(groupsView)
+  const [deletingGroupId, setDeletingGroupId] = useState<string | null>(null)
   const bots = useBotStore((s) => s.bots)
-  const addGroup = useBotStore((s) => s.addGroup)
-  const renameGroup = useBotStore((s) => s.renameGroup)
-  const removeGroup = useBotStore((s) => s.removeGroup)
 
   const theme = usePrefsStore((s) => s.theme)
   const setTheme = usePrefsStore((s) => s.setTheme)
@@ -324,7 +326,7 @@ export function GeneralSettingsSection({
       exportedAt: new Date().toISOString(),
       version: version || clientBuild.appVersion,
       sanitized: true,
-      groups,
+      groups: groups.map(({ id, name }) => ({ id, name })),
       bots: bots.map((b) => ({
         id: b.id,
         name: b.name,
@@ -705,7 +707,7 @@ export function GeneralSettingsSection({
       {/* Sidebar Section / Group Management */}
       <CollapsibleSection
         id="settings:sidebar-groups"
-        title={desktopCopy('会话分组管理（{0} · 仅本设备侧栏）', 'Session groups ({0} · this device)', [groups.length])}
+        title={desktopCopy('会话分组管理（{0}）', 'Session groups ({0})', [groups.length])}
         defaultOpen
       >
         <div className="flex items-center justify-end border-b border-line bg-sunken/40 px-4 py-2.5">
@@ -714,7 +716,7 @@ export function GeneralSettingsSection({
             onSubmit={(e) => {
               e.preventDefault()
               if (!newGroupName.trim()) return
-              addGroup(newGroupName.trim())
+              void addBotGroup(newGroupName.trim())
               setNewGroupName('')
             }}
           >
@@ -731,8 +733,15 @@ export function GeneralSettingsSection({
         </div>
         <ul className="divide-y divide-line">
           {groups.map((g) => {
-            const count = bots.filter((b) => b.groupId === g.id).length
+            const count = groupCounts.get(g.id) ?? 0
             const isEditing = editingGroupId === g.id
+            if (deletingGroupId === g.id && groups.length > 1) {
+              return (
+                <li key={g.id} className="px-4 py-2.5">
+                  <GroupDeleteConfirm view={groupsView} groupId={g.id} count={count} onDone={() => setDeletingGroupId(null)} />
+                </li>
+              )
+            }
             return (
               <li key={g.id} className="flex items-center justify-between px-4 py-2.5 text-[13px]">
                 <div className="flex items-center gap-2">
@@ -744,7 +753,8 @@ export function GeneralSettingsSection({
                       onCompositionStart={() => { composingGroupRename.current = true }}
                       onCompositionEnd={() => { composingGroupRename.current = false }}
                       onBlur={() => {
-                        if (!cancelGroupRename.current && editingGroupName.trim()) renameGroup(g.id, editingGroupName.trim())
+                        if (!cancelGroupRename.current && editingGroupName.trim() && editingGroupName.trim() !== g.name) void renameBotGroup(g.id, editingGroupName)
+                        cancelGroupRename.current = true
                         setEditingGroupId(null)
                       }}
                       onKeyDown={(e) => {
@@ -756,8 +766,7 @@ export function GeneralSettingsSection({
                           return
                         }
                         if (e.key === 'Enter') {
-                          if (editingGroupName.trim()) renameGroup(g.id, editingGroupName.trim())
-                          setEditingGroupId(null)
+                          e.currentTarget.blur()
                         }
                       }}
                       className="h-7 rounded border border-accent-600 bg-canvas px-2 text-[13px] text-ink outline-none"
@@ -786,8 +795,9 @@ export function GeneralSettingsSection({
                     <Button
                       size="sm"
                       variant="ghost"
-                      onClick={() => removeGroup(g.id)}
-                      title={tr('Delete group and move its bots to the default group')}
+                      onClick={() => setDeletingGroupId(g.id)}
+                      title={tr('Delete section')}
+                      aria-label={tr('Delete section')}
                     >
                       <Trash2 className="size-3.5 text-status-error" />
                     </Button>

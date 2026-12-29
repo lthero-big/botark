@@ -23,7 +23,7 @@ use crate::hub_state::connector_dedup::{
     ConnectorRunSlotKey, LeaderFlightGuard, SingleflightOutcome, ABORT_REASON_NONE,
     ABORT_REASON_REVOKED,
 };
-use crate::hub_state::{user_fields, CookieTransportSpec, HubEngine, WsOutgoingSignal};
+use crate::hub_state::{bot_groups, CookieTransportSpec, HubEngine, WsOutgoingSignal};
 use crate::models::{
     compute_effective_collab_idempotency_key, AuthorizedNodeWorkspace, BotRouteTuple,
     CollabMediaRefSummary, ConnectorAttachmentInput, ConnectorRunDedupState, DeviceGrantView,
@@ -4302,12 +4302,13 @@ async fn handle_workspace_contacts(
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "grants": grants })))
 }
 
-/// Only selects which Bot name a directory read returns. Never use it to permit a write.
-fn client_supports_user_fields(headers: &HeaderMap) -> bool {
-    user_fields::supports_user_fields(&parse_client_capabilities_header(header_str(
-        headers,
-        "x-hub-capabilities",
-    )))
+fn client_capabilities(headers: &HeaderMap) -> Vec<String> {
+    parse_client_capabilities_header(header_str(headers, "x-hub-capabilities"))
+}
+
+/// Whether a `groupId` in this request is a Hub group ID rather than an old client's local one.
+fn client_syncs_groups(headers: &HeaderMap) -> bool {
+    bot_groups::supports_group_sync(&client_capabilities(headers))
 }
 
 async fn handle_list_bots(
@@ -4324,7 +4325,7 @@ async fn handle_list_bots(
     );
     state
         .hub
-        .apply_directory_reader_names(&ctx, client_supports_user_fields(&headers), &mut bots);
+        .apply_directory_reader_view(&ctx, &client_capabilities(&headers), &mut bots);
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "bots": bots })))
 }
 
@@ -4342,7 +4343,7 @@ async fn handle_bots_availability(
     );
     state
         .hub
-        .apply_directory_reader_names(&ctx, client_supports_user_fields(&headers), &mut bots);
+        .apply_directory_reader_view(&ctx, &client_capabilities(&headers), &mut bots);
     let nodes = state.hub.list_execution_nodes(&ctx);
     let conns = state.hub.list_connectors(&ctx, true);
     let now = now_ms();
@@ -4436,7 +4437,7 @@ async fn handle_patch_bot_metadata(
         .unwrap_or(route_key);
     let (bot, cfg_seq) = state
         .hub
-        .update_bot_directory_metadata(&ctx, &decoded_key, &obj)?;
+        .update_bot_directory_metadata(&ctx, &decoded_key, &obj, client_syncs_groups(&headers))?;
     let name_protected = state.hub.is_bot_name_protected(&ctx, &decoded_key);
     Ok(json_ok(
         StatusCode::OK,
@@ -4524,19 +4525,28 @@ async fn handle_create_bot_group(
     )?;
     let obj = parse_json_object(body)?;
     let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
-    let group_id = obj.get("groupId").and_then(|v| v.as_str());
+    if obj.get("groupId").is_some_and(|v| !v.is_null()) {
+        return Err(HubError::invalid_input(
+            "groupId is assigned by the Hub and cannot be chosen",
+        ));
+    }
+    let creation_key = match obj.get("creationKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(key)) => Some(key.as_str()),
+        Some(_) => return Err(HubError::invalid_input("creationKey must be a string")),
+    };
     let sort_order = obj.get("sortOrder").and_then(|v| v.as_i64()).map(|n| n as i32);
     let bot_keys = obj.get("botRouteKeys").and_then(|v| v.as_array()).map(|a| {
         a.iter()
             .filter_map(|x| x.as_str().map(String::from))
             .collect()
     });
-    let (group, cfg_seq) = state
+    let (group, cfg_seq, created) = state
         .hub
-        .upsert_bot_group(&ctx, group_id, name, sort_order, bot_keys)?;
+        .create_bot_group(&ctx, name, sort_order, bot_keys, creation_key)?;
     Ok(json_ok(
-        StatusCode::CREATED,
-        json!({ "ok": true, "group": group, "configSeq": cfg_seq }),
+        if created { StatusCode::CREATED } else { StatusCode::OK },
+        json!({ "ok": true, "group": group, "created": created, "configSeq": cfg_seq }),
     ))
 }
 
@@ -4566,9 +4576,9 @@ async fn handle_patch_bot_group(
         .get("expectedConfigVersion")
         .or_else(|| obj.get("baseConfigVersion"))
         .and_then(|v| v.as_u64());
-    let (group, cfg_seq) = state.hub.upsert_bot_group_with_options(
+    let (group, cfg_seq) = state.hub.update_bot_group(
         &ctx,
-        Some(&group_id),
+        &group_id,
         name_opt,
         sort_order,
         bot_keys,
@@ -4630,10 +4640,16 @@ async fn handle_delete_bot_group(
         header_str(&headers, "x-hub-nonce"),
         header_str(&headers, "x-hub-client-seq"),
     )?;
-    let cfg_seq = state.hub.delete_bot_group(&ctx, &group_id)?;
+    let deletion = state.hub.delete_bot_group(&ctx, &group_id)?;
     Ok(json_ok(
         StatusCode::OK,
-        json!({ "ok": true, "deleted": true, "configSeq": cfg_seq }),
+        json!({
+            "ok": true,
+            "deleted": true,
+            "configSeq": deletion.config_seq,
+            "movedToGroupId": deletion.moved_to_group_id,
+            "movedBotRouteKeys": deletion.moved_route_keys
+        }),
     ))
 }
 
@@ -4699,6 +4715,7 @@ async fn handle_register_bot(
         obj.get("avatar"),
         role_patch,
         group_id_patch,
+        client_syncs_groups(&headers),
         expected_cv,
     )?;
     Ok(json_ok(
@@ -4727,7 +4744,7 @@ async fn handle_batch_register_bots(
         .and_then(|v| v.as_array())
         .ok_or_else(|| HubError::invalid_input("bots array is required"))?;
     let atomic = obj.get("atomic").and_then(|v| v.as_bool()).unwrap_or(true);
-    let resp = state.hub.batch_register_bots(&ctx, items, atomic)?;
+    let resp = state.hub.batch_register_bots(&ctx, items, atomic, client_syncs_groups(&headers))?;
     Ok(json_ok(StatusCode::CREATED, resp))
 }
 
