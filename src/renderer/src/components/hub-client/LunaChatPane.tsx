@@ -104,6 +104,7 @@ import { resolveDiscoverableFriends } from '@/lib/botFriendNetwork'
 import { cn } from '@/lib/cn'
 import { useDesktopLocale } from '@/lib/desktopCopy'
 import {
+  resolveDmPrimaryBotRoute,
   resolveLiveBotDisplayName,
   resolveLiveConversationTitle
 } from '@/lib/botDisplayName'
@@ -1557,8 +1558,13 @@ export function LunaChatPane({
   )
 
   const primaryBotParticipant = conversationBots[0]
-  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryBotParticipant?.route?.providerId)
-    ? primaryBotParticipant.route.providerId
+  const primaryDmRoute =
+    (activeConv?.kind ?? activePreview?.kind) === 'dm'
+      ? resolveDmPrimaryBotRoute(scoped, activePreview, activeConv)
+      : null
+  const primaryRoute = primaryBotParticipant?.route ?? primaryDmRoute
+  const primaryPlatformId: PlatformId = isKnownPlatformId(primaryRoute?.providerId)
+    ? primaryRoute.providerId
     : isKnownPlatformId(primaryBotParticipant?.platformId)
       ? primaryBotParticipant.platformId
       : 'grok'
@@ -1681,12 +1687,7 @@ export function LunaChatPane({
   const localAccounts = useBotStore((s) => s.accounts)
   const localMessagesMap = useBotStore((s) => s.messages)
   const [matchedLocalBotId, setMatchedLocalBotId] = useState<string | null>(null)
-  const earlyPrimaryDmRouteKey =
-    activeConv?.kind === 'dm' && activeConv.participants.find((p) => p.kind === 'bot')?.route
-      ? buildBotRouteKey(activeConv.participants.find((p) => p.kind === 'bot')!.route!)
-      : activeConv?.kind === 'dm' && activeConv.primaryBotRoute
-        ? buildBotRouteKey(activeConv.primaryBotRoute)
-        : undefined
+  const earlyPrimaryDmRouteKey = primaryDmRoute ? buildBotRouteKey(primaryDmRoute) : undefined
   useEffect(() => {
     if (!earlyPrimaryDmRouteKey || !profile?.hubId || !session?.accountId || !session?.deviceId) {
       setMatchedLocalBotId(null)
@@ -1728,8 +1729,8 @@ export function LunaChatPane({
   })
   const convKind = activeConv?.kind ?? activePreview?.kind ?? 'dm'
   const participantCount = activeConv?.participants.length ?? 0
-  const primaryDirBot = primaryBotParticipant?.route
-    ? scoped.bots.find((b) => buildBotRouteKey(b.route) === buildBotRouteKey(primaryBotParticipant.route!))
+  const primaryDirBot = primaryRoute
+    ? scoped.bots.find((b) => b.routeKey === buildBotRouteKey(primaryRoute) || buildBotRouteKey(b.route) === buildBotRouteKey(primaryRoute))
     : undefined
   const primaryAvailability =
     convKind === 'dm'
@@ -2668,8 +2669,8 @@ export function LunaChatPane({
             className="no-drag group press flex h-10 min-w-0 max-w-[min(100%,400px)] items-center gap-2 overflow-hidden rounded-full border-[0.5px] border-line-strong bg-main pr-3 pl-2 shadow-float hover:bg-surface"
           >
             {convKind === 'dm' ? (() => {
-              const headerSeed = primaryBotParticipant?.route
-                ? buildBotRouteKey(primaryBotParticipant.route)
+              const headerSeed = primaryRoute
+                ? buildBotRouteKey(primaryRoute)
                 : activeConvId
               const headerAppearance = getHubBotAppearance(hubScopeKey, headerSeed)
               return (
