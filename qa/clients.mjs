@@ -1,7 +1,8 @@
 /** RHEA-791 1c acceptance: drives real Chrome and the packaged Linux desktop client. QA branch only, never merged. */
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
@@ -80,14 +81,16 @@ export const demoWorkspace = {
 /** Runs the packaged client under its own D-Bus, keyring, X server and profile directory. Returns `{ page, stop }`. */
 export async function desktop({ app, dir, client, keyring, workspace = demoWorkspace, width = 1280, height = 800 }) {
   const home = resolve(dir)
-  mkdirSync(join(home, 'run'), { recursive: true, mode: 0o700 })
+  mkdirSync(home, { recursive: true })
+  // Unix socket paths are limited to 107 bytes, so the keyring's runtime directory cannot be inside a deep profile path.
+  const run = mkdtempSync(join(tmpdir(), 'qa-run-'))
   const server = createServer().listen(0, '127.0.0.1')
   await new Promise((r) => server.once('listening', r))
   const port = server.address().port
   await new Promise((r) => server.close(r))
   const root = resolve(keyring)
   const env = {
-    PATH: process.env.PATH, LANG: 'C.UTF-8', HOME: home, XDG_RUNTIME_DIR: join(home, 'run'), XDG_DATA_HOME: join(home, 'data'),
+    PATH: process.env.PATH, LANG: 'C.UTF-8', HOME: home, XDG_RUNTIME_DIR: run, XDG_DATA_HOME: join(home, 'data'),
     XDG_CONFIG_HOME: join(home, 'config'), XDG_CACHE_HOME: join(home, 'cache'), BOTARK_AUTO_UPDATE_ENABLED: '0',
     LD_LIBRARY_PATH: join(root, 'usr/lib/x86_64-linux-gnu'), QA_KEYRING: join(root, 'usr/bin/gnome-keyring-daemon'), QA_APP: resolve(app, 'botark')
   }
@@ -109,11 +112,16 @@ export async function desktop({ app, dir, client, keyring, workspace = demoWorks
     await page.reload()
     await page.waitForFunction(() => window.api?.serverProfiles && document.readyState === 'complete')
   }
-  /** Ends the process group started above, and nothing else. */
+  /** Quits like a user would, so local storage reaches the disk; then ends whatever is left of this process group. */
   const stop = async () => {
+    await cdp.newBrowserCDPSession().then((c) => c.send('Browser.close')).catch(() => undefined)
+    await until(() => child.exitCode !== null || child.signalCode !== null, 'desktop quit', 6000).catch(() => undefined)
     await cdp.close().catch(() => undefined)
-    try { process.kill(-child.pid, 'SIGTERM') } catch { return }
-    await until(() => child.exitCode !== null || child.signalCode !== null, 'desktop exit', 8000).catch(() => { try { process.kill(-child.pid, 'SIGKILL') } catch {} })
+    try {
+      process.kill(-child.pid, 'SIGTERM')
+      await until(() => child.exitCode !== null || child.signalCode !== null, 'desktop exit', 8000).catch(() => process.kill(-child.pid, 'SIGKILL'))
+    } catch { /* already gone */ }
+    rmSync(run, { recursive: true, force: true })
   }
   return { page, stop, pid: child.pid }
 }
