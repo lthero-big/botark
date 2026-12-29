@@ -97,6 +97,12 @@ internal data class DirectDmResult(
     val providerSessionId: String? = null
 )
 
+internal data class BotPinResult(
+    val conversationId: String?,
+    val pinned: Boolean,
+    val noOp: Boolean = false
+)
+
 internal data class RelayJobSnapshot(
     val jobId: String,
     val conversationId: String,
@@ -1066,6 +1072,32 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             ?: trimmedTitle?.let { truncateUtf8Bytes(it, 200) }?.ifBlank { null }
             ?: route.bot
         val updatedAtMs = (conversation["updatedAtMs"] as? JsonPrimitive)?.longOrNull ?: now()
+        applyCanonicalDmStateLocked(
+            route = route,
+            conversationId = conversationId,
+            pinned = pinned,
+            resolvedTitle = resolvedTitle,
+            updatedAtMs = updatedAtMs,
+            directDmCapability = directDmCap
+        )
+        return DirectDmResult(
+            conversationId = conversationId,
+            created = created,
+            deduplicated = deduplicated,
+            directDmCapability = directDmCap,
+            providerSessionId = providerSessionId
+        )
+    }
+
+    private fun applyCanonicalDmStateLocked(
+        route: BotRoute,
+        conversationId: String,
+        pinned: Boolean,
+        resolvedTitle: String,
+        updatedAtMs: Long,
+        directDmCapability: String? = null,
+        preserveExpiredPreviews: Boolean = false
+    ) {
         val existingPreview = state.previews.firstOrNull {
             it.jsonObject.string("conversationId") == conversationId
         }?.jsonObject
@@ -1077,33 +1109,156 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             put("kind", "dm")
             put("title", resolvedTitle)
             if (existingPreview == null || "unreadCount" !in existingPreview) put("unreadCount", 0)
-            put("pinned", pinned || (existingPreview?.get("pinned") as? JsonPrimitive)?.booleanOrNull == true)
+            // Exact overwrite from server-confirmed pinned boolean (never sticky OR).
+            put("pinned", pinned)
             put("primaryBotRoute", Json.encodeToJsonElement(route))
             if (existingPreview == null || "lastActivityAtMs" !in existingPreview) {
                 put("lastActivityAtMs", updatedAtMs)
             }
         }
-        val nextPreviews = if (existingPreview != null) {
+        val keepExpiredPreviews = preserveExpiredPreviews &&
+            existingPreview == null &&
+            state.previews.isEmpty() &&
+            state.botList?.chats?.keys?.any { it != route.key } == true
+        val nextPreviews = if (keepExpiredPreviews) {
+            state.previews
+        } else if (existingPreview != null) {
             JsonArray(state.previews.map { entry ->
                 if (entry.jsonObject.string("conversationId") == conversationId) dmPreview else entry
             })
         } else {
             JsonArray(state.previews + dmPreview)
         }
-        val nextBotList = state.botList?.upsertDirectChat(
+        val nextBotList = state.botList?.withChatPinned(
             route = route,
             conversationId = conversationId,
             pinned = pinned,
-            directDmCapability = directDmCap
+            directDmCapability = directDmCapability
         )
         save(state.copy(previews = nextPreviews, botList = nextBotList))
         notifyStateChanged()
-        return DirectDmResult(
+    }
+
+    /**
+     * Synchronizes a Bot's pin state with the Hub via its canonical private chat (PR #112 contract):
+     * - `pinned = false` without an existing canonical DM is a strict no-op (zero network calls).
+     * - `pinned = true` without a canonical DM first calls `POST /conversations/direct` omitting `title`
+     *   (so the DM keeps following the Bot's name) and then `POST /conversations/{id}/pin`.
+     * - Deliberately does NOT block `catalog_only_manual_bridge` Bots (e.g. Dot) and never navigates to chat.
+     * - Overwrites local `HubChat.pinned` and preview `pinned` with exact server-confirmed boolean.
+     */
+    @Synchronized fun setBotPinned(
+        route: BotRoute,
+        pinned: Boolean,
+        idempotencyKey: String? = null
+    ): BotPinResult {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
+        }
+        require(route.hub == profile.hubId)
+        requireSafeRouteSegment(route.hub)
+        requireSafeRouteSegment(route.provider)
+        requireSafeRouteSegment(route.account)
+        requireSafeRouteSegment(route.bot)
+
+        val knownBot = state.botList?.bots?.firstOrNull { it.route == route }
+        val existingChat = hubChats(state)[route.key]
+        if (existingChat == null && !pinned) {
+            return BotPinResult(conversationId = null, pinned = false, noOp = true)
+        }
+
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+
+        var directDmCap: String? = null
+        var fallbackTitle = knownBot?.name ?: route.bot
+        var fallbackUpdatedAtMs = now()
+        val createdDirect: Boolean
+        val conversationId: String
+
+        if (existingChat != null) {
+            require(existingChat.room.matches(SAFE_PATH_ID))
+            conversationId = existingChat.room
+            createdDirect = false
+        } else {
+            val directKey = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+            // Strictly omit `title` so the canonical DM continues following the Bot's name.
+            val directBody = buildJsonObject {
+                put("targetRouteKey", route.wireKey)
+                put("targetRoute", Json.encodeToJsonElement(route))
+            }
+            val directResponse = call("conversations/direct", token(), directBody, directKey)
+            directResponse.checkOwner(profile)
+            require(directResponse["ok"] == JsonPrimitive(true))
+            val conversation = (directResponse["conversation"] as? JsonObject)
+                ?: directResponse.getValue("data").jsonObject
+            conversation.checkOwner(profile)
+            val resolvedId = conversation.id("conversationId")
+            require(resolvedId.matches(SAFE_PATH_ID))
+            require(conversation.string("kind") == "dm")
+            (conversation["primaryBotRoute"] as? JsonObject)?.let { primary ->
+                require(primary.botRoute() == route)
+            }
+            directDmCap = directResponse.string("directDmCapability")?.trim()?.takeIf { it.isNotEmpty() }
+            fallbackTitle = conversation.string("title")?.trim()?.take(1024)?.ifBlank { null }
+                ?: knownBot?.name
+                ?: route.bot
+            fallbackUpdatedAtMs = (conversation["updatedAtMs"] as? JsonPrimitive)?.longOrNull ?: now()
+            val directPinned = (conversation["pinned"] as? JsonPrimitive)?.booleanOrNull == true
+            // Record the canonical DM with its actual server pinned state before calling /pin,
+            // so a subsequent /pin failure never leaves a faked pinned=true state.
+            applyCanonicalDmStateLocked(
+                route = route,
+                conversationId = resolvedId,
+                pinned = directPinned,
+                resolvedTitle = fallbackTitle,
+                updatedAtMs = fallbackUpdatedAtMs,
+                directDmCapability = directDmCap,
+                preserveExpiredPreviews = true
+            )
+            conversationId = resolvedId
+            createdDirect = true
+        }
+
+        val pinKey = if (createdDirect) {
+            UUID.randomUUID().toString()
+        } else {
+            idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        }
+        val pinBody = buildJsonObject { put("pinned", pinned) }
+        val pinResponse = call("conversations/$conversationId/pin", token(), pinBody, pinKey)
+        pinResponse.checkOwner(profile)
+        require(pinResponse["ok"] == JsonPrimitive(true))
+        val returnedConversation = pinResponse["conversation"] as? JsonObject
+        if (returnedConversation != null) {
+            returnedConversation.checkOwner(profile, conversationId)
+            (returnedConversation["primaryBotRoute"] as? JsonObject)?.let { primary ->
+                require(primary.botRoute() == route)
+            }
+        }
+        val confirmedPinned = (returnedConversation?.get("pinned") as? JsonPrimitive)?.booleanOrNull ?: pinned
+        val resolvedTitle = returnedConversation?.string("title")?.trim()?.take(1024)?.ifBlank { null }
+            ?: state.previews.firstOrNull { it.jsonObject.string("conversationId") == conversationId }
+                ?.jsonObject?.string("title")?.takeIf { it.isNotBlank() }
+            ?: fallbackTitle
+        val updatedAtMs = (returnedConversation?.get("updatedAtMs") as? JsonPrimitive)?.longOrNull
+            ?: fallbackUpdatedAtMs
+
+        applyCanonicalDmStateLocked(
+            route = route,
             conversationId = conversationId,
-            created = created,
-            deduplicated = deduplicated,
+            pinned = confirmedPinned,
+            resolvedTitle = resolvedTitle,
+            updatedAtMs = updatedAtMs,
             directDmCapability = directDmCap,
-            providerSessionId = providerSessionId
+            preserveExpiredPreviews = true
+        )
+        return BotPinResult(
+            conversationId = conversationId,
+            pinned = confirmedPinned,
+            noOp = false
         )
     }
 

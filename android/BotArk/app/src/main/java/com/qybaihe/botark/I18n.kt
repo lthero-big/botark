@@ -437,6 +437,18 @@ object UiText {
         "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。" to "このローカル Bot には隔離リモートチャネルがありません。デスクトップ版または公式 Web でご利用ください。",
         "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。" to "他アカウントからのアクセスが拒否されました：この Bot は所有アカウント本人のみ利用できます。",
         "重命名分组" to "グループ名を変更",
+        // Android M3 (Bot pin bidirectional sync)
+        "取消置顶" to "ピン留め解除",
+        "已置顶" to "ピン留めしました",
+        "已取消置顶" to "ピン留めを解除しました",
+        "更多操作" to "その他の操作",
+        "未同步：请检查连接后重试。" to "未同期：接続を確認してから再試行してください。",
+        "未同步：安全连接失败，请核对服务器地址与证书。" to "未同期：安全な接続に失敗しました。サーバーアドレスと証明書を確認してください。",
+        "未同步：权限不足，请核对账号与写入权限。" to "未同期：権限が不足しています。アカウントと書き込み権限を確認してください。",
+        "未同步：未找到目标 Bot 或会话，请刷新列表后重试。" to "未同期：対象の Bot または会話が見つかりません。一覧を更新してから再試行してください。",
+        "未同步：该 Bot 已禁用或授权已撤销。" to "未同期：この Bot は無効化または認可が取り消されています。",
+        "未同步：置顶未能生效，请稍后重试。" to "未同期：ピン留めを反映できませんでした。しばらくしてから再試行してください。",
+        "未同步：取消置顶未能生效，请稍后重试。" to "未同期：ピン留め解除を反映できませんでした。しばらくしてから再試行してください。",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -926,6 +938,18 @@ object UiText {
         "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。" to "이 로컬 Bot에는 격리된 원격 경로가 없습니다. 데스크톱 앱이나 공식 웹에서 사용해 주세요.",
         "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。" to "다른 계정 접근이 거부되었습니다: 이 Bot은 소유 계정 본인만 사용할 수 있습니다.",
         "重命名分组" to "그룹 이름 변경",
+        // Android M3 (Bot pin bidirectional sync)
+        "取消置顶" to "고정 해제",
+        "已置顶" to "고정했습니다",
+        "已取消置顶" to "고정을 해제했습니다",
+        "更多操作" to "더 많은 작업",
+        "未同步：请检查连接后重试。" to "동기화되지 않음: 연결을 확인한 후 다시 시도해 주세요.",
+        "未同步：安全连接失败，请核对服务器地址与证书。" to "동기화되지 않음: 보안 연결에 실패했습니다. 서버 주소와 인증서를 확인해 주세요.",
+        "未同步：权限不足，请核对账号与写入权限。" to "동기화되지 않음: 권한이 부족합니다. 계정과 쓰기 권한을 확인해 주세요.",
+        "未同步：未找到目标 Bot 或会话，请刷新列表后重试。" to "동기화되지 않음: 대상 Bot 또는 대화를 찾을 수 없습니다. 목록을 새로 고친 후 다시 시도해 주세요.",
+        "未同步：该 Bot 已禁用或授权已撤销。" to "동기화되지 않음: 이 Bot이 비활성화되었거나 승인이 철회되었습니다.",
+        "未同步：置顶未能生效，请稍后重试。" to "동기화되지 않음: 고정을 적용하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+        "未同步：取消置顶未能生效，请稍后重试。" to "동기화되지 않음: 고정 해제를 적용하지 못했습니다. 잠시 후 다시 시도해 주세요.",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1412,6 +1436,18 @@ object UiText {
         "该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。" to "This local bot has no isolated remote channel. Use it on your desktop or the official web app.",
         "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。" to "Cross-account access denied: this bot is private to its owner account.",
         "重命名分组" to "Rename group",
+        // Android M3 (Bot pin bidirectional sync)
+        "取消置顶" to "Unpin",
+        "已置顶" to "Pinned",
+        "已取消置顶" to "Unpinned",
+        "更多操作" to "More actions",
+        "未同步：请检查连接后重试。" to "Not synced: check your connection and try again.",
+        "未同步：安全连接失败，请核对服务器地址与证书。" to "Not synced: secure connection failed. Check the server address and certificate.",
+        "未同步：权限不足，请核对账号与写入权限。" to "Not synced: insufficient permissions. Check your account and write access.",
+        "未同步：未找到目标 Bot 或会话，请刷新列表后重试。" to "Not synced: target bot or chat was not found. Refresh the list and try again.",
+        "未同步：该 Bot 已禁用或授权已撤销。" to "Not synced: this bot is disabled or its authorization was revoked.",
+        "未同步：置顶未能生效，请稍后重试。" to "Not synced: couldn't pin right now. Try again later.",
+        "未同步：取消置顶未能生效，请稍后重试。" to "Not synced: couldn't unpin right now. Try again later.",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(

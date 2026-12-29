@@ -15,6 +15,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -339,10 +341,12 @@ internal fun HubHomeList(
     var platform by remember { mutableStateOf<PlatformId?>(null) }
     var askingKey by remember { mutableStateOf<String?>(null) }
     var openingKey by remember { mutableStateOf<String?>(null) }
+    var pinningKey by remember { mutableStateOf<String?>(null) }
     var manualBridgeBot by remember { mutableStateOf<HubBot?>(null) }
     var detailBotKey by remember { mutableStateOf<String?>(null) }
     var showGroupManager by remember { mutableStateOf(false) }
     var sheetProfileKey by remember { mutableStateOf<String?>(null) }
+    val latestHubProfileKey by rememberUpdatedState(hub.hub?.profile?.key)
     val all = home.all
     val overview = remember(hub.hub, state.snapshot.bots, state.snapshot.accounts) {
         computeUnifiedBotOverview(hub.hub, state.snapshot.bots) { bot -> state.status(bot).isLive }
@@ -365,6 +369,7 @@ internal fun HubHomeList(
             detailBotKey = null
             showGroupManager = false
             askingKey = null
+            pinningKey = null
             manualBridgeBot = null
             sheetProfileKey = null
         } else if (showGroupManager && !shouldKeepWriteSheetOpen(currentHub, sheetProfileKey)) {
@@ -395,10 +400,41 @@ internal fun HubHomeList(
         if (platform != null && activePlatform == null) platform = null
     }
     val askingBot = askingKey?.let { key ->
-        all.firstOrNull { it.key == key && it.local != null && (it.chat != null || it.hub?.canOpenDirectDm() == true) }
+        all.firstOrNull {
+            it.key == key &&
+                it.local != null &&
+                it.hub?.directDmStatus() != DirectDmStatus.MANUAL_BRIDGE &&
+                (it.chat != null || it.hub?.canOpenDirectDm() == true)
+        }
     }
     LaunchedEffect(askingKey, askingBot) {
         if (askingKey != null && askingBot == null) askingKey = null
+    }
+    fun toggleBotPin(row: HomeBot) {
+        val hubBot = row.hub ?: return
+        val activeHub = hub.hub ?: return
+        val actions = managementActions ?: return
+        if (!canPinHubBot(activeHub, hubBot) || pinningKey != null) return
+        val targetPinned = row.chat?.pinned != true
+        val requestProfileKey = activeHub.profile.key
+        pinningKey = row.key
+        scope.launch {
+            try {
+                val result = actions.onSetBotPinned(hubBot.route, targetPinned)
+                if (latestHubProfileKey == requestProfileKey) {
+                    onDirectDmNotice(if (result.pinned) tr("已置顶") else tr("已取消置顶"))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (latestHubProfileKey == requestProfileKey) {
+                    if (e is Revoked || e is MustChangePassword || e is Unauthorized) onHubInvalidated()
+                    onDirectDmNotice(describeBotPinFailure(e, targetPinned))
+                }
+            } finally {
+                if (pinningKey == row.key) pinningKey = null
+            }
+        }
     }
     fun launchDirectDm(row: HomeBot) {
         val hubBot = row.hub ?: return
@@ -550,7 +586,7 @@ internal fun HubHomeList(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        if (openingKey != null) item(key = "opening_dm") {
+        if (openingKey != null || pinningKey != null) item(key = "opening_dm") {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp))
         }
         if (state.liveRuns.isNotEmpty()) item(key = "live_runs") {
@@ -609,10 +645,15 @@ internal fun HubHomeList(
                     SectionTitle(section.name, Modifier.padding(horizontal = 2.dp))
                     Column(Modifier.card(18.dp)) {
                         section.bots.forEachIndexed { index, bot ->
+                            val hubBot = bot.hub
+                            val canTogglePin = hubBot != null && canPinHubBot(hub.hub, hubBot) && managementActions != null
                             BotRow(
                                 row = homeRow(bot, all, hub, state, opening = openingKey == bot.key),
                                 onClick = { open(bot) },
-                                onOpenDetail = bot.hub?.let { { openDetailSheet(bot) } }
+                                onOpenDetail = hubBot?.let { { openDetailSheet(bot) } },
+                                isPinned = bot.chat?.pinned == true,
+                                pinBusy = pinningKey != null,
+                                onTogglePin = if (canTogglePin) { { toggleBotPin(bot) } } else null
                             )
                             if (index < section.bots.lastIndex) HorizontalDivider(
                                 thickness = 0.6.dp,
@@ -671,8 +712,16 @@ private fun PinnedCard(row: HomeRow, onClick: () -> Unit, onLongClick: (() -> Un
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BotRow(row: HomeRow, onClick: () -> Unit, onOpenDetail: (() -> Unit)? = null) {
+private fun BotRow(
+    row: HomeRow,
+    onClick: () -> Unit,
+    onOpenDetail: (() -> Unit)? = null,
+    isPinned: Boolean = false,
+    pinBusy: Boolean = false,
+    onTogglePin: (() -> Unit)? = null
+) {
     val palette = ArkColors.current
+    var menuExpanded by remember { mutableStateOf(false) }
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
@@ -704,19 +753,45 @@ private fun BotRow(row: HomeRow, onClick: () -> Unit, onOpenDetail: (() -> Unit)
             }
         }
         if (onOpenDetail != null) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onOpenDetail)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.MoreHoriz,
-                    contentDescription = tr("Bot 详情"),
-                    tint = palette.textTertiary,
-                    modifier = Modifier.size(20.dp)
-                )
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            if (onTogglePin != null) menuExpanded = true else onOpenDetail()
+                        }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MoreHoriz,
+                        contentDescription = if (onTogglePin != null) tr("更多操作") else tr("Bot 详情"),
+                        tint = palette.textTertiary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                if (onTogglePin != null) {
+                    DropdownMenu(
+                        expanded = menuExpanded,
+                        onDismissRequest = { menuExpanded = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(if (isPinned) tr("取消置顶") else tr("置顶")) },
+                            enabled = !pinBusy,
+                            onClick = {
+                                menuExpanded = false
+                                onTogglePin()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(tr("Bot 详情")) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenDetail()
+                            }
+                        )
+                    }
+                }
             }
         }
     }

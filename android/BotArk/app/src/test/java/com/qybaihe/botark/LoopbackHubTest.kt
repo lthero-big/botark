@@ -672,4 +672,74 @@ class LoopbackHubTest {
             assertEquals(tr("该分组已被删除，请刷新分组列表。"), describeHubFailure(tombstone))
         }
     }
+
+    @Test fun botPinBidirectionalSyncManualBridgeDotAndCrossAccountIsolation() = withServers { cmd ->
+        events.clear()
+        val url = cmd("start a")
+        val owner = pair(cmd, url, "a", "work")
+        val stranger = pair(cmd, url, "a", "other")
+
+        val grokRoute = BotRoute("a", "grok", "work", "grok-pin")
+        val dotRoute = BotRoute("a", "dot", "work", "dot-pin")
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", grokRoute.provider)
+            put("botId", grokRoute.bot)
+            put("displayName", "Grok Pin")
+            put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1")
+        })
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", dotRoute.provider)
+            put("botId", dotRoute.bot)
+            put("displayName", "Dot Pin")
+            put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1")
+        })
+        owner.refreshBots()
+        stranger.refreshBots()
+
+        owner.listen(null, events::offer).use {
+            await(StreamSignal.PONG)
+
+            // 1. Unpin without canonical DM is a strict no-op (creates zero DM on wire).
+            val noOp = owner.setBotPinned(grokRoute, false)
+            assertTrue(noOp.noOp)
+            assertNull(noOp.conversationId)
+            assertTrue(owner.state.botList!!.chats.isEmpty())
+
+            // 2. Pin Grok without DM creates canonical DM (without title) and pins via /pin, emitting CONFIG_CHANGED.
+            val grokPin = owner.setBotPinned(grokRoute, true)
+            assertFalse(grokPin.noOp)
+            assertTrue(grokPin.pinned)
+            assertNotNull(grokPin.conversationId)
+            await(StreamSignal.CONFIG_CHANGED)
+            assertEquals(listOf("Grok Pin"), hubHome(owner.state, emptyList())!!.pinned.map { it.hub!!.name })
+
+            // 3. Pin Dot (catalog_only_manual_bridge) succeeds without DirectDmUnsupported and keeps MANUAL_BRIDGE target.
+            val dotPin = owner.setBotPinned(dotRoute, true)
+            assertTrue(dotPin.pinned)
+            assertNotNull(dotPin.conversationId)
+            await(StreamSignal.CONFIG_CHANGED)
+            val homeAfterDotPin = hubHome(owner.state, emptyList())!!
+            assertEquals(setOf("Grok Pin", "Dot Pin"), homeAfterDotPin.pinned.map { it.hub!!.name }.toSet())
+            val dotRow = homeAfterDotPin.pinned.single { it.hub!!.route == dotRoute }
+            assertEquals(DirectDmStatus.MANUAL_BRIDGE, dotRow.hub!!.directDmStatus())
+            assertEquals(HomeTarget.MANUAL_BRIDGE, dotRow.target(canSend = false))
+
+            // 4. Unpin Grok flips pinned true -> false across both local cache and server refresh.
+            val grokUnpin = owner.setBotPinned(grokRoute, false)
+            assertFalse(grokUnpin.pinned)
+            await(StreamSignal.CONFIG_CHANGED)
+            owner.refreshBots()
+            val afterUnpin = hubHome(owner.state, emptyList())!!
+            assertEquals(listOf("Dot Pin"), afterUnpin.pinned.map { it.hub!!.name })
+            assertEquals(listOf("Grok Pin"), afterUnpin.groups.flatMap { it.bots }.map { it.hub!!.name })
+
+            // 5. Cross-account isolation: stranger cannot pin owner's isolated Bot and sees zero pinned Bots.
+            val crossErr = assertThrows(HubRejected::class.java) { stranger.setBotPinned(grokRoute, true) }
+            assertEquals(403, crossErr.status)
+            assertEquals("ISOLATED_ACCOUNT_DENIED", crossErr.errorCode)
+            assertTrue(hubHome(stranger.state, emptyList())!!.pinned.isEmpty())
+        }
+    }
 }

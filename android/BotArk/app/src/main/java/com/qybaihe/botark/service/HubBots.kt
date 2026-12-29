@@ -135,12 +135,24 @@ internal enum class DirectDmStatus {
             if (bot.route == route) bot.copy(directDmCapability = normalizedCap) else bot
         }
         if (updatedBots.none { it.route.key == route.key }) return copy(bots = updatedBots)
-        val existingPinned = chats[route.key]?.pinned == true
         return copy(
             bots = updatedBots,
-            chats = chats + (route.key to HubChat(conversationId, pinned || existingPinned))
+            chats = chats + (route.key to HubChat(conversationId, pinned))
         )
     }
+
+    /** Exact overwrite of a Bot's canonical DM pin state from server-confirmed truth (no sticky OR). */
+    fun withChatPinned(
+        route: BotRoute,
+        conversationId: String,
+        pinned: Boolean,
+        directDmCapability: String? = null
+    ): HubBotList = upsertDirectChat(
+        route = route,
+        conversationId = conversationId,
+        pinned = pinned,
+        directDmCapability = directDmCapability
+    )
 
     fun withBotUpdated(
         route: BotRoute,
@@ -321,14 +333,18 @@ internal data class HubHome(
 
 internal val SyncedBot.isPhoneOnly get() = isStandaloneWeb || id.startsWith("bot_and_")
 
+/** Resolves current Bot DM chats, preferring live previews when present (they refresh more often than Bots). */
+internal fun hubChats(hub: HubState): Map<String, HubChat> =
+    if (hub.previews.isEmpty()) hub.botList?.chats.orEmpty()
+    else readChats(hub.profile, hub.previews)
+
 /**
  * Names, groups and pins come from the Hub. A desktop Bot joins its Hub row only when the ID it would
  * have registered matches exactly one row; names are never compared. Null until the list was read once.
  */
 internal fun hubHome(hub: HubState, local: List<SyncedBot>): HubHome? {
     val list = hub.botList ?: return null
-    // Previews are refreshed more often than the Bots, so prefer their pins while they are there.
-    val chats = if (hub.previews.isEmpty()) list.chats else readChats(hub.profile, hub.previews)
+    val chats = hubChats(hub)
     val (phone, desktop) = local.partition { it.isPhoneOnly }
     val nodes = list.bots.filter { it.route.account == hub.profile.accountId }.mapNotNull { it.nodeId }.distinct()
     val byRoute = list.bots.associateBy { it.route }
@@ -358,6 +374,10 @@ internal enum class HomeTarget { LOCAL, HUB, OPEN_DM, MANUAL_BRIDGE, ASK, NONE }
 /** Keeps the desktop chat, with everything it can do, whenever it can still send. */
 internal fun HomeBot.target(canSend: Boolean): HomeTarget = when {
     local != null && canSend -> HomeTarget.LOCAL
+    // Catalog-only / manual-bridge Bots (e.g. Dot) may carry a canonical DM solely for Hub pin sync;
+    // never route them to Hub direct chat or offer Hub DM in the offline-desktop prompt.
+    hub?.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
+        if (local != null) HomeTarget.LOCAL else HomeTarget.MANUAL_BRIDGE
     local != null && (chat != null || hub?.canOpenDirectDm() == true) -> HomeTarget.ASK
     local != null -> HomeTarget.LOCAL
     chat != null -> HomeTarget.HUB
@@ -430,6 +450,11 @@ internal fun computeUnifiedBotOverview(
 
 internal fun canEditHubBot(state: HubState?, bot: HubBot): Boolean =
     canManageHubGroups(state) && bot.route.account == state!!.profile.accountId && bot.route.hub == state.profile.hubId
+
+internal fun canPinHubBot(state: HubState?, bot: HubBot): Boolean =
+    canManageHubGroups(state) &&
+        bot.route.hub == state!!.profile.hubId &&
+        (bot.route.account == state.profile.accountId || bot.route.key in hubChats(state))
 
 internal fun canManageHubGroups(state: HubState?): Boolean =
     state != null &&
