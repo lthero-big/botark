@@ -759,8 +759,43 @@ describe('edits made offline before the account changes', () => {
     expect([groupOf('a'), hub.groupOf(keys.a!)]).toEqual(['Work', 'Work'])
     expect(getBotGroupLinks(SCOPE).lost).toEqual(edits)
     expect(describeGroupEdits(edits)).toBe('移动「a」、分组改名「Third」')
-    dismissLostGroupEdits(SCOPE)
+    dismissLostGroupEdits()
     expect(getBotGroupLinks(SCOPE)).not.toHaveProperty('lost')
+  })
+
+  it('are recorded at the switch itself, and edits made offline on the new account reach neither', async () => {
+    await editOffline()
+    hubB.group('Theirs')
+    for (const id of ['a', 'b', 'c']) hubB.move(keysB[id]!, hubB.groups[0]!.groupId)
+    use('b')
+    // B is still offline and was never synced.
+    expect(getBotGroupLinks(SCOPE).lost).toEqual(edits)
+    useBotStore.getState().moveBotToGroup('b', 'l-Third')
+    await renameBotGroup('l-Work', 'Made on B')
+    use('a')
+    useHubConnectionStore.setState({ wsStatus: 'connected' })
+    await pass()
+    expect(hub.writes).toEqual([])
+    expect([groupOf('a'), groupOf('b')]).toEqual(['Work', 'Home'])
+    expect(localNames()).toEqual(['Work', 'Home', 'Third'])
+    // The other order: B connects first. Its own groups apply.
+    use('b')
+    await pass()
+    expect(hubB.groupOf(keysB.b!)).toBe('Theirs')
+    expect(groupOf('b')).toBe('Theirs')
+    expect(hub.writes).toEqual([])
+  })
+
+  it('leave the old account even when the new one does not sync', async () => {
+    await editOffline()
+    useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB_B, 'acct-b', false)
+    use('b')
+    useBotStore.getState().moveBotToGroup('b', 'l-Third')
+    use('a')
+    useHubConnectionStore.setState({ wsStatus: 'connected' })
+    await pass()
+    expect(hub.writes).toEqual([])
+    expect(groupOf('b')).toBe('Home')
   })
 
   it('are still listed after signing out and in again', async () => {

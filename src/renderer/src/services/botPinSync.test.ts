@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { stage4aLocalStorage } from '@/components/chat/_stage4aTestDom'
-import { getBotPins } from '@/lib/botPins'
+import { getBotPins, setPendingPin } from '@/lib/botPins'
 import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
 import { useBotStore } from '@/store/botStore'
 import { createEmptyScopedHubData, makeHubScopeKey, useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -235,6 +235,12 @@ describe('changes', () => {
     expect(hub.writes).toEqual(['direct'])
     expect(pinned()).toBe(false)
     expect(hub.pins()).toEqual(['c2', 'room'])
+    await pass()
+    expect(hub.writes).toEqual(['direct'])
+    hub.chats[0]!.pinned = true
+    hub.chats[1]!.pinned = false
+    await pass()
+    expect([pinned(), hub.writes]).toEqual([true, ['direct']])
   })
 
   it('on the web, a Bot without a chat is pinned through a new chat, and a failure is said', async () => {
@@ -252,7 +258,100 @@ describe('changes', () => {
   })
 })
 
+describe('a record that differs from the Bot', () => {
+  const syncSetting = (on: boolean) => useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB, ACCOUNT, on)
+
+  it.each([true, false])('wins once after a crash before the Bot was saved (pin: %s)', async (wanted) => {
+    await setup({ pinned: !wanted })
+    hub.chat(undefined, !wanted)
+    await pass()
+    hub.writes = []
+    setPendingPin(SCOPE, route, { botId: 'local-a', pinned: wanted })
+    await pass()
+    expect([pinned(), hub.pins().length, getBotPins(SCOPE).pending]).toEqual([wanted, wanted ? 1 : 0, {}])
+    expect(hub.writes).toEqual(['direct', wanted ? 'c1 pin' : 'c1 unpin'])
+  })
+
+  it('wins once when the Bot was unpinned while sync was off', async () => {
+    await setup()
+    hub.chat()
+    await pass()
+    online(false)
+    await setBotPin('local-a', true)
+    syncSetting(false)
+    await setBotPin('local-a', false)
+    syncSetting(true)
+    online(true)
+    await pass()
+    expect([pinned(), hub.pins(), getBotPins(SCOPE).pending]).toEqual([true, ['c1'], {}])
+  })
+
+  it('does not undo a click that is not recorded yet', async () => {
+    await setup()
+    hub.chat()
+    await pass()
+    online(false)
+    await setBotPin('local-a', true)
+    online(true)
+    await read()
+    await syncBotGroups(DEVICE)
+    await Promise.all([syncBotPins(DEVICE), setBotPin('local-a', false)])
+    await pass()
+    expect([pinned(), hub.pins(), getBotPins(SCOPE).pending]).toEqual([false, [], {}])
+  })
+})
+
+describe('a pin made only for this Mac', () => {
+  it('stays after sync is turned on again, though the Bot was matched before', async () => {
+    await setup()
+    hub.chat()
+    await pass()
+    const sync = useAccountSyncSettingsStore.getState()
+    sync.setCrossDeviceSyncEnabled(HUB, ACCOUNT, false)
+    await setBotPin('local-a', true)
+    sync.setCrossDeviceSyncEnabled(HUB, ACCOUNT, true)
+    await pass()
+    await pass()
+    expect([pinned(), bot().pinOnAccount, hub.writes]).toEqual([true, undefined, []])
+    // Sharing it, or a pin made elsewhere, turns it into a pin of the account.
+    hub.chats[0]!.pinned = true
+    await pass()
+    expect(bot().pinOnAccount).toBe(true)
+    hub.chats[0]!.pinned = false
+    await pass()
+    expect(pinned()).toBe(false)
+  })
+
+  it.each(['chat', 'no chat'])('stays when made offline under an account that was never loaded (%s on A)', async (onA) => {
+    await setup()
+    if (onA === 'chat') hub.chat()
+    await pass()
+    online(false)
+    use('b')
+    await setBotPin('local-a', true)
+    expect(bot().pinOnAccount).toBeUndefined()
+    use('a')
+    online(true)
+    await pass()
+    expect([pinned(), bot().pinOnAccount, hub.writes]).toEqual([true, undefined, []])
+  })
+})
+
 describe('accounts', () => {
+  it('an unsent change is dropped at the switch itself, even if the other account never connects', async () => {
+    await setup()
+    hub.chat()
+    await pass()
+    online(false)
+    await setBotPin('local-a', true)
+    use('b')
+    expect(getBotPins(SCOPE)).toMatchObject({ pending: {}, lost: [{ botId: 'local-a', pinned: true }] })
+    use('a')
+    online(true)
+    await pass()
+    expect([pinned(), hub.writes]).toEqual([false, []])
+  })
+
   it.each(['chat', 'no chat'])('a pin of one account never reaches another, in both directions (%s on B)', async (onB) => {
     await setup({ pinned: true })
     hub.chat()

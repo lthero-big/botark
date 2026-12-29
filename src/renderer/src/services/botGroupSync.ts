@@ -229,6 +229,28 @@ export function describeGroupEdits({ movedBots, renamedGroups, reordered }: Grou
   return [moved && `移动${moved}`, renamedGroups.length > 0 && `分组改名${renamed}`, reordered && '分组排序'].filter(Boolean).join('、')
 }
 
+/** Text for a notice that waits until the account is synced; earlier, the notice of the switch would replace it. */
+let lostNotice = ''
+
+/**
+ * Another account's names, order, Bot group assignments and unsent pins must not look like edits made for this one, nor may
+ * edits made here be compared with them later. So they go as soon as the account changes, even while offline.
+ */
+function leaveOtherAccounts(scopeKey: string) {
+  const lost = forgetAgreedGroupValues((key) => key !== scopeKey)
+  forgetAgreedBotGroups((key) => key !== scopeKey)
+  const pins = forgetPendingPins((key) => key !== scopeKey)
+  if (lost || pins.length) lostNotice = [lost && describeGroupEdits(lost), describePinEdits(pins)].filter(Boolean).join('、')
+}
+
+let lastScopeKey: string | null = null
+useHubConnectionStore.subscribe((state) => {
+  const scopeKey = state.getActiveScopeKey()
+  if (!scopeKey || scopeKey === lastScopeKey) return
+  lastScopeKey = scopeKey
+  leaveOtherAccounts(scopeKey)
+})
+
 let running = false
 let again = false
 
@@ -243,12 +265,9 @@ export async function syncBotGroups(deviceId: string): Promise<void> {
   running = true
   const { scopeKey } = target
   try {
-    // Another account's names, order and Bot group assignments must not look like edits made for this one.
-    const lost = forgetAgreedGroupValues((key) => key !== scopeKey)
-    forgetAgreedBotGroups((key) => key !== scopeKey)
-    const lostPins = describePinEdits(forgetPendingPins((key) => key !== scopeKey))
-    const text = [lost && describeGroupEdits(lost), lostPins].filter(Boolean).join('、')
-    if (text) notifyGroups(`切换账号前这些改动没有同步到原账号：${text}。切回后以云端为准。`)
+    leaveOtherAccounts(scopeKey)
+    if (lostNotice) notifyGroups(`切换账号前这些改动没有同步到原账号：${lostNotice}。切回后以云端为准。`)
+    lostNotice = ''
     for (let round = 0; round < 12; round += 1) {
       const hub = useHubConnectionStore.getState()
       if (!isOnline(scopeKey) || hub.botGroupsReadFor !== scopeKey) return

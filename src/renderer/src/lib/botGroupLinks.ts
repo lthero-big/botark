@@ -101,10 +101,17 @@ export function setUnsentGroupEdits(scopeKey: string, edits: GroupEdits): void {
   if (JSON.stringify(unsent) !== JSON.stringify(next)) writeAll({ ...all, [scopeKey]: next ? { ...rest, unsent: next } : rest })
 }
 
-export function dismissLostGroupEdits(scopeKey: string): void {
+/** Lost edits of all accounts except one. */
+export function getLostGroupEditsElsewhere(scopeKey: string | null): GroupEdits | undefined {
+  return Object.entries(readAll()).reduce<GroupEdits | undefined>(
+    (found, [key, { lost }]) => (key === scopeKey ? found : mergeEdits(found, lost)), undefined)
+}
+
+/** The user has seen them, whichever account they were made for. */
+export function dismissLostGroupEdits(): void {
   const all = readAll()
-  const { lost, ...rest } = all[scopeKey] ?? EMPTY
-  if (lost) writeAll({ ...all, [scopeKey]: rest })
+  if (!Object.values(all).some((links) => links.lost)) return
+  writeAll(Object.fromEntries(Object.entries(all).map(([key, { lost: _lost, ...rest }]) => [key, rest])))
 }
 
 function mergeEdits(a: GroupEdits | undefined, b: GroupEdits | undefined): GroupEdits | undefined {

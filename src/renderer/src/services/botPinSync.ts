@@ -3,7 +3,9 @@
  * is nothing to keep in step on the web. The Mac also pins its own Bots locally:
  *
  * - A pin that exists only on this Mac is added to the Hub once, and only if the private chat already exists.
- * - After that the Hub decides, except for a change the user made here for this account (`pending`).
+ * - After that the Hub decides, except for a change the user made here for this account (`pending`), which wins
+ *   over the Bot's own state too.
+ * - A pin made only for this Mac (`pinned` without `pinOnAccount`) is never removed because the Hub has none.
  * - A pin that belongs to a Hub account (`pinOnAccount`) is never sent to another one.
  */
 import { buildBotRouteKey } from '@shared/richMessage'
@@ -70,6 +72,9 @@ export async function pinHubBot(bot: HubBotDirectoryItem): Promise<void> {
   }
 }
 
+/** Bots whose newest click is not in `pending` yet. A pass must not take their old state for the user's choice. */
+const clicked = new Map<string, object>()
+
 /** Pin or unpin one of this Mac's Bots, for the whole account when it is synced. */
 export async function setBotPin(botId: string, pinned: boolean): Promise<void> {
   const target = sharedGroupTarget()
@@ -78,14 +83,25 @@ export async function setBotPin(botId: string, pinned: boolean): Promise<void> {
   useBotStore.getState().setBotPinned(botId, pinned, shared)
   if (!shared) return
   const { scope, scopeKey } = target!
-  const routeKey = (await routesOf(scope, deviceId!)).get(botId)
-  const known = routeKey && (findOwnLocalHubBot(routeKey) || getBotPins(scopeKey).matched.includes(routeKey))
-  const bot = bots().find((b) => b.id === botId)
-  if (Boolean(bot?.pinned) !== pinned || sharedGroupTarget()?.scopeKey !== scopeKey) return
-  // Not published to this account, or nothing could be saved: the pin stays on this Mac.
-  if (!known || !setPendingPin(scopeKey, routeKey, { botId, pinned })) useBotStore.getState().setBotPinned(botId, pinned, false)
-  else await syncBotPins(deviceId!)
+  const click = {}
+  clicked.set(botId, click)
+  try {
+    const routeKey = (await routesOf(scope, deviceId!)).get(botId)
+    const known = routeKey && (findOwnLocalHubBot(routeKey) || getBotPins(scopeKey).matched.includes(routeKey))
+    if (clicked.get(botId) !== click || sharedGroupTarget()?.scopeKey !== scopeKey) return
+    // Not published to this account, or nothing could be saved: the pin stays on this Mac.
+    if (!known || !setPendingPin(scopeKey, routeKey, { botId, pinned })) {
+      useBotStore.getState().setBotPinned(botId, pinned, false)
+      return
+    }
+  } finally {
+    if (clicked.get(botId) === click) clicked.delete(botId)
+  }
+  await syncBotPins(deviceId!)
 }
+
+/** Which of several private chats counts, by account and chats, so the Hub is asked once and not on every pass. */
+const canonicalChats = new Map<string, string>()
 
 /** `undefined` when there is no private chat. Old accounts can have several; then the Hub says which one counts. */
 async function hubPin(scopeKey: string, scope: ScopedHubData, bot: HubBotDirectoryItem): Promise<boolean | undefined> {
@@ -94,7 +110,12 @@ async function hubPin(scopeKey: string, scope: ScopedHubData, bot: HubBotDirecto
     return route && buildBotRouteKey(route) === bot.routeKey
   })
   if (chats.length < 2 || chats.every((p) => p.pinned === chats[0]!.pinned)) return chats[0] && Boolean(chats[0].pinned)
-  return Boolean((await openCanonicalDm(scopeKey, bot)).pinned)
+  const key = [scopeKey, bot.routeKey, ...chats.map((p) => p.conversationId).sort()].join('|')
+  const canonical = chats.find((p) => p.conversationId === canonicalChats.get(key))
+  if (canonical) return Boolean(canonical.pinned)
+  const conv = await openCanonicalDm(scopeKey, bot)
+  canonicalChats.set(key, conv.conversationId)
+  return Boolean(conv.pinned)
 }
 
 function follow(bot: Bot, pinned: boolean) {
@@ -142,7 +163,7 @@ async function syncOne(scopeKey: string, botId: string, hubBot: HubBotDirectoryI
   const edit = () => getBotPins(scopeKey).pending[routeKey]
   const known = await hubPin(scopeKey, sharedGroupTarget()!.scope, hubBot)
   const bot = current()
-  if (!bot || !isFreshlyRead(scopeKey)) return
+  if (!bot || clicked.has(botId) || !isFreshlyRead(scopeKey)) return
   const matched = getBotPins(scopeKey).matched.includes(routeKey)
   const pending = edit()
   const key = `${scopeKey}|${routeKey}`
@@ -151,13 +172,15 @@ async function syncOne(scopeKey: string, botId: string, hubBot: HubBotDirectoryI
   const wanted = pending ? pending.pinned : firstMatch ? true : undefined
 
   if (wanted === undefined) {
+    if (bot.pinned && !bot.pinOnAccount && !known) return // Made only for this Mac, so it stays.
     if (known !== undefined) {
-      if (!matched && bot.pinned && !bot.pinOnAccount && !known) return // Refused above; it stays on this Mac.
       follow(bot, known)
       settlePin(scopeKey, routeKey)
     } else if (matched || bot.pinOnAccount) follow(bot, false)
     return
   }
+  // They can differ after a crash, or after a change made while sync was off.
+  if (pending) follow(bot, wanted)
   if (wanted !== (known ?? false)) {
     try {
       await writePin(scopeKey, hubBot, wanted)
@@ -166,7 +189,7 @@ async function syncOne(scopeKey: string, botId: string, hubBot: HubBotDirectoryI
       if (!status || ![400, 403, 404, 405, 422, 501].includes(status)) throw error
       notifyGroups(`服务器没有接受对「${bot.name}」的${wanted ? '置顶' : '取消置顶'}`)
       if (pending) {
-        follow(bot, known ?? false)
+        follow(current() ?? bot, known ?? false)
         settlePin(scopeKey, routeKey)
       } else refused.add(key)
       return
@@ -175,10 +198,12 @@ async function syncOne(scopeKey: string, botId: string, hubBot: HubBotDirectoryI
   const now = current()
   if (!now || !isFreshlyRead(scopeKey)) return
   // Changed again while it was being sent: the next round sends the newer value.
-  if (edit()?.pinned !== pending?.pinned || Boolean(now.pinned) !== wanted) {
+  if (edit()?.pinned !== pending?.pinned) {
     again = true
     return
   }
+  // Changed here without a record, or not recorded yet. A later pass settles it.
+  if (Boolean(now.pinned) !== wanted) return
   follow(now, wanted)
   settlePin(scopeKey, routeKey)
 }

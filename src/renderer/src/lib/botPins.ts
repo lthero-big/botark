@@ -91,8 +91,16 @@ export function forgetPendingPins(matches: (scopeKey: string) => boolean): PinEd
   return dropped
 }
 
-export function dismissLostPins(scopeKey: string): void {
-  if (getBotPins(scopeKey).lost.length) patch(scopeKey, { lost: [] })
+/** Lost edits of all accounts except one. */
+export function getLostPinsElsewhere(scopeKey: string | null): PinEdit[] {
+  return Object.keys(readAll()).flatMap((key) => (key === scopeKey ? [] : getBotPins(key).lost))
+}
+
+/** The user has seen them, whichever account they were made for. */
+export function dismissLostPins(): void {
+  const all = readAll()
+  if (!Object.values(all).some((pins) => pins.lost?.length)) return
+  writeAll(Object.fromEntries(Object.entries(all).map(([key, pins]) => [key, { ...pins, lost: [] }])))
 }
 
 export function clearBotPins(): void {

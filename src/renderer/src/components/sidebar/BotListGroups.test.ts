@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clickNode, findByTestId, stage4aLocalStorage, testDoc } from '@/components/chat/_stage4aTestDom'
 import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
 import { setLocalHubConversationGroupId } from '@/lib/hubConversationPrefs'
-import { setBotGroupLink, forgetAgreedGroupValues, getBotGroupLinks } from '@/lib/botGroupLinks'
+import { setAgreedGroupOrder, setBotGroupLink, setUnsentGroupEdits, forgetAgreedGroupValues, getBotGroupLinks } from '@/lib/botGroupLinks'
 import { setBotSettingsBaseline } from '@/lib/botSettingsBaseline'
 import { ACCOUNT, HUB, SCOPE, createTestHub } from '@/services/_botSettingsTestHub'
 import { useBotStore } from '@/store/botStore'
@@ -193,13 +193,14 @@ describe('sidebar with shared groups', () => {
 })
 
 describe('unsynced group edits on the Mac', () => {
-  async function renderMac() {
+  async function renderMac(synced = true) {
     const hub = await createTestHub({ capabilities: ['bot-group-sync-v1'] })
     useAccountSyncSettingsStore.getState().setCrossDeviceSyncEnabled(HUB, ACCOUNT, true)
     useBotStore.setState({ groups: [{ id: 'g-work', name: 'Workspace' }, { id: 'g-home', name: 'Home' }], collapsedGroups: {}, sidebarCollapsed: false })
     setBotGroupLink(SCOPE, 'g-work', { hubId: 'h1', name: 'Workspace' })
     setBotGroupLink(SCOPE, 'g-home', { hubId: 'h2', name: 'Home' })
     setBotSettingsBaseline(SCOPE, hub.routeKey, { group: 'h1' })
+    if (synced) setAgreedGroupOrder(SCOPE, ['h1', 'h2'])
     container = testDoc.createElement('div')
     testDoc.body.appendChild(container)
     root = createRoot(container as unknown as Element)
@@ -231,5 +232,32 @@ describe('unsynced group edits on the Mac', () => {
     await vi.waitFor(() => expect(label()).toBe('置顶未同步'))
     expect(findByTestId(container, 'sidebar-unsent-group-edits')?.textContent).toContain('置顶「A」')
     await act(async () => useBotStore.getState().setBotPinned('local-a', true, true))
+  })
+
+  it('warns that edits are not kept while an account that never synced is offline', async () => {
+    await renderMac(false)
+    expect(findByTestId(container, 'sidebar-untracked-group-edits')).toBeUndefined()
+    await act(async () => useHubConnectionStore.setState({ wsStatus: 'disconnected' }))
+    expect(findByTestId(container, 'sidebar-untracked-group-edits')?.textContent).toContain('不会保留')
+    expect(findByTestId(container, 'sidebar-unsent-group-edits')).toBeUndefined()
+  })
+
+  it('lists edits lost for another account until dismissed, even while offline', async () => {
+    await renderMac()
+    await act(async () => {
+      setUnsentGroupEdits('other::account', { movedBots: ['local-a'], renamedGroups: [], reordered: false })
+      forgetAgreedGroupValues((key) => key === 'other::account')
+      useHubConnectionStore.setState({ wsStatus: 'disconnected' })
+    })
+    expect(findByTestId(container, 'sidebar-lost-group-edits')?.textContent).toContain('没有同步到原账号：移动「A」')
+    await clickNode(findByTestId(container, 'sidebar-lost-group-edits-dismiss')!)
+    expect(findByTestId(container, 'sidebar-lost-group-edits')).toBeUndefined()
+  })
+
+  it('remembers a rename on a Mac without Bots', async () => {
+    await renderMac()
+    await act(async () => useBotStore.setState({ bots: [] }))
+    await act(async () => useBotStore.getState().renameGroup('g-home', 'Den'))
+    expect(getBotGroupLinks(SCOPE).unsent?.renamedGroups).toEqual(['g-home'])
   })
 })
