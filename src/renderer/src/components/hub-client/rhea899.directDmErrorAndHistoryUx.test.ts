@@ -245,7 +245,9 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
     const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
 
     const ownedCard = findByTestId(container, 'direct-dm-relay-job-grj_owned_1')
-    expect(ownedCard!.textContent).toContain('本机隔离会话记录已变更')
+    expect(ownedCard!.textContent).toContain('本机没有此会话的续聊记录，为保护原有对话已停止发送；目前无法在此会话中自动恢复')
+    expect(ownedCard!.textContent).not.toContain('新建私聊')
+    expect(ownedCard!.textContent).not.toContain('重连')
     expect(ownedCard!.textContent).not.toContain('本轮执行未完成')
     expect(ownedCard!.textContent).not.toContain('RELAY_SESSION_NOT_OWNED')
 
@@ -303,7 +305,8 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
     expect(notice!.textContent).toContain('双向实时同步')
     expect(container.textContent).not.toContain('暂无消息')
 
-    // When a user message failed and there is still no bot reply, keep honest notice visible
+    // Even after browser refresh (empty in-memory relayJobs, leaving only unanswered human message),
+    // the honest local-history notice stays visible until a synced bot reply arrives (RHEA-902 P2-5).
     act(() => {
       useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
         conversationId: convId,
@@ -320,27 +323,6 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
             text: 'Hello Grok from Web',
             authorKind: 'human',
             version: 1
-          }
-        }
-      })
-      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
-        conversationId: convId,
-        opaqueCursor: 'cur-2',
-        event: {
-          eventId: 'ev-job-fail-1',
-          conversationId: convId,
-          visibleSeq: 1,
-          type: 'group_relay.job_updated',
-          actorId: 'u-owner',
-          occurredAtMs: Date.now(),
-          payload: {
-            jobId: 'grj_fail_only',
-            conversationId: convId,
-            targetRouteKey: `${hubId}::grok::${accountId}::grok-desktop-1`,
-            targetDisplayName: 'Grok',
-            state: 'failed',
-            jobPurpose: 'direct_dm',
-            errorCode: 'PROVIDER_AUTH_EXPIRED'
           }
         }
       })
@@ -375,11 +357,40 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
     expect(container.textContent).toContain('Real synced Grok reply')
   })
 
-  it('keeps newly opened canonical DM active when an earlier syncActiveHub returns stale previews without it (no previews[0] hijack)', async () => {
-    const { hubId, accountId, scopeKey } = seedHubDmState({ locality: 'desktop_local_node', messages: [] })
+  it('RHEA-902 P2-5: shows explicit snapshot load failure state with retry instead of claiming 暂无已同步消息 when snapshot fetch fails', () => {
+    const { scopeKey, convId } = seedHubDmState({
+      locality: 'desktop_local_node',
+      messages: []
+    })
+    useHubConnectionStore.setState((st) => ({
+      scopedData: {
+        ...st.scopedData,
+        [scopeKey]: {
+          ...st.scopedData[scopeKey]!,
+          snapshotErrorByConversationId: {
+            [convId]: '连接服务器失败，无法拉取消息快照'
+          }
+        }
+      }
+    }))
+
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const errBox = findByTestId(container, 'chat-snapshot-load-error')
+    expect(errBox).toBeTruthy()
+    expect(errBox!.textContent).toContain('同步会话历史加载失败')
+    expect(errBox!.textContent).toContain('连接服务器失败，无法拉取消息快照')
+    expect(findByTestId(container, 'retry-load-snapshot-btn')).toBeTruthy()
+    expect(findByTestId(container, 'remote-local-dm-history-notice')).toBeUndefined()
+    expect(container.textContent).not.toContain('暂无已同步消息')
+    expect(container.textContent).not.toContain('暂无消息')
+  })
+
+  it('RHEA-902 P2-4: keeps newly opened canonical DM active under server clock lag (-1h) when an earlier syncActiveHub returns stale previews (no previews[0] hijack)', async () => {
+    const { hubId, accountId, scopeKey, routeKey } = seedHubDmState({ locality: 'desktop_local_node', messages: [] })
     const oldConvId = 'conv_older_other_dm'
     const newConvId = 'conv_newly_opened_grok_dm'
     const now = Date.now()
+    const laggingServerTimeMs = now - 3_600_000 // Server clock 1 hour behind browser!
     const newRoute = { hubId, providerId: 'grok' as const, accountId, botId: 'grok-desktop-1' }
 
     const oldPreview: HubConversationPreview = {
@@ -404,6 +415,42 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
         if (url.includes('/api/hub/v1/conversations/previews')) {
           return previewsPending
         }
+        if (url.includes('/api/hub/v1/conversations/direct')) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              created: true,
+              deduplicated: false,
+              conversation: {
+                tenantId: 't-r899',
+                accountId,
+                conversationId: newConvId,
+                kind: 'dm',
+                title: 'Grok',
+                primaryBotRoute: newRoute,
+                createdBy: 'u-owner',
+                createdAtMs: laggingServerTimeMs,
+                updatedAtMs: laggingServerTimeMs,
+                latestSeq: 0,
+                participants: []
+              },
+              data: {
+                tenantId: 't-r899',
+                accountId,
+                conversationId: newConvId,
+                kind: 'dm',
+                title: 'Grok',
+                primaryBotRoute: newRoute,
+                createdBy: 'u-owner',
+                createdAtMs: laggingServerTimeMs,
+                updatedAtMs: laggingServerTimeMs,
+                latestSeq: 0,
+                participants: []
+              }
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
         if (url.includes(`/conversations/${newConvId}/snapshot`)) {
           return new Response(
             JSON.stringify({
@@ -415,8 +462,8 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
                 title: 'Grok',
                 primaryBotRoute: newRoute,
                 createdBy: 'u-owner',
-                createdAtMs: now,
-                updatedAtMs: now,
+                createdAtMs: laggingServerTimeMs,
+                updatedAtMs: laggingServerTimeMs,
                 latestSeq: 1,
                 participants: []
               },
@@ -433,8 +480,8 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
                   text: 'Persisted synced message',
                   version: 1,
                   status: 'active',
-                  createdAtMs: now,
-                  updatedAtMs: now
+                  createdAtMs: laggingServerTimeMs,
+                  updatedAtMs: laggingServerTimeMs
                 }
               ],
               watermark: {
@@ -444,7 +491,7 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
                 lastDeliveredSeq: 1,
                 unreadCount: 0,
                 unreadMentionCount: 0,
-                updatedAtMs: now
+                updatedAtMs: laggingServerTimeMs
               }
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -481,45 +528,14 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
     // Start an in-flight syncActiveHub
     const syncPromise = useHubConnectionStore.getState().syncActiveHub()
 
-    // While syncActiveHub is waiting on stale /conversations, user opens the new canonical DM
-    const openedAt = Date.now() + 5
-    useHubConnectionStore.setState((st) => ({
-      scopedData: {
-        ...st.scopedData,
-        [scopeKey]: {
-          ...st.scopedData[scopeKey]!,
-          activeConversationId: newConvId,
-          previews: [
-            {
-              conversationId: newConvId,
-              kind: 'dm',
-              title: 'Grok',
-              pinned: false,
-              lastVisibleSeq: 0,
-              unreadCount: 0,
-              lastActivityAtMs: openedAt,
-              primaryBotRoute: newRoute
-            }
-          ],
-          conversationsById: {
-            ...st.scopedData[scopeKey]!.conversationsById,
-            [newConvId]: {
-              tenantId: 't-r899',
-              accountId,
-              conversationId: newConvId,
-              kind: 'dm',
-              title: 'Grok',
-              primaryBotRoute: newRoute,
-              createdBy: 'u-owner',
-              createdAtMs: openedAt,
-              updatedAtMs: openedAt,
-              latestSeq: 0,
-              participants: []
-            }
-          }
-        }
-      }
-    }))
+    // While syncActiveHub is waiting on stale /conversations/previews, open the new canonical DM
+    // via real openDirectDm() with server updatedAtMs 1 hour behind browser clock!
+    const openRes = await useHubConnectionStore.getState().openDirectDm({
+      targetRoute: newRoute,
+      targetRouteKey: routeKey,
+      title: 'Grok'
+    })
+    expect(openRes.ok).toBe(true)
 
     // Release stale previews that only know about oldConvId (not newConvId yet)
     releasePreviews(

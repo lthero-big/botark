@@ -75,9 +75,9 @@ export function formatDirectDmRelayError(input: {
       }
     case 'RELAY_SESSION_NOT_OWNED':
       return {
-        title: '本机隔离会话记录已变更，请新建私聊或在桌面端重连后再试',
-        badge: '会话变更',
-        toastAction: '本机隔离会话记录已变更，请新建私聊后重试'
+        title: '本机没有此会话的续聊记录，为保护原有对话已停止发送；目前无法在此会话中自动恢复',
+        badge: '会话不匹配',
+        toastAction: '本机没有此会话的续聊记录，为保护原有对话已停止发送'
       }
     case 'PROVIDER_GATEWAY_NOT_READY':
       return {

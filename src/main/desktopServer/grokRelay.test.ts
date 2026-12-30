@@ -317,6 +317,78 @@ describe('grokRelay isolated multi-turn & honest cancellation (P1-4)', () => {
     expect(resNotOwned).toEqual({ outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' })
   })
 
+  it('RHEA-902 P1-2: rejects StartFresh directly returning a pre-existing sessionId (top-level or nested), generic id fields, or unverified before-list with zero send & zero whitelist write', async () => {
+    const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
+    const cases: Array<{
+      name: string
+      beforeList: () => Promise<Record<string, unknown>>
+      startFresh: Record<string, unknown>
+      forbiddenId: string
+    }> = [
+      {
+        name: 'top-level pre-existing sessionId',
+        beforeList: async () => ({ sessions: [{ sessionId: 'user_main' }] }),
+        startFresh: { sessionId: 'user_main' },
+        forbiddenId: 'user_main'
+      },
+      {
+        name: 'nested pre-existing session.session_id',
+        beforeList: async () => ({ sessions: [{ session_id: 'user_main' }] }),
+        startFresh: { session: { session_id: 'user_main' } },
+        forbiddenId: 'user_main'
+      },
+      {
+        name: 'protocol-ungrounded generic conversation.id',
+        beforeList: async () => ({ sessions: [{ sessionId: 'user_main' }] }),
+        startFresh: { conversation: { id: 'generic_conv_id' } },
+        forbiddenId: 'generic_conv_id'
+      },
+      {
+        name: 'before ListGrokBotAgentSessions failed (cannot verify isolation)',
+        beforeList: async () => {
+          throw new Error('temporary list error')
+        },
+        startFresh: { sessionId: 'unverified_direct_session' },
+        forbiddenId: 'unverified_direct_session'
+      }
+    ]
+
+    for (const tc of cases) {
+      const dir = makeDir()
+      const store = new RelaySessionStore({ userDataDir: dir })
+      store.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+      const unary = vi.fn(async (method: string) => {
+        if (method === 'ListGrokBotAgentSessions') return await tc.beforeList()
+        if (method === 'StartFreshGrokBotConversation') return tc.startFresh
+        return {}
+      })
+      const sendUserMessage = vi.fn(async () => ({ ok: true }))
+      const fakeClient = { unary, sendUserMessage } as unknown as GrokConnectClient
+      const exec = grokRelay(store, store, {
+        getClient: async () => fakeClient,
+        watchReply: vi.fn() as never,
+        sessionPollDelayMs: 0
+      })
+
+      const res = await exec(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+      expect(res, tc.name).toEqual({
+        outcome: 'failed',
+        errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+      })
+      expect(sendUserMessage, tc.name).not.toHaveBeenCalled()
+      expect(
+        store.hasOwnedSession({
+          hubId: 'hub-synth',
+          accountId: 'acct-owner',
+          conversationId: 'conv-dm-grok-1',
+          routeKey,
+          providerSessionId: tc.forbiddenId
+        }),
+        tc.name
+      ).toBe(false)
+    }
+  })
+
   it('calls InterruptGrokBotAgentRun on cancel and reports remote_interrupted only when RPC succeeds', async () => {
     const dir = makeDir()
     const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'

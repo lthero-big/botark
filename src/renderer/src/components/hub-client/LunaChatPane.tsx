@@ -2336,14 +2336,13 @@ export function LunaChatPane({
         ))
   )
   const hasSyncedBotReply = visibleTimeline.some(({ msg }) => isLegacyOrAuthorBotMessage(msg))
-  const hasFailedRelayJob = activeRelayJobs.some((job) =>
-    ['failed', 'timeout', 'node_offline', 'auth_expired'].includes(job.state)
-  )
+  const snapshotLoadError = scoped.snapshotErrorByConversationId?.[activeConvId]
   const showRemoteLocalHistoryNotice =
     isDesktopLocalNodeDm &&
     legacyLocalMessages.length === 0 &&
     !searchQuery &&
-    (visibleTimeline.length === 0 || (!hasSyncedBotReply && hasFailedRelayJob))
+    !snapshotLoadError &&
+    (visibleTimeline.length === 0 || !hasSyncedBotReply)
   const formatCancellationLabel = (outcome?: string): string => {
     switch (outcome) {
       case 'queued_cancelled':
@@ -3247,6 +3246,24 @@ export function LunaChatPane({
             <div className="py-12 text-center text-[13px] text-ink-muted">
               {searchQuery ? (
                 '没有匹配的消息'
+              ) : snapshotLoadError ? (
+                <div
+                  data-testid="chat-snapshot-load-error"
+                  className="mx-auto max-w-[520px] rounded-xl border border-status-error/30 bg-status-error/5 px-4 py-3 text-left text-[12.5px] leading-relaxed text-ink-secondary"
+                >
+                  <p className="font-medium text-ink">同步会话历史加载失败</p>
+                  <p className="mt-1">{snapshotLoadError}</p>
+                  <div className="mt-2.5">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="retry-load-snapshot-btn"
+                      onClick={() => void selectConversation(activeConvId)}
+                    >
+                      重试加载
+                    </Button>
+                  </div>
+                </div>
               ) : showRemoteLocalHistoryNotice ? (
                 <div
                   data-testid="remote-local-dm-history-notice"

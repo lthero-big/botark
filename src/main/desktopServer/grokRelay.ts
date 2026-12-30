@@ -53,26 +53,11 @@ function isGrokAuthFailure(err: unknown): boolean {
 function extractGrokSessionId(raw: unknown): string {
   const root = asRecord(raw)
   if (!root) return ''
-  const direct = firstNonEmptyString(root, [
-    'sessionId',
-    'session_id',
-    'conversationId',
-    'conversation_id',
-    'newSessionId',
-    'new_session_id'
-  ])
+  const direct = firstNonEmptyString(root, ['sessionId', 'session_id'])
   if (!isSyntheticGrokDefaultSession(direct)) return direct
-  for (const nestedKey of ['session', 'conversation', 'data', 'result'] as const) {
-    const nested = asRecord(root[nestedKey])
-    const id = firstNonEmptyString(nested, [
-      'sessionId',
-      'session_id',
-      'conversationId',
-      'conversation_id',
-      'id'
-    ])
-    if (!isSyntheticGrokDefaultSession(id)) return id
-  }
+  const nested = asRecord(root['session'])
+  const nestedId = firstNonEmptyString(nested, ['sessionId', 'session_id'])
+  if (!isSyntheticGrokDefaultSession(nestedId)) return nestedId
   return ''
 }
 
@@ -89,7 +74,7 @@ function extractGrokSessionIdsFromList(raw: unknown): string[] {
   for (const entry of list as unknown[]) {
     const rec = asRecord(entry)
     const id =
-      firstNonEmptyString(rec, ['sessionId', 'session_id', 'conversationId', 'conversation_id', 'id']) ||
+      firstNonEmptyString(rec, ['sessionId', 'session_id']) ||
       extractGrokSessionId(rec?.['session'])
     if (isSyntheticGrokDefaultSession(id) || seen.has(id)) continue
     seen.add(id)
@@ -299,7 +284,11 @@ export function grokRelay(
         }
       }
 
-      if (isSyntheticGrokDefaultSession(sessionId)) {
+      if (
+        isSyntheticGrokDefaultSession(sessionId) ||
+        beforeSessionIds === null ||
+        beforeSessionIds.has(sessionId)
+      ) {
         return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
       }
       sessionStore.recordOwnedSession({
