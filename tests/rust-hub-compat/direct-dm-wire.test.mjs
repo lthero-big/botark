@@ -648,15 +648,23 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     const dot = await send(3, 'manual only')
     expect(dot.routingReceipts[0].deliveryStatus).toBe('capability_restricted')
     expect(dot.relayJobs).toBeUndefined()
-    for (const i of [0, 1]) {
-      await expect(
-        web.createHubDelegation(owner, {
-          sourceConversationId: ids[0],
-          targetRoute: directory.find((b) => b.routeKey === keys[i]).route,
-          instruction: 'background',
-        }),
-      ).rejects.toMatchObject({ status: 403, code: 'DELEGATION_DENIED' })
-    }
+    // Scheme B (RHEA-923): Grok is excluded from VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS
+    // and rejected at the earlier provider capability gate (`CAPABILITY_RESTRICTED_MANUAL_BRIDGE`);
+    // meta-muse retains its per-bot `acceptsDelegation: false` gate (`DELEGATION_DENIED`).
+    await expect(
+      web.createHubDelegation(owner, {
+        sourceConversationId: ids[0],
+        targetRoute: directory.find((b) => b.routeKey === keys[0]).route,
+        instruction: 'background',
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'CAPABILITY_RESTRICTED_MANUAL_BRIDGE' })
+    await expect(
+      web.createHubDelegation(owner, {
+        sourceConversationId: ids[0],
+        targetRoute: directory.find((b) => b.routeKey === keys[1]).route,
+        instruction: 'background',
+      }),
+    ).rejects.toMatchObject({ status: 403, code: 'DELEGATION_DENIED' })
     await expect(
       web.createHubDelegation(owner, {
         sourceConversationId: ids[0],
