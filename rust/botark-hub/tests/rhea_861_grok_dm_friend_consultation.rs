@@ -2022,7 +2022,8 @@ fn find(v: &Value, f: &mut impl FnMut(&serde_json::Map<String, Value>)) {
     }
 }
 
-/// A deletion that stops halfway hides everything at once, and is finished by a retry or a restart.
+/// A deletion that stops halfway after its first save hides everything at once, and is finished by
+/// a retry or a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupted_deletion_is_hidden_at_once_and_finished_later() {
     let mut env = Env::new().await;
@@ -2085,7 +2086,12 @@ async fn an_interrupted_deletion_is_hidden_at_once_and_finished_later() {
                 })).await;
                 assert!(!has(&v), "{case}, {when}: {v}");
             };
-            hidden(&env, "before the retry").await;
+            if fault == "log, first" {
+                // Nothing was saved, so nothing has changed: the card is whole and can be deleted again.
+                assert_eq!(env.card(&h.conv, &card["messageId"]).await, done, "{case}");
+            } else {
+                hidden(&env, "before the retry").await;
+            }
             if restart {
                 env.restart_after(|e| e.allow_saves()).await;
                 if fault == "log, first" {

@@ -5504,11 +5504,32 @@ impl HubEngine {
         content_slot_id: Option<String>,
         payload: serde_json::Map<String, Value>,
     ) -> HubEvent {
-        inner.event_log.latest_log_seq += 1;
+        Self::append_event(
+            &mut inner.event_log, tenant_id, conversation_id, conversation_seq, event_type, actor_id, device_id,
+            occurred_at_ms, idempotency_key, visibility, content_slot_id, payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event(
+        log: &mut EventLogSnapshot,
+        tenant_id: &str,
+        conversation_id: &str,
+        conversation_seq: u64,
+        event_type: &str,
+        actor_id: &str,
+        device_id: &str,
+        occurred_at_ms: i64,
+        idempotency_key: Option<String>,
+        visibility: MessageVisibility,
+        content_slot_id: Option<String>,
+        payload: serde_json::Map<String, Value>,
+    ) -> HubEvent {
+        log.latest_log_seq += 1;
         let event = HubEvent {
             event_id: format!("evt_{}", generate_uuid_v7(occurred_at_ms)),
             tenant_id: tenant_id.to_string(),
-            log_seq: inner.event_log.latest_log_seq,
+            log_seq: log.latest_log_seq,
             conversation_id: conversation_id.to_string(),
             conversation_seq,
             event_type: event_type.to_string(),
@@ -5520,7 +5541,7 @@ impl HubEngine {
             content_slot_id,
             payload,
         };
-        inner.event_log.events.push(event.clone());
+        log.events.push(event.clone());
         event
     }
 
@@ -5572,7 +5593,8 @@ impl HubEngine {
             version: rec.version,
             status: rec.status.clone(),
             visibility: rec.visibility.clone(),
-            metadata: if consult::is_card(rec) {
+            // Of a deleted card only the marker is left, whatever its slots still hold.
+            metadata: if consult::is_card(rec) && rec.status == "active" {
                 consult::shown_metadata(&inner.content_slots.slots, &rec.current_content_slot_id, rec.metadata.clone())
             } else {
                 rec.metadata.clone()
@@ -8350,17 +8372,53 @@ impl HubEngine {
             }
             if rec.status == "deleted" {
                 let hydrated = Self::hydrate_message(&inner, rec);
-                // An earlier attempt may have stopped halfway.
-                if Self::is_delete_pending(&inner, &ctx.tenant_id, message_id) {
-                    self.finish_deletes_locked(&mut inner, &ctx.tenant_id, message_id)?;
+                // Something may be left of it, or have come in since.
+                match consult::consult_id_of(rec).map(String::from) {
+                    Some(id) => self.erase_consult_locked(&mut inner, &ctx.tenant_id, &id)?,
+                    None => self.finish_deletes_locked(&mut inner, &ctx.tenant_id, message_id)?,
                 }
                 return Ok((hydrated, true));
             }
         }
 
-        // Physically shred all revision slots + attachment slots + encrypted attachment blobs!
+        self.commit_deletion_locked(&mut inner, |log| {
+            self.mark_message_deleted(log, ctx, conversation_id, msg_idx, reason, idempotency_key, now)
+        })?;
+
+        let hydrated = Self::hydrate_message(&inner, &inner.event_log.messages_by_conversation[&key][msg_idx]);
+        Self::push_audit(
+            &mut inner,
+            "message.deleted",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(conversation_id),
+            Some("message"),
+            Some(message_id),
+            Some("CONTENT_SHREDDED"),
+        );
+        let finished = self.finish_deletes_locked(&mut inner, &ctx.tenant_id, message_id);
+        self.persist_security_state(&mut inner)?;
+        finished?;
+        Ok((hydrated, false))
+    }
+
+    /// Everything a deletion changes in the log. It touches nothing else, see `commit_deletion_locked`.
+    #[allow(clippy::too_many_arguments)]
+    fn mark_message_deleted(
+        &self,
+        log: &mut EventLogSnapshot,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        msg_idx: usize,
+        reason: Option<&str>,
+        idempotency_key: Option<&str>,
+        now: i64,
+    ) -> (PendingDelete, Option<HubEvent>) {
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
         let (mut slot_ids, msg_id_owned, vis) = {
-            let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
+            let rec = &log.messages_by_conversation[&key][msg_idx];
             let mut ids: Vec<String> = rec
                 .revisions
                 .iter()
@@ -8373,21 +8431,19 @@ impl HubEngine {
             (ids, rec.message_id.clone(), rec.visibility.clone())
         };
         let consult_id =
-            consult::consult_id_of(&inner.event_log.messages_by_conversation[&key][msg_idx]).map(String::from);
+            consult::consult_id_of(&log.messages_by_conversation[&key][msg_idx]).map(String::from);
         let mut left =
-            PendingDelete { tenant_id: ctx.tenant_id.clone(), id: message_id.into(), ..Default::default() };
+            PendingDelete { tenant_id: ctx.tenant_id.clone(), id: msg_id_owned.clone(), ..Default::default() };
         if let Some(id) = &consult_id {
-            let state = &mut *inner;
-            consult::erase_runs(&mut state.event_log, &ctx.tenant_id, id, now, &mut left);
+            consult::erase_runs(log, &ctx.tenant_id, id, now, &mut left);
             // A suggestion is also the stored answer of the turn that made it.
-            for e in state.event_log.connector_run_dedup_ledger.values_mut().filter(|e| {
-                e.tenant_id == ctx.tenant_id && e.message_id.as_deref() == Some(message_id)
+            for e in log.connector_run_dedup_ledger.values_mut().filter(|e| {
+                e.tenant_id == ctx.tenant_id && e.message_id.as_ref() == Some(&msg_id_owned)
             }) {
                 e.erase_answer();
             }
-            state.run_chunks.retain(|_, c| c.card_id.as_deref() != Some(message_id));
         }
-        for att in &mut inner.event_log.attachments {
+        for att in &mut log.attachments {
             if att.tenant_id == ctx.tenant_id && att.parent_message_id == msg_id_owned && !consult::is_shredded(att) {
                 slot_ids.push(att.content_slot_id.clone());
                 att.status = Some("shredded".to_string());
@@ -8397,8 +8453,7 @@ impl HubEngine {
         left.slot_ids.append(&mut slot_ids);
 
         let seq = {
-            let conv = inner
-                .event_log
+            let conv = log
                 .conversations
                 .iter_mut()
                 .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
@@ -8409,14 +8464,14 @@ impl HubEngine {
         };
 
         let mut ev_payload = serde_json::Map::new();
-        ev_payload.insert("messageId".into(), json!(message_id));
+        ev_payload.insert("messageId".into(), json!(msg_id_owned));
         ev_payload.insert("deletedBy".into(), json!(ctx.actor_id));
         if let Some(r) = reason {
             ev_payload.insert("reason".into(), json!(r));
         }
 
-        let event = Self::append_event_locked(
-            &mut inner,
+        let event = Self::append_event(
+            log,
             &ctx.tenant_id,
             conversation_id,
             seq,
@@ -8430,8 +8485,8 @@ impl HubEngine {
             ev_payload,
         );
 
-        let rec_clone = {
-            let rec = &mut inner.event_log.messages_by_conversation.get_mut(&key).unwrap()[msg_idx];
+        {
+            let rec = &mut log.messages_by_conversation.get_mut(&key).unwrap()[msg_idx];
             rec.status = "deleted".to_string();
             rec.deleted_at_ms = Some(now);
             rec.deleted_by = Some(ctx.actor_id.clone());
@@ -8442,10 +8497,8 @@ impl HubEngine {
             }
             rec.audit.last_event_id = event.event_id.clone();
             rec.audit.deleted_audit_reason = reason.map(String::from);
-            rec.clone()
-        };
-        for msg in inner
-            .event_log
+        }
+        for msg in log
             .messages_by_conversation
             .values_mut()
             .flatten()
@@ -8462,7 +8515,7 @@ impl HubEngine {
                 }
             }
         }
-        for ev in &mut inner.event_log.events {
+        for ev in &mut log.events {
             if ev.tenant_id == ctx.tenant_id
                 && ev.conversation_id == conversation_id
                 && ev.event_type == "message.created"
@@ -8473,37 +8526,34 @@ impl HubEngine {
             }
         }
 
-        let hydrated = Self::hydrate_message(&inner, &rec_clone);
-        Self::push_audit(
-            &mut inner,
-            "message.deleted",
-            "allow",
-            Some(&ctx.tenant_id),
-            Some(&ctx.actor_id),
-            Some(&ctx.device_id),
-            Some(conversation_id),
-            Some("message"),
-            Some(message_id),
-            Some("CONTENT_SHREDDED"),
-        );
-        left.event = Some(event);
-        self.erase_content_locked(&mut inner, left)?;
-        self.persist_security_state(&mut inner)?;
-        Ok((hydrated, false))
+        (left, Some(event))
     }
 
-    /// Nothing can read this content from here on. The deletion and the list of what is left are
-    /// saved before anything is erased from the disk.
-    fn erase_content_locked(&self, inner: &mut HubInner, left: PendingDelete) -> HubResult<()> {
+    /// The only way to delete content. Saving the changed log, with the list of what is left to
+    /// erase, is the commit. Before it nothing but the log is touched, and if it fails the log is
+    /// put back: the content is then whole in memory and on the disk, whatever is written next.
+    /// After it nothing can read the content, and `finish_deletes` erases it from the disk.
+    fn commit_deletion_locked(
+        &self,
+        inner: &mut HubInner,
+        change: impl FnOnce(&mut EventLogSnapshot) -> (PendingDelete, Option<HubEvent>),
+    ) -> HubResult<()> {
+        let before = inner.event_log.clone();
+        let (left, event) = change(&mut inner.event_log);
+        inner.event_log.pending_deletes.push(left.clone());
+        if let Err(e) = self.persist_event_log(inner) {
+            inner.event_log = before;
+            return Err(e);
+        }
         for slot in &left.slot_ids {
             inner.content_slots.slots.remove(slot);
         }
-        if !left.attachment_ids.is_empty() {
-            self.invalidate_relay_grants_for_attachments(&left.tenant_id, &left.attachment_ids);
+        inner.run_chunks.retain(|_, c| c.tenant_id != left.tenant_id || c.card_id.as_ref() != Some(&left.id));
+        self.invalidate_relay_grants_for_attachments(&left.tenant_id, &left.attachment_ids);
+        if let Some(event) = event {
+            self.broadcast_event_locked(inner, &event);
         }
-        let (tenant, id) = (left.tenant_id.clone(), left.id.clone());
-        inner.event_log.pending_deletes.push(left);
-        self.finish_deletes_locked(inner, &tenant, &id)
+        Ok(())
     }
 
     fn is_delete_pending(inner: &HubInner, tenant: &str, id: &str) -> bool {
@@ -8512,11 +8562,8 @@ impl HubEngine {
 
     /// Fails while something of deletion `id` is left. Others that are left do not make it fail.
     fn finish_deletes_locked(&self, inner: &mut HubInner, tenant: &str, id: &str) -> HubResult<()> {
-        self.persist_event_log(inner)?;
-        let events: Vec<HubEvent> =
-            inner.event_log.pending_deletes.iter_mut().filter_map(|p| p.event.take()).collect();
-        for event in &events {
-            self.broadcast_event_locked(inner, event);
+        if !Self::is_delete_pending(inner, tenant, id) {
+            return Ok(());
         }
         Self::finish_deletes(self.storage.as_ref(), &mut inner.event_log, &mut inner.content_slots)?;
         if Self::is_delete_pending(inner, tenant, id) {
@@ -8527,7 +8574,7 @@ impl HubEngine {
         Ok(())
     }
 
-    /// Erases what saved deletions left behind. `log` with its list must be on the disk already.
+    /// Erases what committed deletions left behind. `log` with its list is on the disk already.
     /// Whatever cannot be erased stays on the list.
     fn finish_deletes(
         storage: &dyn StorageBackend,

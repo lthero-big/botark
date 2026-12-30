@@ -6866,18 +6866,15 @@ async fn handle_connector_run(
             }
 
             if let Some(ref ticket) = task_ticket {
-                let stored = task_state.hub.complete_connector_run_slot(
+                let _ = task_state.hub.complete_connector_run_slot(
                     ticket,
                     &msg.message_id,
                     &chunk_id,
                     &final_text,
                     &resp_json,
                 );
-                // Without the text when the card was deleted meanwhile.
-                if let Some(payload) = stored.ok().and_then(|e| e.response_payload) {
-                    resp_json = payload;
-                }
             }
+            task_state.hub.clean_answer(&task_ctx.tenant_id, &task_conv_id, &msg.message_id, &mut resp_json);
 
             Ok(resp_json)
         }

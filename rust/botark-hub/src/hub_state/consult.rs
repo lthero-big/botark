@@ -403,6 +403,50 @@ pub(super) fn erase_runs(
     }
 }
 
+/// Whether anything that `erase_runs` erases is there.
+fn has_content(log: &EventLogSnapshot, tenant: &str, consult_id: &str) -> bool {
+    let key = format!("{RUN_KEY_PREFIX}{consult_id}");
+    log.collab_runs.iter().filter(|r| r.tenant_id == tenant && r.idempotency_key == key).any(|r| {
+        let thread = log
+            .collab_threads
+            .iter()
+            .find(|t| t.tenant_id == tenant && t.collab_thread_id == r.collab_thread_id);
+        !r.core_question.is_empty()
+            || r.reply_summary.is_some()
+            || r.error_message.is_some()
+            || r.unsupported_media_reason.is_some()
+            || !r.forwarded_attachments.is_empty()
+            || !r.output_artifacts.is_empty()
+            || log.attachments.iter().any(|a| !is_shredded(a) && a.collab_run_id.as_ref() == Some(&r.run_id))
+            || thread.is_some_and(|t| {
+                t.collab_provider_session_id.is_some()
+                    || log.collab_thread_memories.contains_key(&format!("{tenant}::{}", t.collab_thread_id))
+                    || log
+                        .messages_by_conversation
+                        .get(&conv_composite_key(tenant, &t.backing_conversation_id))
+                        .is_some_and(|list| list.iter().any(|m| m.status != "deleted"))
+            })
+    })
+}
+
+/// What a deletion of this consultation is registered under: its card, or its own id when the
+/// whole chat with the card is gone.
+fn delete_id(log: &EventLogSnapshot, tenant: &str, consult_id: &str) -> String {
+    log.messages_by_conversation
+        .values()
+        .flatten()
+        .find(|m| m.tenant_id == tenant && consult_id_of(m) == Some(consult_id))
+        .map_or_else(|| consult_id.to_string(), |m| m.message_id.clone())
+}
+
+/// The change of the log for `commit_deletion_locked` when the card itself is deleted already.
+fn erase_late_content(log: &mut EventLogSnapshot, tenant: &str, consult_id: &str, now: i64) -> PendingDelete {
+    let id = delete_id(log, tenant, consult_id);
+    let mut left = PendingDelete { tenant_id: tenant.into(), id, ..Default::default() };
+    erase_runs(log, tenant, consult_id, now, &mut left);
+    left
+}
+
 pub(super) fn is_shredded(a: &HubAttachmentRecord) -> bool {
     a.status.as_deref() == Some("shredded")
 }
@@ -529,19 +573,13 @@ pub(super) fn reconcile_on_startup(
     let gone: HashSet<(String, String)> = log
         .collab_runs
         .iter()
-        .filter(|r| {
-            !r.core_question.is_empty()
-                || r.reply_summary.is_some()
-                || log.attachments.iter().any(|a| !is_shredded(a) && a.collab_run_id.as_ref() == Some(&r.run_id))
-        })
         .filter_map(|r| Some((r.tenant_id.clone(), r.idempotency_key.strip_prefix(RUN_KEY_PREFIX)?)))
-        .filter(|(_, id)| !kept.contains(id))
+        .filter(|(tenant, id)| !kept.contains(id) && has_content(log, tenant, id))
         .map(|(tenant, id)| (tenant, id.to_string()))
         .collect();
     let erased = gone.len();
     for (tenant, id) in gone {
-        let mut left = PendingDelete { tenant_id: tenant.clone(), id: id.clone(), ..Default::default() };
-        erase_runs(log, &tenant, &id, now, &mut left);
+        let left = erase_late_content(log, &tenant, &id, now);
         log.pending_deletes.push(left);
     }
     count + erased
@@ -1164,10 +1202,21 @@ impl HubEngine {
         Ok(())
     }
 
-    fn erase_consult_locked(&self, inner: &mut HubInner, tenant: &str, consult_id: &str) -> HubResult<()> {
-        let mut left = PendingDelete { tenant_id: tenant.into(), id: consult_id.into(), ..Default::default() };
-        erase_runs(&mut inner.event_log, tenant, consult_id, now_ms(), &mut left);
-        self.erase_content_locked(inner, left)
+    /// Fails while anything of this consultation is left. Its card is deleted already.
+    pub(super) fn erase_consult_locked(&self, inner: &mut HubInner, tenant: &str, consult_id: &str) -> HubResult<()> {
+        if has_content(&inner.event_log, tenant, consult_id) {
+            self.commit_deletion_locked(inner, |log| (erase_late_content(log, tenant, consult_id, now_ms()), None))?;
+        }
+        let id = delete_id(&inner.event_log, tenant, consult_id);
+        self.finish_deletes_locked(inner, tenant, &id)
+    }
+
+    /// Every answer of a turn passes here last, whether or not the turn has a stored answer.
+    pub(crate) fn clean_answer(&self, tenant: &str, conv: &str, message_id: &str, payload: &mut Value) {
+        let inner = self.inner.read().unwrap();
+        if Self::is_deleted_card_locked(&inner, tenant, conv, message_id) {
+            erase_answer_payload(payload);
+        }
     }
 
     fn consult_exchange(&self, run: &FriendCollabRun) -> FriendDmExchangeRecord {

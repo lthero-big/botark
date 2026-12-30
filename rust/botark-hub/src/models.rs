@@ -1226,13 +1226,10 @@ pub struct HubAttachmentSummary {
 #[serde(rename_all = "camelCase")]
 pub struct PendingDelete {
     pub tenant_id: String,
-    /// The message, or the consultation whose answer came in after its card was deleted.
+    /// The message. For everything of a consultation this is its card, also when it came in late.
     pub id: String,
     pub slot_ids: Vec<String>,
     pub attachment_ids: Vec<String>,
-    /// Sent to clients once the deletion is saved.
-    #[serde(skip)]
-    pub event: Option<HubEvent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3154,11 +3151,17 @@ impl PersistedConnectorRunDedupEntry {
     /// Keeps that the turn was answered, and by which message, but not what was said.
     pub fn erase_answer(&mut self) {
         self.final_text = self.final_text.take().map(|_| String::new());
-        if let Some(p) = self.response_payload.as_mut().and_then(Value::as_object_mut) {
-            p.insert("finalText".into(), "".into());
-            p.remove("thought");
-            p.remove("autonomousFriendCollaboration");
+        if let Some(p) = self.response_payload.as_mut() {
+            erase_answer_payload(p);
         }
+    }
+}
+
+pub fn erase_answer_payload(payload: &mut Value) {
+    if let Some(p) = payload.as_object_mut() {
+        p.insert("finalText".into(), "".into());
+        p.remove("thought");
+        p.remove("autonomousFriendCollaboration");
     }
 }
 

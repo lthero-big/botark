@@ -242,6 +242,15 @@ describe('deleting a card', () => {
     )
   const preview = () =>
     useHubConnectionStore.getState().scopedData[scopeKey]!.previews.find((p) => p.conversationId === convId)!
+  /** A live deletion also asks the Hub again. Waits for it, so that it cannot reach into the next test. */
+  const { syncActiveHub } = useHubConnectionStore.getState()
+  const sync = vi.fn(async () => {})
+  const synced = () => vi.waitFor(() => expect(sync).toHaveBeenCalledTimes(1))
+  beforeEach(() => {
+    sync.mockClear()
+    useHubConnectionStore.setState({ syncActiveHub: sync as never })
+  })
+  afterEach(() => useHubConnectionStore.setState({ syncActiveHub }))
   const secret = /1\+1|图\.png|给旧客户端的文字/
   const older = message(undefined, { messageId: 'msg-0', seq: 1, authorId: 'u-owner', authorKind: 'human', text: '早先的话', metadata: undefined })
   const load = (msgs: unknown[]) =>
@@ -261,7 +270,7 @@ describe('deleting a card', () => {
       }))
     )
 
-  it('leaves nothing of it when another device deletes it, also not from an older snapshot', () => {
+  it('leaves nothing of it when another device deletes it, also not from an older snapshot', async () => {
     const before = message(consult())
     load([older, before])
     live('message.deleted', { messageId: 'msg-card' }, 3)
@@ -276,14 +285,16 @@ describe('deleting a card', () => {
     expect(JSON.stringify(merged)).not.toMatch(secret)
     live('message.edited', { messageId: 'msg-card', version: 9, text: '1+1', metadata: { hubConsult: consult() } }, 4)
     expect(JSON.stringify(messages())).not.toMatch(secret)
+    await synced()
   })
 
-  it('clears the preview when the messages are not loaded or the card was the only one', () => {
+  it('clears the preview when the messages are not loaded or the card was the only one', async () => {
     for (const msgs of [[], [message(consult())]]) {
       load(msgs)
       live('message.deleted', { messageId: 'msg-card' }, 3)
       expect(preview().lastMessagePreview).toBe('')
     }
+    await synced()
   })
 
   it('does the same on the device that deletes it', async () => {
