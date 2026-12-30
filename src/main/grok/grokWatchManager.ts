@@ -873,6 +873,9 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const agentId = str(rosterChanged['agentId'] ?? rosterChanged['agent_id'])
       const agent = asObj(rosterChanged['agent']) ?? undefined
       if (agentId) {
+        getGrokMainSessionCoordinator().applyAuthoritativeRosterDelta(this.accountId, kind, agentId)
+      }
+      if (agentId) {
         let targetsChanged = false
         if (kind.includes('DELETED')) {
           for (const [key, cur] of this.cursors) {

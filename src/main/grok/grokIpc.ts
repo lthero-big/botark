@@ -175,6 +175,7 @@ export function registerGrokIpc(): void {
       if (accountId === '*' || request.accountId === accountId) request.controller.abort()
     }
     getGrokMainSessionCoordinator().releaseByAccount(accountId)
+    getGrokMainSessionCoordinator().clearAuthoritativeAgents(accountId)
     await clearGrokCredentials(accountId, () => {
       cancelLogins()
       if (accountId !== '*') broadcastAuthEvent({ accountId, signedIn: false })

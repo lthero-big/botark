@@ -61,6 +61,7 @@ export interface MainSessionSendLedgerEntry {
   readonly agentId: string
   readonly state: SendLedgerState
   readonly echoEntryId?: string
+  readonly assistantEntryIds?: readonly string[]
   readonly updatedAtMs: number
 }
 
@@ -98,9 +99,64 @@ export type GrokSendRefusalCheck =
   | { readonly refused: true; readonly code: string; readonly message: string }
 
 export type GrokSendStatusCheck =
-  | { readonly state: 'accepted'; readonly echoEntryId?: string }
+  | { readonly state: 'accepted'; readonly echoEntryId?: string; readonly completed?: boolean }
   | { readonly state: 'refused'; readonly code?: string }
   | { readonly state: 'unknown' }
+
+const EXACT_REFUSED_STATUSES = new Set([
+  'REFUSED',
+  'REJECTED',
+  'FAILED',
+  'STATUS_REFUSED',
+  'STATUS_REJECTED',
+  'STATUS_FAILED',
+  'SEND_STATUS_REFUSED',
+  'SEND_STATUS_REJECTED',
+  'SEND_STATUS_FAILED',
+  'GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED'
+])
+
+const EXACT_ACCEPTED_STATUSES = new Set([
+  'ACCEPTED',
+  'DELIVERED',
+  'RECEIVED',
+  'COMPLETED',
+  'RUNNING',
+  'PROCESSING',
+  'IN_PROGRESS',
+  'STATUS_ACCEPTED',
+  'STATUS_DELIVERED',
+  'STATUS_RECEIVED',
+  'STATUS_COMPLETED',
+  'STATUS_RUNNING',
+  'STATUS_PROCESSING',
+  'SEND_STATUS_ACCEPTED',
+  'SEND_STATUS_DELIVERED',
+  'SEND_STATUS_RECEIVED',
+  'SEND_STATUS_COMPLETED',
+  'SEND_STATUS_RUNNING',
+  'SEND_STATUS_PROCESSING',
+  'GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED',
+  'GROK_BOT_USER_MESSAGE_DELIVERY_DELIVERED'
+])
+
+const EXACT_COMPLETED_STATUSES = new Set([
+  'COMPLETED',
+  'STATUS_COMPLETED',
+  'SEND_STATUS_COMPLETED'
+])
+
+const EXACT_ACCEPTED_DELIVERIES = new Set([
+  'ACCEPTED',
+  'DELIVERED',
+  'GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED',
+  'GROK_BOT_USER_MESSAGE_DELIVERY_DELIVERED'
+])
+
+const EXACT_REFUSED_DELIVERIES = new Set([
+  'REFUSED',
+  'GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED'
+])
 
 const DEFAULT_LOCK_TTL_MS = 120_000
 const DEFAULT_WAIT_TIMEOUT_MS = 15_000
@@ -165,8 +221,9 @@ export function inspectGrokSendRefusal(data: unknown): GrokSendRefusalCheck {
 }
 
 /**
- * Strict classifier for `GetGrokBotSendStatus` during crash recovery (`RHEA-919 P1-12`).
- * Fail-closed: returns `'unknown'` unless upstream proves acceptance or explicit refusal.
+ * Strict classifier for `GetGrokBotSendStatus` during crash recovery (`RHEA-919 P1-12` / `RHEA-940 P2-4`).
+ * Uses exact enum allowlists ONLY (never substring matching so `UNDELIVERED` / `NOT_ACCEPTED`
+ * are classified fail-closed as `'unknown'`).
  */
 export function inspectGrokSendStatus(data: unknown): GrokSendStatusCheck {
   const rec = asRecord(data)
@@ -177,12 +234,7 @@ export function inspectGrokSendStatus(data: unknown): GrokSendStatusCheck {
   }
   const statusRaw = cleanStr(rec['status'] ?? rec['state'] ?? rec['sendStatus'] ?? rec['send_status']).toUpperCase()
   const deliveryRaw = cleanStr(rec['delivery']).toUpperCase()
-  if (
-    statusRaw.includes('REFUSED') ||
-    statusRaw.includes('REJECTED') ||
-    statusRaw.includes('FAILED') ||
-    deliveryRaw.includes('REFUSED')
-  ) {
+  if (EXACT_REFUSED_STATUSES.has(statusRaw) || EXACT_REFUSED_DELIVERIES.has(deliveryRaw)) {
     return { state: 'refused', code: statusRaw || deliveryRaw || 'refused' }
   }
   const echoEntryId = cleanStr(rec['echoEntryId'] ?? rec['echo_entry_id'])
@@ -191,16 +243,15 @@ export function inspectGrokSendStatus(data: unknown): GrokSendStatusCheck {
   const statusAccepted =
     deliveryNumeric === 1 ||
     deliveryNumeric === 2 ||
-    deliveryRaw.includes('ACCEPTED') ||
-    deliveryRaw.includes('DELIVERED') ||
-    statusRaw.includes('ACCEPTED') ||
-    statusRaw.includes('DELIVERED') ||
-    statusRaw.includes('RECEIVED') ||
-    statusRaw.includes('COMPLETED') ||
-    statusRaw.includes('RUNNING') ||
-    statusRaw.includes('PROCESSING')
+    EXACT_ACCEPTED_DELIVERIES.has(deliveryRaw) ||
+    EXACT_ACCEPTED_STATUSES.has(statusRaw)
   if (echoEntryId || acceptedBool || statusAccepted) {
-    return { state: 'accepted', ...(echoEntryId ? { echoEntryId } : {}) }
+    const completed = EXACT_COMPLETED_STATUSES.has(statusRaw)
+    return {
+      state: 'accepted',
+      ...(echoEntryId ? { echoEntryId } : {}),
+      ...(completed ? { completed: true } : {})
+    }
   }
   return { state: 'unknown' }
 }
@@ -224,6 +275,8 @@ export class GrokMainSessionCoordinator {
   private readonly ledger = new Map<string, MainSessionSendLedgerEntry>()
   private readonly suppressedTurns = new Map<string, SuppressedRelayTurn>()
   private readonly restoreListeners = new Set<(emission: SuppressedAssistantEmission) => void>()
+  /** Main-process authoritative Grok agent IDs per localAccountId (`RHEA-940 P2-9`). */
+  private readonly authoritativeAgentsByAccount = new Map<string, Set<string>>()
 
   constructor(options: {
     readonly userDataDir?: string
@@ -344,13 +397,55 @@ export class GrokMainSessionCoordinator {
     return this.locks.has(key)
   }
 
-  releaseByOwner(ownerId: string): number {
-    let released = 0
-    for (const [key, active] of [...this.locks.entries()]) {
-      if (active.ownerId !== ownerId) continue
-      this.releaseLockInternal(key, active.token)
-      released += 1
+  /** Records authoritative Grok agent IDs returned by main-process `listAgents` (`RHEA-940 P2-9`). */
+  recordAuthoritativeAgents(localAccountId: string, agentIds: readonly string[]): void {
+    const acc = cleanStr(localAccountId)
+    if (!acc) return
+    const next = new Set<string>()
+    for (const raw of agentIds) {
+      const id = cleanStr(raw)
+      if (id) next.add(id)
     }
+    this.authoritativeAgentsByAccount.set(acc, next)
+  }
+
+  /** Applies main-process `roster_changed` delta (`CREATED` / `DELETED`) to the authoritative set. */
+  applyAuthoritativeRosterDelta(localAccountId: string, kind: string, agentId: string): void {
+    const acc = cleanStr(localAccountId)
+    const id = cleanStr(agentId)
+    if (!acc || !id) return
+    const upper = cleanStr(kind).toUpperCase()
+    const existing = this.authoritativeAgentsByAccount.get(acc)
+    if (upper.includes('DELETED')) {
+      existing?.delete(id)
+      return
+    }
+    if (upper.includes('CREATED') || upper.includes('ADDED') || upper.includes('UPDATED')) {
+      if (existing) existing.add(id)
+    }
+  }
+
+  clearAuthoritativeAgents(localAccountId: string): void {
+    if (localAccountId === '*') {
+      this.authoritativeAgentsByAccount.clear()
+      return
+    }
+    this.authoritativeAgentsByAccount.delete(cleanStr(localAccountId))
+  }
+
+  hasAuthoritativeAgentSnapshot(localAccountId: string): boolean {
+    return this.authoritativeAgentsByAccount.has(cleanStr(localAccountId))
+  }
+
+  hasAuthoritativeAgent(localAccountId: string, agentId: string): boolean {
+    const set = this.authoritativeAgentsByAccount.get(cleanStr(localAccountId))
+    if (!set) return false
+    return set.has(cleanStr(agentId))
+  }
+
+  releaseByOwner(ownerId: string): number {
+    // Cancel matching waiters FIRST so releasing a lock owned by this owner never hands it
+    // back to another queued waiter from the same dead/navigated owner (`P2-1`).
     for (const [key, queue] of [...this.waiters.entries()]) {
       const remaining: PendingTurnWaiter[] = []
       for (const waiter of queue) {
@@ -365,26 +460,35 @@ export class GrokMainSessionCoordinator {
       if (remaining.length > 0) this.waiters.set(key, remaining)
       else this.waiters.delete(key)
     }
+    let released = 0
+    for (const [key, active] of [...this.locks.entries()]) {
+      if (active.ownerId !== ownerId) continue
+      this.releaseLockInternal(key, active.token)
+      released += 1
+    }
     return released
   }
 
   releaseByAccount(accountId: string): number {
     const all = accountId === '*'
-    let released = 0
-    for (const [key, active] of [...this.locks.entries()]) {
-      if (!all && active.accountId !== accountId) continue
-      this.releaseLockInternal(key, active.token)
-      released += 1
-    }
+    const trimmed = accountId.trim()
+    // P2-1: Abort all matching waiters BEFORE releasing locks so a queued caller NEVER
+    // acquires the lock during account logout, credential rotation, or app quit.
     for (const [key, queue] of [...this.waiters.entries()]) {
-      if (!all && !key.startsWith(`${accountId.trim()}::`)) continue
+      if (!all && !key.startsWith(`${trimmed}::`)) continue
+      this.waiters.delete(key)
       for (const waiter of queue) {
         if (waiter.settled) continue
         waiter.settled = true
         waiter.cleanup()
         waiter.resolve({ ok: false, reason: 'aborted' })
       }
-      this.waiters.delete(key)
+    }
+    let released = 0
+    for (const [key, active] of [...this.locks.entries()]) {
+      if (!all && active.accountId !== accountId) continue
+      this.releaseLockInternal(key, active.token)
+      released += 1
     }
     return released
   }
@@ -576,6 +680,9 @@ export class GrokMainSessionCoordinator {
         ) {
           continue
         }
+        const rawAssistantIds = Array.isArray(rec.assistantEntryIds)
+          ? rec.assistantEntryIds.map((v) => cleanStr(v)).filter(Boolean)
+          : []
         this.ledger.set(id, {
           grokMessageId: id,
           hubId,
@@ -585,6 +692,7 @@ export class GrokMainSessionCoordinator {
           agentId,
           state,
           ...(cleanStr(rec.echoEntryId) ? { echoEntryId: cleanStr(rec.echoEntryId) } : {}),
+          ...(rawAssistantIds.length > 0 ? { assistantEntryIds: rawAssistantIds } : {}),
           updatedAtMs:
             typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
               ? rec.updatedAtMs
@@ -703,6 +811,10 @@ export class GrokMainSessionCoordinator {
    * Exact-identifier match for `grokWatchManager.applyEntry` on `sessionId === ''`.
    * NEVER uses an activity time window: official App turns have distinct `requestId` / `entryId`
    * and therefore ALWAYS return `false` (remain visible locally).
+   *
+   * `RHEA-940 P2-5`: Once a relay turn is `'delivered'` (within the 60s revision TTL), ONLY
+   * suppress revisions of ALREADY-DELIVERED `assistantEntryIds` — NEVER drop a brand-new
+   * assistant bubble entry without a buffer!
    */
   shouldSuppressWatchAssistantEntry(
     localAccountId: string,
@@ -717,6 +829,12 @@ export class GrokMainSessionCoordinator {
     const parsedEntryId = cleanStr(parsed.entryId)
     for (const turn of this.suppressedTurns.values()) {
       if (turn.localAccountId !== acc || turn.agentId !== ag) continue
+      if (turn.status === 'delivered') {
+        if (parsedEntryId !== '' && turn.assistantEntryIds.has(parsedEntryId)) {
+          return true
+        }
+        continue
+      }
       const exactMatch =
         (parsedEntryId !== '' && turn.assistantEntryIds.has(parsedEntryId)) ||
         (parsedReqId !== '' &&
@@ -725,10 +843,57 @@ export class GrokMainSessionCoordinator {
             parsedReqId === turn.grokMessageId))
       if (!exactMatch) continue
       if (parsedEntryId) turn.assistantEntryIds.add(parsedEntryId)
-      if (turn.status === 'active' && emissionForBuffer && parsedEntryId) {
+      if (emissionForBuffer && parsedEntryId) {
         turn.bufferedEmissions.set(parsedEntryId, emissionForBuffer)
       }
       return true
+    }
+    return false
+  }
+
+  /** Returns the observed assistant entry IDs for a registered relay turn (for ID-only ledger persistence). */
+  getRelayTurnAssistantEntryIds(
+    localAccountId: string,
+    agentId: string,
+    grokMessageId: string
+  ): readonly string[] {
+    const turn = this.suppressedTurns.get(this.suppressionKey(localAccountId, agentId, grokMessageId))
+    return turn ? [...turn.assistantEntryIds] : []
+  }
+
+  /**
+   * Exact entry-ID check for `listTranscriptEntries` hydration (`RHEA-940 P2-7`).
+   * Tags only entries belonging to Hub-completed relay turns so `LunaChatPane`'s local history
+   * folding section deduplicates by exact ID without timestamp truncation.
+   */
+  isDeliveredRelayTranscriptEntry(
+    localAccountId: string,
+    agentId: string,
+    parsed: ParsedGrokTranscriptEntry
+  ): boolean {
+    const acc = cleanStr(localAccountId)
+    const ag = cleanStr(agentId)
+    const entryId = cleanStr(parsed.entryId)
+    const reqId = cleanStr(parsed.requestId)
+    for (const item of this.ledger.values()) {
+      if (item.state !== 'completed') continue
+      if (item.localAccountId !== acc || item.agentId !== ag) continue
+      if (parsed.role === 'user') {
+        if (
+          isGrokSendAnchor(parsed, item.grokMessageId) ||
+          (item.echoEntryId && entryId === item.echoEntryId) ||
+          (reqId !== '' && (reqId === item.grokMessageId || reqId === item.echoEntryId))
+        ) {
+          return true
+        }
+      } else if (parsed.role === 'assistant') {
+        if (
+          (entryId !== '' && item.assistantEntryIds?.includes(entryId)) ||
+          (reqId !== '' && (reqId === item.grokMessageId || reqId === item.echoEntryId))
+        ) {
+          return true
+        }
+      }
     }
     return false
   }

@@ -738,6 +738,7 @@ async function runGrokRpcOnce(
         const ids = agents
           .map((a) => String(a['id'] ?? a['agent_id'] ?? a['agentId'] ?? ''))
           .filter(Boolean)
+        getGrokMainSessionCoordinator().recordAuthoritativeAgents(request.accountId, ids)
         if (ids.length > 0) {
           ensureGrokAccountWatch({
             accountId: request.accountId,
@@ -898,6 +899,13 @@ async function runGrokRpcOnce(
           }
           if (item.role !== 'user' && item.role !== 'assistant') continue
           const media = resolvedMediaByIndex.get(i)
+          const relayedViaHub =
+            sessionId === '' &&
+            getGrokMainSessionCoordinator().isDeliveredRelayTranscriptEntry(
+              request.accountId,
+              request.agentId,
+              item
+            )
           hydrated.push({
             id: item.role === 'assistant' ? `grok_${item.entryId}` : item.entryId,
             clientNonce: item.clientNonce,
@@ -910,7 +918,8 @@ async function runGrokRpcOnce(
             widgets: item.widgets,
             richWidgets: item.richWidgets,
             media,
-            tools: item.role === 'assistant' && pendingTools.length ? pendingTools : undefined
+            tools: item.role === 'assistant' && pendingTools.length ? pendingTools : undefined,
+            ...(relayedViaHub ? { relayedViaHub: true } : {})
           })
           if (item.role === 'assistant') pendingTools = []
         }
@@ -1160,6 +1169,8 @@ export interface RunGrokRpcOptions {
   readonly coordinator?: GrokMainSessionCoordinator
   readonly waitTimeoutMs?: number
   readonly lockTtlMs?: number
+  /** Optional lease renewal cadence during long main-session watch/send turns (`RHEA-940 P1-A`). */
+  readonly lockRenewIntervalMs?: number
 }
 
 /** Dispatch a typed Grok RPC; on 401 refresh sand token once and retry.
@@ -1176,10 +1187,34 @@ export async function runGrokRpc(
   const scopedSignal = signal ? AbortSignal.any([signal, credentialSignal]) : credentialSignal
 
   const coordinator = options?.coordinator ?? getGrokMainSessionCoordinator()
+
+  // P1-B (`RHEA-940`): Unified main-process guard for main-session `InterruptGrokBotAgentRun`.
+  // Local "Stop" MUST hold the main-session turn lock for `(accountId, agentId, '')`;
+  // otherwise a queued/idle renderer click could kill an in-flight Web relay or Official App turn.
+  if (request.op === 'call' && request.method === 'InterruptGrokBotAgentRun') {
+    const params = asObj(request.params) ?? {}
+    const interruptSessionId = String(params['session_id'] ?? params['sessionId'] ?? '').trim()
+    const interruptAgentId = String(params['agent_id'] ?? params['agentId'] ?? '').trim()
+    if (interruptSessionId === '' && interruptAgentId) {
+      const holderOk =
+        Boolean(options?.lockOwnerId) &&
+        coordinator.isTurnMutexHeldBy(request.accountId, interruptAgentId, options!.lockOwnerId!)
+      if (!holderOk) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'grok_interrupt_not_lock_holder',
+          message: 'Cannot interrupt Grok main-session turn without holding the active turn lock'
+        }
+      }
+    }
+  }
+
   const isMainSessionSend =
     request.op === 'sendUserMessage' && (request.sessionId ?? '') === '' && Boolean(request.agentId?.trim())
   const isMainSessionWatch =
     request.op === 'watchUntilReply' && (request.sessionId ?? '') === '' && Boolean(request.agentId?.trim())
+  const lockTtlMs = options?.lockTtlMs ?? 120_000
 
   let heldLease: GrokTurnLockLease | undefined
   let handoffToWatch = false
@@ -1190,7 +1225,7 @@ export async function runGrokRpc(
       owner: 'local',
       ownerId,
       messageId: request.messageId,
-      ttlMs: options?.lockTtlMs ?? 120_000,
+      ttlMs: lockTtlMs,
       waitTimeoutMs: options?.waitTimeoutMs ?? 15_000,
       signal: scopedSignal
     })
@@ -1213,8 +1248,35 @@ export async function runGrokRpc(
       request.agentId,
       options.lockOwnerId,
       request.afterMessageId,
-      options.lockTtlMs ?? 120_000
+      lockTtlMs
     )
+  }
+
+  // P1-A (`RHEA-940`): Renew the main-session turn lock periodically while `sendUserMessage`
+  // or a long (>120s, up to 600s) local `watchUntilReply` is still active; always stop the
+  // timer on completion, error, abort, renderer destroy, or credential rotation.
+  let renewTimer: ReturnType<typeof setInterval> | undefined
+  const stopRenewal = (): void => {
+    if (renewTimer !== undefined) {
+      clearInterval(renewTimer)
+      renewTimer = undefined
+    }
+  }
+  if (heldLease && !scopedSignal.aborted) {
+    const renewIntervalMs = Math.max(
+      100,
+      options?.lockRenewIntervalMs ?? Math.floor(lockTtlMs / 3)
+    )
+    const activeLease = heldLease
+    renewTimer = setInterval(() => {
+      if (scopedSignal.aborted) {
+        stopRenewal()
+        return
+      }
+      activeLease.refreshTtl(lockTtlMs)
+    }, renewIntervalMs)
+    renewTimer.unref?.()
+    scopedSignal.addEventListener('abort', stopRenewal, { once: true })
   }
 
   try {
@@ -1234,11 +1296,13 @@ export async function runGrokRpc(
     // Keep the lock handed off to the paired renderer `watchUntilReply` ONLY if `sendUserMessage`
     // actually succeeded; on refusal/error/abort or non-paired call, release immediately.
     if (isMainSessionSend && finalRes.ok && handoffToWatch && !scopedSignal.aborted) {
-      heldLease?.refreshTtl(options?.lockTtlMs ?? 120_000)
+      heldLease?.refreshTtl(lockTtlMs)
       heldLease = undefined
     }
     return finalRes
   } finally {
+    stopRenewal()
+    scopedSignal.removeEventListener('abort', stopRenewal)
     heldLease?.release()
   }
 }

@@ -87,9 +87,35 @@ describe('GrokMainSessionCoordinator (RHEA-919 P1-11, P1-12, P1-13)', () => {
     })
     expect(busyRes).toEqual({ ok: false, reason: 'busy' })
 
-    // 4. Credential rotation releases by account immediately
+    // 4. P2-1 / Gap 2: Credential rotation (`releaseByAccount`) with an ACTIVE waiter queued
+    // MUST abort the waiter FIRST before releasing the lock so the waiter NEVER steals the lock!
+    const queuedDuringRotate = coord.acquireTurnMutex('acc-1', 'agent-1', {
+      owner: 'relay',
+      ownerId: 'njl_waiter_during_rotate',
+      messageId: 'tNu_waiter_rotate',
+      waitTimeoutMs: 5_000
+    })
     expect(coord.releaseByAccount('acc-1')).toBe(1)
+    expect(await queuedDuringRotate).toEqual({ ok: false, reason: 'aborted' })
     expect(coord.hasActiveTurnMutex('acc-1', 'agent-1')).toBe(false)
+
+    // Also verify `releaseAll()` aborts waiters FIRST before releasing locks
+    const lockForAll = await coord.acquireTurnMutex('acc-2', 'agent-2', {
+      owner: 'local',
+      ownerId: 'renderer:all',
+      messageId: 'm_all',
+      ttlMs: 10_000
+    })
+    expect(lockForAll.ok).toBe(true)
+    const waiterForAll = coord.acquireTurnMutex('acc-2', 'agent-2', {
+      owner: 'relay',
+      ownerId: 'njl_all_waiter',
+      messageId: 'tNu_all_waiter',
+      waitTimeoutMs: 5_000
+    })
+    coord.releaseAll()
+    expect(await waiterForAll).toEqual({ ok: false, reason: 'aborted' })
+    expect(coord.hasActiveTurnMutex('acc-2', 'agent-2')).toBe(false)
 
     // 5. TTL expiry self-heals stale lock
     const stale = await coord.acquireTurnMutex('acc-1', 'agent-1', {
@@ -184,14 +210,24 @@ describe('GrokMainSessionCoordinator (RHEA-919 P1-11, P1-12, P1-13)', () => {
     expect(restored).toEqual(['Reply for Hub relay'])
     expect(coord.shouldSuppressWatchAssistantEntry('acc-1', 'agent-1', relayReply)).toBe(false)
 
-    // 4. Delivered turn suppresses late revisions for short TTL, then expires cleanly
+    // 4. P2-5: Delivered turn suppresses ONLY revisions of ALREADY-DELIVERED assistantEntryIds
+    // within 60s TTL, and MUST NOT suppress a brand-new bubble entry sharing the same requestId!
     coord.registerRelayTurn({
       localAccountId: 'acc-1',
       agentId: 'agent-1',
       grokMessageId: 'tNu_relay_2',
       requestId: 'req_relay_2'
     })
+    // Record the delivered entry while turn is active
+    expect(
+      coord.shouldSuppressWatchAssistantEntry(
+        'acc-1',
+        'agent-1',
+        makeEntry({ entryId: 'asst_relay_2', requestId: 'req_relay_2', text: 'delivered text' })
+      )
+    ).toBe(true)
     coord.markRelayTurnDelivered('acc-1', 'agent-1', 'tNu_relay_2')
+    // Late revision to the SAME already-delivered entryId IS suppressed
     expect(
       coord.shouldSuppressWatchAssistantEntry(
         'acc-1',
@@ -199,6 +235,14 @@ describe('GrokMainSessionCoordinator (RHEA-919 P1-11, P1-12, P1-13)', () => {
         makeEntry({ entryId: 'asst_relay_2', requestId: 'req_relay_2', text: 'late rev' })
       )
     ).toBe(true)
+    // Brand-new follow-up bubble entryId (even with same requestId) is NOT suppressed!
+    expect(
+      coord.shouldSuppressWatchAssistantEntry(
+        'acc-1',
+        'agent-1',
+        makeEntry({ entryId: 'asst_relay_2_followup_bubble', requestId: 'req_relay_2', text: 'new bubble' })
+      )
+    ).toBe(false)
     expect(coord.shouldSuppressWatchTurnFailed('acc-1', 'agent-1', 'req_relay_2')).toBe(true)
     expect(coord.shouldSuppressWatchTurnFailed('acc-1', 'agent-1', 'req_other')).toBe(false)
 
@@ -220,8 +264,15 @@ describe('GrokMainSessionCoordinator (RHEA-919 P1-11, P1-12, P1-13)', () => {
 
     expect(inspectGrokSendStatus({ echoEntryId: 'e_1' })).toEqual({ state: 'accepted', echoEntryId: 'e_1' })
     expect(inspectGrokSendStatus({ status: 'DELIVERED' })).toEqual({ state: 'accepted' })
+    expect(inspectGrokSendStatus({ status: 'STATUS_COMPLETED' })).toEqual({ state: 'accepted', completed: true })
     expect(inspectGrokSendStatus({ status: 'REFUSED' })).toMatchObject({ state: 'refused' })
     expect(inspectGrokSendStatus({})).toEqual({ state: 'unknown' })
+    // P2-4: Negated/substring statuses MUST NOT be misclassified as accepted!
+    expect(inspectGrokSendStatus({ status: 'UNDELIVERED' })).toEqual({ state: 'unknown' })
+    expect(inspectGrokSendStatus({ status: 'NOT_ACCEPTED' })).toEqual({ state: 'unknown' })
+    expect(inspectGrokSendStatus({ status: 'NOT_DELIVERED' })).toEqual({ state: 'unknown' })
+    expect(inspectGrokSendStatus({ status: 'UNACCEPTED' })).toEqual({ state: 'unknown' })
+    expect(inspectGrokSendStatus({ delivery: 'UNDELIVERED' })).toEqual({ state: 'unknown' })
 
     const dir = makeDir()
     const coord = new GrokMainSessionCoordinator({ userDataDir: dir })

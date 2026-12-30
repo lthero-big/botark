@@ -489,6 +489,13 @@ type RelayResult =
       providerSessionId?: string
       sessionKind?: 'named' | 'main'
       acceptedAtMs?: number
+      /**
+       * Optional post-delivery settlement hook (`RHEA-940 P1-C`).
+       * Called with `true` ONLY after Hub confirms `/complete`; called with `false` on every
+       * non-confirmed exit (revoked, cancelled, secret blocked, Hub rejection, or network failure)
+       * so suppressed local watch entries can be restored instead of being lost on both sides.
+       */
+      onDeliverySettled?: (hubConfirmed: boolean) => void
     }
   | { outcome: 'failed' | 'timeout' | 'auth_expired'; acceptedAtMs?: number; errorMessage?: RelayFailureReasonCode }
   | { outcome: 'cancelled'; cancellationOutcome: 'remote_interrupted' | 'local_wait_aborted' | 'queued_cancelled' }
@@ -969,7 +976,7 @@ export class LocalRelayWorker {
           if (res['revoked'] || res['cancelRequested']) {
             revoked = Boolean(res['revoked'])
             cancelled = !res['revoked']
-            controller.abort()
+            controller.abort(revoked ? 'revoked' : 'user_cancelled')
           }
         } catch (error: unknown) {
           if (controller.signal.aborted) return
@@ -977,7 +984,7 @@ export class LocalRelayWorker {
             error instanceof DesktopHubTransportError &&
             (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 409)
           if (isTerminalRejection) {
-            controller.abort()
+            controller.abort('heartbeat_rejected')
             return
           }
           // Only count authoritative lease-renewal heartbeats toward the consecutive failure
@@ -985,7 +992,7 @@ export class LocalRelayWorker {
           if (isLeaseRenewal) {
             consecutiveRenewalFailures += 1
             if (consecutiveRenewalFailures >= MAX_CONSECUTIVE_HEARTBEAT_FAILURES) {
-              controller.abort()
+              controller.abort('heartbeat_failed')
             }
           }
         }
@@ -1031,67 +1038,112 @@ export class LocalRelayWorker {
       }
     }
 
-    await pending
-    if (revoked || !isSamePinnedTarget()) return
-    const routeKey = formatBotRouteKey(job.targetRoute)
-    if (
-      job.sessionKind === 'main' &&
-      !(this.params?.mainSessionDirectDmBotKeys?.includes(routeKey))
-    ) {
-      return
-    }
-    if (timedOut) {
-      await postWithTokenRefresh('complete', {
-        outcome: 'timeout',
-        ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
-      })
-      return
-    }
-    if (controller.signal.aborted && !cancelled) return
-    if (cancelled && result.outcome !== 'cancelled') {
-      result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
-    }
-    if (
-      result.outcome === 'completed' &&
-      (containsLocalSecret(result.replyText) ||
-        (result.providerSessionId ? containsLocalSecret(result.providerSessionId) : false))
-    ) {
-      result = { outcome: 'failed', errorMessage: 'RELAY_SECRET_BLOCKED' }
-    }
-    const finalAcceptedAtMs =
-      (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
-        ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
-        : latchedAcceptedAtMs
-    const whitelistedErrorMessage =
-      result.outcome === 'failed' || result.outcome === 'auth_expired' || result.outcome === 'timeout'
-        ? sanitizeRelayFailureReason(result.errorMessage)
-        : undefined
-    const safeErrorMessage =
-      whitelistedErrorMessage && !containsLocalSecret(whitelistedErrorMessage)
-        ? whitelistedErrorMessage
-        : undefined
-    const isMainCompletion = job.sessionKind === 'main' || (result.outcome === 'completed' && result.sessionKind === 'main')
-    const body = result.outcome === 'completed'
-      ? isMainCompletion
-        ? {
-            outcome: result.outcome,
-            replyText: result.replyText,
-            sessionKind: 'main',
-            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+    let hubDeliveryConfirmed = false
+    const settleDelivery = result.outcome === 'completed' ? result.onDeliverySettled : undefined
+    try {
+      await pending
+      if (revoked || !isSamePinnedTarget()) return
+      const routeKey = formatBotRouteKey(job.targetRoute)
+      if (
+        job.sessionKind === 'main' &&
+        !(this.params?.mainSessionDirectDmBotKeys?.includes(routeKey))
+      ) {
+        return
+      }
+      if (timedOut) {
+        await postWithTokenRefresh('complete', {
+          outcome: 'timeout',
+          ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
+        })
+        return
+      }
+      if (controller.signal.aborted && !cancelled) return
+      if (cancelled && result.outcome !== 'cancelled') {
+        result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+      }
+      if (
+        result.outcome === 'completed' &&
+        (containsLocalSecret(result.replyText) ||
+          (result.providerSessionId ? containsLocalSecret(result.providerSessionId) : false))
+      ) {
+        result = { outcome: 'failed', errorMessage: 'RELAY_SECRET_BLOCKED' }
+      }
+      const finalAcceptedAtMs =
+        (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
+          ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
+          : latchedAcceptedAtMs
+      const whitelistedErrorMessage =
+        result.outcome === 'failed' || result.outcome === 'auth_expired' || result.outcome === 'timeout'
+          ? sanitizeRelayFailureReason(result.errorMessage)
+          : undefined
+      const safeErrorMessage =
+        whitelistedErrorMessage && !containsLocalSecret(whitelistedErrorMessage)
+          ? whitelistedErrorMessage
+          : undefined
+      const isMainCompletion = job.sessionKind === 'main' || (result.outcome === 'completed' && result.sessionKind === 'main')
+      const body = result.outcome === 'completed'
+        ? isMainCompletion
+          ? {
+              outcome: result.outcome,
+              replyText: result.replyText,
+              sessionKind: 'main',
+              ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+            }
+          : {
+              outcome: result.outcome,
+              replyText: result.replyText,
+              providerSessionId: result.providerSessionId,
+              ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+            }
+        : result.outcome === 'cancelled'
+          ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
+          : {
+              outcome: result.outcome,
+              ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {}),
+              ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {})
+            }
+
+      // P1-C (`RHEA-940`): Bounded retry on transient /complete transport errors (never retry
+      // terminal 401/403/409 rejections). Mark `hubDeliveryConfirmed` ONLY after Hub confirms.
+      const maxCompleteAttempts = result.outcome === 'completed' ? 3 : 1
+      let lastCompleteError: unknown
+      for (let attempt = 1; attempt <= maxCompleteAttempts; attempt += 1) {
+        try {
+          await postWithTokenRefresh('complete', body)
+          if (result.outcome === 'completed') {
+            hubDeliveryConfirmed = true
           }
-        : {
-            outcome: result.outcome,
-            replyText: result.replyText,
-            providerSessionId: result.providerSessionId,
-            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+          lastCompleteError = undefined
+          break
+        } catch (error: unknown) {
+          lastCompleteError = error
+          const isTerminal =
+            error instanceof DesktopHubTransportError &&
+            (error.statusCode === 400 ||
+              error.statusCode === 401 ||
+              error.statusCode === 403 ||
+              error.statusCode === 404 ||
+              error.statusCode === 409)
+          if (isTerminal || attempt >= maxCompleteAttempts || !isSamePinnedTarget()) {
+            break
           }
-      : result.outcome === 'cancelled'
-        ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
-        : {
-            outcome: result.outcome,
-            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {}),
-            ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {})
-          }
-    await postWithTokenRefresh('complete', body)
+          await new Promise<void>((resolve) => {
+            const delayTimer = setTimeout(resolve, attempt * 250)
+            delayTimer.unref?.()
+          })
+        }
+      }
+      if (lastCompleteError !== undefined) {
+        throw lastCompleteError
+      }
+    } finally {
+      if (settleDelivery) {
+        try {
+          settleDelivery(hubDeliveryConfirmed)
+        } catch {
+          /* isolate settlement callback error */
+        }
+      }
+    }
   }
 }

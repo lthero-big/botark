@@ -10,8 +10,76 @@ import {
   type GrokMainSessionCoordinator
 } from '../grok/grokMainSessionCoordinator'
 import { clientForGrokAccount, watchUntilReply } from '../grok/grokRpc'
+import { compareGrokEntries, isGrokSendAnchor, transcriptEntries } from '../grok/grokTranscriptWatch'
 import type { IsolatedExecutor } from './localExecutionNode'
 import type { RelayMainSessionGrantStore } from './relayMainSessionGrantStore'
+
+/** Abort reasons that explicitly authorize an upstream `InterruptGrokBotAgentRun` (`RHEA-940 P1-B`). */
+function isExplicitUserCancelOrRevokeReason(reason: unknown): boolean {
+  return (
+    reason === 'user_cancelled' ||
+    reason === 'revoked' ||
+    reason === 'main_session_revoked' ||
+    reason === 'route_revoked'
+  )
+}
+
+/**
+ * Re-reads an already-completed main-session turn's reply from upstream transcript on retry
+ * (`RHEA-940 P1-C`) without storing message bodies in the local ledger or re-sending the prompt.
+ */
+async function recoverCompletedReplyFromTranscript(
+  client: GrokConnectClient,
+  agentId: string,
+  grokMessageId: string,
+  priorEchoEntryId: string | undefined,
+  priorAssistantEntryIds: readonly string[] | undefined,
+  signal: AbortSignal
+): Promise<{ readonly replyText: string; readonly assistantEntryIds: readonly string[] } | undefined> {
+  if (typeof client.listTranscriptEntries !== 'function') return undefined
+  try {
+    const rawPage = await client.listTranscriptEntries({ agentId, sessionId: '', limit: 30 }, signal)
+    const entries = transcriptEntries(rawPage, agentId, '').sort(compareGrokEntries)
+    if (entries.length === 0) return undefined
+
+    const knownAssistantIds = new Set((priorAssistantEntryIds ?? []).filter(Boolean))
+    const matchedById = entries.filter(
+      (e) =>
+        e.role === 'assistant' &&
+        (knownAssistantIds.has(e.entryId) ||
+          (e.requestId && (e.requestId === grokMessageId || (priorEchoEntryId && e.requestId === priorEchoEntryId))))
+    )
+    if (matchedById.length > 0) {
+      const text = matchedById.map((e) => e.text.trim()).filter(Boolean).join('\n\n')
+      if (text) {
+        return { replyText: text, assistantEntryIds: matchedById.map((e) => e.entryId).filter(Boolean) }
+      }
+    }
+
+    // Fallback: find the user anchor for `grokMessageId` / `priorEchoEntryId` and collect consecutive
+    // assistant entries before the next user message.
+    const anchorIdx = entries.findIndex(
+      (e) =>
+        e.role === 'user' &&
+        (isGrokSendAnchor(e, grokMessageId) || (priorEchoEntryId ? e.entryId === priorEchoEntryId : false))
+    )
+    if (anchorIdx < 0) return undefined
+    const followingAssistants: typeof entries = []
+    for (let i = anchorIdx + 1; i < entries.length; i += 1) {
+      const item = entries[i]!
+      if (item.role === 'user') break
+      if (item.role === 'assistant') followingAssistants.push(item)
+    }
+    const text = followingAssistants.map((e) => e.text.trim()).filter(Boolean).join('\n\n')
+    if (!text) return undefined
+    return {
+      replyText: text,
+      assistantEntryIds: followingAssistants.map((e) => e.entryId).filter(Boolean)
+    }
+  } catch {
+    return undefined
+  }
+}
 
 type GrokBindingLookup =
   | ReadonlyMap<string, LocalExecutionBinding>
@@ -189,7 +257,7 @@ export function grokRelay(
 
     let acceptedAtMs: number | undefined
     let registeredSuppression = false
-    let deliveredToHub = false
+    let handedOffSettlement = false
     let turnAfterUpdatedSeq: string | undefined
 
     try {
@@ -212,16 +280,66 @@ export function grokRelay(
         return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
       }
 
-      // P1-12: Check persistent send ledger BEFORE sending to prevent post-crash double delivery.
+      // P1-12 / RHEA-940 P1-C & P2-6: Check persistent send ledger BEFORE sending to prevent
+      // post-crash or retry double delivery.
       const priorEntry = coordinator.getSendLedgerEntry(grokMessageId)
       let alreadyAcceptedByPlatform = false
       let recoveredEchoEntryId = priorEntry?.echoEntryId
 
       if (priorEntry) {
         if (priorEntry.state === 'completed') {
+          // P1-C: On retry of an already-completed turn, re-read its reply from upstream
+          // transcript instead of failing with `MAIN_SESSION_SEND_STATUS_UNKNOWN`.
+          const recovered = await recoverCompletedReplyFromTranscript(
+            client,
+            agentId,
+            grokMessageId,
+            priorEntry.echoEntryId,
+            priorEntry.assistantEntryIds,
+            signal
+          )
+          if (signal.aborted) {
+            return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+          }
+          if (recovered) {
+            const recoveredAcceptedAtMs = priorEntry.updatedAtMs || now()
+            await report({ phase: 'accepted_by_platform', acceptedAtMs: recoveredAcceptedAtMs })
+            return {
+              outcome: 'completed',
+              replyText: recovered.replyText,
+              sessionKind: 'main',
+              acceptedAtMs: recoveredAcceptedAtMs,
+              onDeliverySettled: (hubConfirmed: boolean) => {
+                if (hubConfirmed) {
+                  coordinator.recordSendLedgerState(
+                    {
+                      grokMessageId,
+                      hubId: lease.targetRoute.hubId,
+                      accountId: lease.targetRoute.accountId,
+                      routeKey,
+                      localAccountId,
+                      agentId,
+                      state: 'completed',
+                      ...(priorEntry.echoEntryId ? { echoEntryId: priorEntry.echoEntryId } : {}),
+                      ...(recovered.assistantEntryIds.length > 0
+                        ? { assistantEntryIds: recovered.assistantEntryIds }
+                        : {})
+                    },
+                    false
+                  )
+                }
+              }
+            }
+          }
           return { outcome: 'failed', errorMessage: 'MAIN_SESSION_SEND_STATUS_UNKNOWN' }
         }
-        if (priorEntry.state === 'sending' || priorEntry.state === 'accepted') {
+        // P2-6: Also check `getSendStatus` when prior state is `'failed'` (upstream had accepted
+        // the send before the turn failed) — NEVER blindly resend with the same `grokMessageId`.
+        if (
+          priorEntry.state === 'sending' ||
+          priorEntry.state === 'accepted' ||
+          priorEntry.state === 'failed'
+        ) {
           let statusRaw: unknown
           try {
             statusRaw = await client.getSendStatus(
@@ -256,6 +374,47 @@ export function grokRelay(
               },
               false
             )
+            // If upstream already completed the reply, attempt immediate transcript recovery
+            // before opening a watch stream.
+            if (statusCheck.completed) {
+              const recovered = await recoverCompletedReplyFromTranscript(
+                client,
+                agentId,
+                grokMessageId,
+                recoveredEchoEntryId,
+                priorEntry.assistantEntryIds,
+                signal
+              )
+              if (recovered) {
+                await report({ phase: 'accepted_by_platform', acceptedAtMs })
+                return {
+                  outcome: 'completed',
+                  replyText: recovered.replyText,
+                  sessionKind: 'main',
+                  acceptedAtMs,
+                  onDeliverySettled: (hubConfirmed: boolean) => {
+                    if (hubConfirmed) {
+                      coordinator.recordSendLedgerState(
+                        {
+                          grokMessageId,
+                          hubId: lease.targetRoute.hubId,
+                          accountId: lease.targetRoute.accountId,
+                          routeKey,
+                          localAccountId,
+                          agentId,
+                          state: 'completed',
+                          ...(recoveredEchoEntryId ? { echoEntryId: recoveredEchoEntryId } : {}),
+                          ...(recovered.assistantEntryIds.length > 0
+                            ? { assistantEntryIds: recovered.assistantEntryIds }
+                            : {})
+                        },
+                        false
+                      )
+                    }
+                  }
+                }
+              }
+            }
           } else if (statusCheck.state === 'refused') {
             coordinator.recordSendLedgerState(
               {
@@ -397,9 +556,77 @@ export function grokRelay(
             registeredSuppression = false
             return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
           }
-          coordinator.clearSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
-          registeredSuppression = false
-          return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
+          // P1-D (`RHEA-940`): Lost response / transport error during `sendUserMessage` (NOT an
+          // explicit refusal) MUST query `getSendStatus` first! Resume waiting if accepted, or
+          // fail closed with `MAIN_SESSION_SEND_STATUS_UNKNOWN` (NEVER `NODE_EXECUTION_FAILED`).
+          try {
+            const statusRaw = await client.getSendStatus(
+              { agentId, sessionId: '', messageId: grokMessageId },
+              signal
+            )
+            const statusCheck = inspectGrokSendStatus(statusRaw)
+            if (statusCheck.state === 'accepted') {
+              acceptedAtMs = now()
+              const statusEchoId = statusCheck.echoEntryId
+              if (statusEchoId) {
+                coordinator.bindRelayTurnIdentifiers({
+                  localAccountId,
+                  agentId,
+                  grokMessageId,
+                  echoEntryId: statusEchoId
+                })
+              }
+              coordinator.recordSendLedgerState(
+                {
+                  grokMessageId,
+                  hubId: lease.targetRoute.hubId,
+                  accountId: lease.targetRoute.accountId,
+                  routeKey,
+                  localAccountId,
+                  agentId,
+                  state: 'accepted',
+                  ...(statusEchoId ? { echoEntryId: statusEchoId } : {})
+                },
+                false
+              )
+              await report({ phase: 'accepted_by_platform', acceptedAtMs })
+              alreadyAcceptedByPlatform = true
+            } else if (statusCheck.state === 'refused') {
+              coordinator.recordSendLedgerState(
+                {
+                  grokMessageId,
+                  hubId: lease.targetRoute.hubId,
+                  accountId: lease.targetRoute.accountId,
+                  routeKey,
+                  localAccountId,
+                  agentId,
+                  state: 'refused'
+                },
+                false
+              )
+              coordinator.clearSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+              registeredSuppression = false
+              return { outcome: 'failed', errorMessage: 'PROVIDER_TURN_FAILED' }
+            } else {
+              coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+              registeredSuppression = false
+              return { outcome: 'failed', errorMessage: 'MAIN_SESSION_SEND_STATUS_UNKNOWN' }
+            }
+          } catch (statusErr) {
+            if (signal.aborted) {
+              coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+              registeredSuppression = false
+              return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+            }
+            if (isGrokAuthFailure(statusErr)) {
+              coordinator.clearSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+              registeredSuppression = false
+              return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
+            }
+            coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+            registeredSuppression = false
+            return { outcome: 'failed', errorMessage: 'MAIN_SESSION_SEND_STATUS_UNKNOWN' }
+          }
         }
       } else {
         await report({ phase: 'accepted_by_platform', acceptedAtMs })
@@ -481,26 +708,47 @@ export function grokRelay(
           return { outcome: 'failed', errorMessage: 'MAIN_SESSION_AUTH_REVOKED', acceptedAtMs }
         }
 
-        coordinator.recordSendLedgerState(
-          {
-            grokMessageId,
-            hubId: lease.targetRoute.hubId,
-            accountId: lease.targetRoute.accountId,
-            routeKey,
-            localAccountId,
-            agentId,
-            state: 'completed',
-            ...(watched.echoEntryId ? { echoEntryId: watched.echoEntryId } : {})
-          },
-          false
+        const assistantEntryIds = coordinator.getRelayTurnAssistantEntryIds(
+          localAccountId,
+          agentId,
+          grokMessageId
         )
-        coordinator.markRelayTurnDelivered(localAccountId, agentId, grokMessageId)
-        deliveredToHub = true
+        const finalEchoId = watched.echoEntryId || recoveredEchoEntryId
+
+        // P1-C (`RHEA-940`): Do NOT clear/mark local watch suppression as delivered until
+        // Hub actually confirms `/complete`! `LocalRelayWorker` invokes `onDeliverySettled`
+        // in its `finally` block across every outcome (confirmed, revoked, cancelled, secret
+        // blocked, or transport failure).
+        handedOffSettlement = true
+        let settled = false
         return {
           outcome: 'completed',
           replyText,
           sessionKind: 'main',
-          acceptedAtMs
+          acceptedAtMs,
+          onDeliverySettled: (hubConfirmed: boolean) => {
+            if (settled) return
+            settled = true
+            if (hubConfirmed) {
+              coordinator.recordSendLedgerState(
+                {
+                  grokMessageId,
+                  hubId: lease.targetRoute.hubId,
+                  accountId: lease.targetRoute.accountId,
+                  routeKey,
+                  localAccountId,
+                  agentId,
+                  state: 'completed',
+                  ...(finalEchoId ? { echoEntryId: finalEchoId } : {}),
+                  ...(assistantEntryIds.length > 0 ? { assistantEntryIds } : {})
+                },
+                false
+              )
+              coordinator.markRelayTurnDelivered(localAccountId, agentId, grokMessageId)
+            } else {
+              coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+            }
+          }
         }
       } catch (err) {
         if (signal.aborted) {
@@ -509,25 +757,49 @@ export function grokRelay(
             coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
             registeredSuppression = false
           }
-          // Risk ⑥: Only attempt remote interrupt while still holding the turn mutex and turn was accepted.
+          // P1-B (`RHEA-940`) & Risk ⑥: ONLY trigger upstream `InterruptGrokBotAgentRun` on
+          // explicit user cancel or revocation — NEVER on timeout, lease expiry, or disconnect —
+          // and ONLY while holding the turn mutex AND verifying our own turn has not already ended.
+          const allowUpstreamInterrupt = isExplicitUserCancelOrRevokeReason(signal.reason)
           if (
+            allowUpstreamInterrupt &&
             acceptedAtMs !== undefined &&
             coordinator.isTurnMutexHeldBy(localAccountId, agentId, lease.leaseId, grokMessageId)
           ) {
-            try {
-              await client.unary(
-                'InterruptGrokBotAgentRun',
-                {
-                  agent_id: agentId,
-                  session_id: '',
-                  reason: 'user_interrupt'
-                },
-                'grokbot',
-                AbortSignal.timeout(4_000)
-              )
-              return { outcome: 'cancelled', cancellationOutcome: 'remote_interrupted' }
-            } catch {
-              return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+            let ownTurnStillRunning = true
+            if (typeof client.getSendStatus === 'function') {
+              try {
+                const statusRaw = await client.getSendStatus(
+                  { agentId, sessionId: '', messageId: grokMessageId },
+                  AbortSignal.timeout(2_000)
+                )
+                const statusCheck = inspectGrokSendStatus(statusRaw)
+                if (
+                  statusCheck.state === 'refused' ||
+                  (statusCheck.state === 'accepted' && statusCheck.completed)
+                ) {
+                  ownTurnStillRunning = false
+                }
+              } catch {
+                /* best effort status probe; proceed while mutex is held for this in-flight turn */
+              }
+            }
+            if (ownTurnStillRunning) {
+              try {
+                await client.unary(
+                  'InterruptGrokBotAgentRun',
+                  {
+                    agent_id: agentId,
+                    session_id: '',
+                    reason: 'user_interrupt'
+                  },
+                  'grokbot',
+                  AbortSignal.timeout(4_000)
+                )
+                return { outcome: 'cancelled', cancellationOutcome: 'remote_interrupted' }
+              } catch {
+                return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+              }
             }
           }
           return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
@@ -542,7 +814,7 @@ export function grokRelay(
         return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED', acceptedAtMs }
       }
     } finally {
-      if (registeredSuppression && !deliveredToHub) {
+      if (registeredSuppression && !handedOffSettlement) {
         if (acceptedAtMs !== undefined) {
           coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
         } else {
