@@ -313,9 +313,10 @@ fn test_rhea_767_vectors_schema_and_orthogonal_capability_matrix() {
             "catalog_only_manual_bridge"
         );
     }
-    // Auto-collab policy allows verified isolated-session local providers (`gemini-web`, `grok`, `meta-muse`)
-    // while strictly blocking `dot` (Calpico) and other unverified local providers (`RHEA-789`).
-    for p in ["gemini-web", "grok", "meta-muse"] {
+    // Auto-collab policy allows verified isolated-session local providers (`gemini-web`, `meta-muse`)
+    // while strictly blocking `grok` (Scheme B / RHEA-923: no isolated fresh session), `dot` (Calpico),
+    // and other unverified local providers.
+    for p in ["gemini-web", "meta-muse"] {
         assert!(
             supports_local_auto_collab_relay(p),
             "{p} must support verified isolated auto-collab"
@@ -325,7 +326,7 @@ fn test_rhea_767_vectors_schema_and_orthogonal_capability_matrix() {
             "remote_isolated_relay"
         );
     }
-    for p in ["dot", "hark", "antigravity", "cue", "today", "orca", "ds-bot"] {
+    for p in ["grok", "dot", "hark", "antigravity", "cue", "today", "orca", "ds-bot"] {
         assert!(
             !supports_local_auto_collab_relay(p),
             "{p} must NOT support blanket auto-collab"
@@ -474,15 +475,20 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     let hark_rk = format!("{}::hark::acct_r769_owner::local-hark-1", hub_id);
 
     // Verify orthogonal capability fields on directory items:
-    // grok & meta-muse have directDmCapability=remote_isolated_relay and acceptsDelegation=false
-    // (explicit direct-DM-only opt-out); dot & hark stay catalog_only_manual_bridge + acceptsDelegation=false!
+    // meta-muse has directDmCapability=remote_isolated_relay + executionCapability=remote_isolated_relay;
+    // grok has directDmCapability=remote_isolated_relay + executionCapability=catalog_only_manual_bridge
+    // (Scheme B / RHEA-923: main-session-only, never auto-collab);
+    // dot & hark stay catalog_only_manual_bridge + acceptsDelegation=false!
     let registered_bots = reg_resp["bots"].as_array().unwrap();
-    for rk in [&grok_rk, &muse_rk] {
-        let b = registered_bots.iter().find(|x| x["routeKey"] == *rk).unwrap();
-        assert_eq!(b["directDmCapability"], "remote_isolated_relay");
-        assert_eq!(b["executionCapability"], "remote_isolated_relay");
-        assert_eq!(b["acceptsDelegation"], false);
-    }
+    let b_muse = registered_bots.iter().find(|x| x["routeKey"] == muse_rk).unwrap();
+    assert_eq!(b_muse["directDmCapability"], "remote_isolated_relay");
+    assert_eq!(b_muse["executionCapability"], "remote_isolated_relay");
+    assert_eq!(b_muse["acceptsDelegation"], false);
+    let b_grok = registered_bots.iter().find(|x| x["routeKey"] == grok_rk).unwrap();
+    assert_eq!(b_grok["directDmCapability"], "remote_isolated_relay");
+    assert_eq!(b_grok["executionCapability"], "catalog_only_manual_bridge");
+    assert_eq!(b_grok["acceptsDelegation"], false);
+    assert_eq!(b_grok["mainSessionDirectDmAuthorized"], false);
     for rk in [&dot_rk, &hark_rk] {
         let b = registered_bots.iter().find(|x| x["routeKey"] == *rk).unwrap();
         assert_eq!(b["directDmCapability"], "catalog_only_manual_bridge");
@@ -492,7 +498,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
 
     // Node reports online with directDmBotKeys containing grok, muse, gw, AND spoofed dot/hark;
     // exposedBotKeys containing gw AND spoofed hark.
-    // Server must strip dot/hark from directDmBotKeys and strip hark from exposedBotKeys!
+    // Server must strip grok (main-session-only) and dot/hark from directDmBotKeys, and strip hark from exposedBotKeys!
     let (st, node_resp) = post_json(
         &client,
         &format!("{}/nodes/status", api),
@@ -511,12 +517,19 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     assert_eq!(st, 200, "{node_resp}");
     let exp_keys = node_resp["node"]["exposedBotKeys"].as_array().unwrap();
     assert_eq!(exp_keys, &vec![json!(gw_rk)]);
+    // P0-1: Legacy Grok key is echoed in the owner heartbeat response `directDmBotKeys`
+    // (no execution authority; dot/hark still stripped) while persisted state strips Grok.
     let dm_keys = node_resp["node"]["directDmBotKeys"].as_array().unwrap();
     assert_eq!(dm_keys.len(), 3);
+    assert!(dm_keys.contains(&json!(grok_rk)));
+    assert!(dm_keys.contains(&json!(muse_rk)));
+    assert!(dm_keys.contains(&json!(gw_rk)));
     assert!(!dm_keys.contains(&json!(dot_rk)));
     assert!(!dm_keys.contains(&json!(hark_rk)));
 
-    // Verify orthogonal availability API: grok has directDmAvailable=true, autoCollabAvailable=false!
+    // Verify orthogonal availability API:
+    // - meta-muse has directDmAvailable=true (Named), autoCollabAvailable=false
+    // - unauthorized grok has directDmAvailable=false, directDmState="main_session_auth_required"
     let (_, av_resp) = get_json(
         &client,
         &format!("{}/directory/bots/availability", api),
@@ -524,11 +537,15 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     )
     .await;
     let av_bots = av_resp["bots"].as_array().unwrap();
+    let muse_av = av_bots.iter().find(|b| b["routeKey"] == muse_rk).unwrap();
+    assert_eq!(muse_av["availability"]["directDmAvailable"], true);
+    assert_eq!(muse_av["availability"]["directDmState"], "local_online");
+    assert_eq!(muse_av["availability"]["autoCollabAvailable"], false);
+    assert_eq!(muse_av["availability"]["isAvailable"], false);
     let grok_av = av_bots.iter().find(|b| b["routeKey"] == grok_rk).unwrap();
-    assert_eq!(grok_av["availability"]["directDmAvailable"], true);
-    assert_eq!(grok_av["availability"]["directDmState"], "local_online");
+    assert_eq!(grok_av["availability"]["directDmAvailable"], false);
+    assert_eq!(grok_av["availability"]["directDmState"], "main_session_auth_required");
     assert_eq!(grok_av["availability"]["autoCollabAvailable"], false);
-    assert_eq!(grok_av["availability"]["isAvailable"], false);
     let dot_av = av_bots.iter().find(|b| b["routeKey"] == dot_rk).unwrap();
     assert_eq!(dot_av["availability"]["directDmAvailable"], false);
     assert_eq!(
@@ -541,7 +558,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/direct", api),
         &tok_attacker,
-        json!({ "targetRouteKey": grok_rk }),
+        json!({ "targetRouteKey": muse_rk }),
     )
     .await;
     assert_eq!(st, 403, "{att_dm_err}");
@@ -552,7 +569,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/direct", api),
         &tok_web,
-        json!({ "targetRouteKey": grok_rk }),
+        json!({ "targetRouteKey": muse_rk }),
     )
     .await;
     assert_eq!(st, 201, "{dm1}");
@@ -567,7 +584,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/direct", api),
         &tok_mac,
-        json!({ "targetRouteKey": grok_rk }),
+        json!({ "targetRouteKey": muse_rk }),
     )
     .await;
     assert_eq!(st, 200, "{dm2}");
@@ -578,7 +595,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/direct", api),
         &tok_android,
-        json!({ "targetRouteKey": grok_rk }),
+        json!({ "targetRouteKey": muse_rk }),
     )
     .await;
     assert_eq!(st, 200, "{dm3}");
@@ -591,7 +608,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &claim_url,
         &tok_mac,
-        json!({"waitMs": 0, "directDmBotKeys": [grok_rk]}),
+        json!({"waitMs": 0, "directDmBotKeys": [muse_rk]}),
     )
     .await;
     assert_eq!(status, 200);
@@ -600,7 +617,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &claim_url,
         &tok_mac,
-        json!({"waitMs": 25000, "directDmBotKeys": [grok_rk, muse_rk]}),
+        json!({"waitMs": 25000, "directDmBotKeys": [muse_rk, gw_rk]}),
     );
     let mut claim = Box::pin(claim);
     use tokio::time::{timeout, Duration};
@@ -611,7 +628,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/{}/messages", api, conv_id),
         &tok_web,
-        json!({ "text": "Hello Grok from Web turn 1" }),
+        json!({ "text": "Hello Muse from Web turn 1" }),
     )
     .await;
     assert_eq!(st, 201, "{msg1}");
@@ -649,15 +666,15 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &tok_mac,
         json!({
             "outcome": "completed",
-            "replyText": "Grok reply turn 1",
-            "providerSessionId": "grok_dm_iso_sess_001",
+            "replyText": "Muse reply turn 1",
+            "providerSessionId": "muse_dm_iso_sess_001",
             "acceptedAtMs": now_ms()
         }),
     )
     .await;
     assert_eq!(st, 200, "{comp1}");
     assert_eq!(comp1["jobPurpose"], "direct_dm");
-    assert_eq!(comp1["providerSessionIdBound"], "grok_dm_iso_sess_001");
+    assert_eq!(comp1["providerSessionIdBound"], "muse_dm_iso_sess_001");
     assert_eq!(
         comp1["replyMessage"]["metadata"]["kind"],
         "direct_dm_local_relay_reply"
@@ -668,11 +685,11 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/conversations/direct", api),
         &tok_android,
-        json!({ "targetRouteKey": grok_rk }),
+        json!({ "targetRouteKey": muse_rk }),
     )
     .await;
     assert_eq!(st, 200);
-    assert_eq!(dm_recheck["providerSessionId"], "grok_dm_iso_sess_001");
+    assert_eq!(dm_recheck["providerSessionId"], "muse_dm_iso_sess_001");
 
     let (st, msg2) = post_json(
         &client,
@@ -681,7 +698,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         json!({
             "replyToMessageId": msg1["data"]["messageId"],
             "references": [{"sourceHubId": hub_id, "sourceConversationId": conv_id, "sourceMessageId": msg1["data"]["messageId"],
-                "selection": {"version":1,"exact":"Grok from Web","start":6,"end":19}}],
+                "selection": {"version":1,"exact":"Muse from Web","start":6,"end":19}}],
             "text": "Follow up turn 2 from Android" }),
     )
     .await;
@@ -690,12 +707,12 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
         &client,
         &format!("{}/claim", jobs_url),
         &tok_mac,
-        json!({ "waitMs": 500, "directDmBotKeys": [grok_rk] }),
+        json!({ "waitMs": 500, "directDmBotKeys": [muse_rk] }),
     )
     .await;
     assert_eq!(st, 200, "{cl2}");
-    assert_eq!(cl2["leases"][0]["authorizedExcerpts"], json!(["Grok from Web"]));
-    assert_eq!(cl2["leases"][0]["providerSessionId"], "grok_dm_iso_sess_001");
+    assert_eq!(cl2["leases"][0]["authorizedExcerpts"], json!(["Muse from Web"]));
+    assert_eq!(cl2["leases"][0]["providerSessionId"], "muse_dm_iso_sess_001");
 
     // 5. Dot Calpico DM stays catalog_only_manual_bridge (0 relay jobs enqueued)
     let (st, dot_dm) = post_json(
@@ -745,7 +762,7 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     )
     .await;
     assert_eq!(st, 403, "{del_grok}");
-    assert_eq!(del_grok["code"], "DELEGATION_DENIED");
+    assert_eq!(del_grok["code"], "CAPABILITY_RESTRICTED_MANUAL_BRIDGE");
 
     let (st, del_muse) = post_json(
         &client,
@@ -912,6 +929,35 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
     let muse_rk = format!("{}::meta-muse::acct_r769_off_owner::local-muse-off", hub_id);
     let grok_rk = format!("{}::grok::acct_r769_off_owner::local-grok-off", hub_id);
 
+    // Authorize grok Main Session Direct DM while Mac node is online, then mark node offline.
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{}/nodes/status", api),
+            &tok_mac,
+            json!({
+                "nodeId": node_id,
+                "displayName": "Synth Mac Online",
+                "platform": "mac",
+                "status": "online"
+            }),
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        patch_json(
+            &client,
+            &format!("{}/directory/bots/{}", api, encode_route_key(&grok_rk)),
+            &tok_mac,
+            json!({ "mainSessionDirectDmAuthorized": true }),
+        )
+        .await
+        .0,
+        200
+    );
+
     assert_eq!(
         post_json(
             &client,
@@ -922,7 +968,8 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
                 "displayName": "Synth Mac Offline",
                 "platform": "mac",
                 "status": "offline",
-                "directDmBotKeys": [muse_rk, grok_rk],
+                "directDmBotKeys": [muse_rk],
+                "mainSessionDirectDmBotKeys": [grok_rk],
                 "offlineReason": "lid_closed"
             }),
         )
@@ -1065,7 +1112,8 @@ async fn test_queued_offline_full_lifecycle_restart_recovery_cancel_revoke_and_r
                 "displayName": "Synth Mac Offline",
                 "platform": "mac",
                 "status": "offline",
-                "directDmBotKeys": [muse_rk, grok_rk]
+                "directDmBotKeys": [muse_rk],
+                "mainSessionDirectDmBotKeys": [grok_rk]
             }),
         )
         .await
@@ -1308,9 +1356,9 @@ async fn test_streaming_progress_preview_throttling_timeout_and_accepted_fence()
         &format!("{}/directory/bots", api),
         &tok_mac,
         json!({
-            "providerId": "grok",
-            "botId": "local-grok-stream",
-            "displayName": "Synth Grok Stream",
+            "providerId": "meta-muse",
+            "botId": "local-muse-stream",
+            "displayName": "Synth Muse Stream",
             "locality": "desktop_local_node",
             "executionNodeId": node_id,
             "visibilityScope": "owner_only",
@@ -1319,7 +1367,7 @@ async fn test_streaming_progress_preview_throttling_timeout_and_accepted_fence()
     )
     .await;
     assert_eq!(st, 201);
-    let grok_rk = format!("{}::grok::acct_r769_str_owner::local-grok-stream", hub_id);
+    let grok_rk = format!("{}::meta-muse::acct_r769_str_owner::local-muse-stream", hub_id);
 
     assert_eq!(
         post_json(

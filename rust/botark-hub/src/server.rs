@@ -4720,6 +4720,18 @@ async fn handle_register_bot(
     )?;
     let obj = parse_json_object(body)?;
     assert_directory_minimal_metadata(&obj)?;
+    // P1-1: POST /bots MUST NEVER enable mainSessionDirectDmAuthorized.
+    if obj
+        .get("mainSessionDirectDmAuthorized")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Err(HubError::new(
+            "MAIN_SESSION_NOT_AUTHORIZED",
+            "mainSessionDirectDmAuthorized cannot be enabled via POST /bots; use device-bound PATCH",
+            StatusCode::FORBIDDEN,
+        ));
+    }
     let caps = obj.get("capabilities").and_then(|v| v.as_array()).map(|a| {
         a.iter()
             .filter_map(|x| x.as_str().map(String::from))
@@ -4991,6 +5003,15 @@ async fn handle_report_node(
                 .collect()
         })
         .unwrap_or_default();
+    let main_session_direct_dm_keys = obj
+        .get("mainSessionDirectDmBotKeys")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let catalog_keys = obj
         .get("catalogBotKeys")
         .and_then(|v| v.as_array())
@@ -5016,7 +5037,7 @@ async fn handle_report_node(
                 HubError::invalid_input("relayMediaCapabilities must be a valid object")
             })?),
         };
-    let node = state.hub.report_execution_node_status_v3(
+    let node = state.hub.report_execution_node_status_v4(
         &ctx,
         obj.get("nodeId").and_then(|v| v.as_str()).unwrap_or(""),
         obj.get("displayName")
@@ -5026,6 +5047,7 @@ async fn handle_report_node(
         obj.get("status").and_then(|v| v.as_str()).unwrap_or("offline"),
         keys,
         direct_dm_keys,
+        main_session_direct_dm_keys,
         catalog_keys,
         obj.get("offlineReason")
             .and_then(|v| v.as_str())

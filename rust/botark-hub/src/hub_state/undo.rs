@@ -57,6 +57,7 @@ pub(super) struct BotUndo {
     projections: Vec<Projection>,
     jobs: Vec<JobChange>,
     pub nodes: Vec<(usize, usize)>,
+    pub main_session_nodes: Vec<(usize, usize)>,
     pub grants: Vec<usize>,
 }
 const _: () = assert!(std::mem::size_of::<BotUndo>() < 4096);
@@ -127,6 +128,7 @@ impl BotUndo {
             projections,
             jobs,
             nodes: vec![],
+            main_session_nodes: vec![],
             grants: vec![],
         }
     }
@@ -169,6 +171,11 @@ impl BotUndo {
         for (i, k) in self.nodes {
             log.execution_nodes[i]
                 .exposed_bot_keys
+                .insert(k, self.bot.route_key.clone());
+        }
+        for (i, k) in self.main_session_nodes {
+            log.execution_nodes[i]
+                .main_session_direct_dm_bot_keys
                 .insert(k, self.bot.route_key.clone());
         }
         log.protected_bot_names

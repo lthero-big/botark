@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import {
   DEFAULT_NODE_HEARTBEAT_TIMEOUT_MS,
+  localDirectDmRelayReady,
+  localRelayReady,
   resolveBotAvailability,
   resolveEffectiveLocality,
   resolveHubBotAvailability,
-  resolvePlatformTier
+  resolveIsolatedFreshSessionSupported,
+  resolvePlatformTier,
+  supportsLocalAutoCollabRelay,
+  supportsLocalMainSessionDirectDm
 } from './botAvailability.ts'
 import type { HubBotDirectoryItem, HubExecutionNodeStatus } from './types.ts'
 
@@ -284,5 +289,150 @@ describe('Orthogonal Bot Availability State Machine (RHEA-658)', () => {
     expect(geminiResolved.state).toBe('cloud_ready')
     expect(geminiResolved.isAvailable).toBe(true)
     expect(geminiResolved.localNodeIndependent).toBe(true)
+  })
+})
+
+describe('Scheme B Main Session Direct DM Availability Contract (RHEA-923)', () => {
+  const grokRouteKey = 'hub-synth::grok::acct_synth::grok-1'
+  const baseGrokBot: HubBotDirectoryItem = {
+    route: { hubId: 'hub-synth', providerId: 'grok', accountId: 'acct_synth', botId: 'grok-1' },
+    routeKey: grokRouteKey,
+    tenantId: 'default',
+    providerId: 'grok',
+    displayName: 'Grok',
+    accountAlias: 'Synth',
+    locality: 'desktop_local_node',
+    executionNodeId: 'node_mac_1',
+    visibilityScope: 'owner_only',
+    connectorState: 'ready',
+    executionCapability: 'catalog_only_manual_bridge',
+    directDmCapability: 'remote_isolated_relay',
+    onlineStatus: 'online',
+    capabilities: ['reasoning'],
+    acceptsDelegation: false,
+    enabled: true,
+    disambiguationLabel: 'Grok (Synth)',
+    collaborationMode: 'isolated_account'
+  }
+
+  const onlineNodeBase: HubExecutionNodeStatus = {
+    hubId: 'hub-synth',
+    tenantId: 'default',
+    accountId: 'acct_synth',
+    ownerId: 'usr_synth',
+    nodeId: 'node_mac_1',
+    displayName: 'Synth Mac',
+    platform: 'mac',
+    status: 'online',
+    exposedBotKeys: [],
+    directDmBotKeys: [],
+    mainSessionDirectDmBotKeys: [],
+    lastHeartbeatAtMs: NOW - 5_000
+  }
+
+  it('removes grok from auto-collab, marks isolatedFreshSessionSupported=false, and defaults legacy bots fail-closed', () => {
+    expect(supportsLocalAutoCollabRelay('grok')).toBe(false)
+    expect(supportsLocalAutoCollabRelay('gemini-web')).toBe(true)
+    expect(supportsLocalAutoCollabRelay('meta-muse')).toBe(true)
+    expect(supportsLocalMainSessionDirectDm('grok')).toBe(true)
+    expect(supportsLocalMainSessionDirectDm('meta-muse')).toBe(false)
+    expect(resolveIsolatedFreshSessionSupported('grok', 'desktop_local_node')).toBe(false)
+    expect(resolveIsolatedFreshSessionSupported('meta-muse', 'desktop_local_node')).toBe(true)
+    expect(resolveIsolatedFreshSessionSupported('gemini', 'cloud_bot')).toBeUndefined()
+
+    // Legacy Grok directory entry omitting all new Scheme B fields MUST fail closed
+    const legacyNodeWithOldKeys: HubExecutionNodeStatus = {
+      ...onlineNodeBase,
+      exposedBotKeys: [grokRouteKey],
+      directDmBotKeys: [grokRouteKey]
+    }
+    const resolved = resolveHubBotAvailability({
+      bot: baseGrokBot,
+      nodes: [legacyNodeWithOldKeys],
+      nowMs: NOW
+    })
+    expect(resolved.isolatedFreshSessionSupported).toBe(false)
+    expect(resolved.mainSessionDirectDmAuthorized).toBe(false)
+    expect(resolved.mainSessionAuthVersion).toBe(0)
+    expect(resolved.directDmAvailable).toBe(false)
+    expect(resolved.directDmState).toBe('main_session_auth_required')
+    expect(resolved.directDmSessionKind).toBeUndefined()
+    expect(resolved.autoCollabAvailable).toBe(false)
+    expect(localDirectDmRelayReady(baseGrokBot, [legacyNodeWithOldKeys], NOW)).toBe(false)
+    expect(localRelayReady(baseGrokBot, [legacyNodeWithOldKeys], NOW)).toBe(false)
+  })
+
+  it('enables directDmAvailable with sessionKind=main ONLY when authorized, owner_only, and advertised in mainSessionDirectDmBotKeys', () => {
+    const authorizedGrok: HubBotDirectoryItem = {
+      ...baseGrokBot,
+      mainSessionDirectDmAuthorized: true,
+      mainSessionAuthVersion: 3,
+      isolatedFreshSessionSupported: false
+    }
+
+    // Old desktop advertising only directDmBotKeys/exposedBotKeys MUST NOT unlock Main DM
+    const oldDesktopNode: HubExecutionNodeStatus = {
+      ...onlineNodeBase,
+      exposedBotKeys: [grokRouteKey],
+      directDmBotKeys: [grokRouteKey],
+      mainSessionDirectDmBotKeys: []
+    }
+    const oldRes = resolveHubBotAvailability({
+      bot: authorizedGrok,
+      nodes: [oldDesktopNode],
+      nowMs: NOW
+    })
+    expect(oldRes.directDmAvailable).toBe(false)
+    expect(oldRes.directDmState).toBe('waiting_local_node')
+    expect(oldRes.directDmSessionKind).toBe('main')
+    expect(oldRes.mainSessionDirectDmAuthorized).toBe(true)
+    expect(oldRes.mainSessionAuthVersion).toBe(3)
+    expect(localDirectDmRelayReady(authorizedGrok, [oldDesktopNode], NOW)).toBe(false)
+
+    // New desktop advertising mainSessionDirectDmBotKeys unlocks Main Direct DM (still no auto-collab)
+    const mainReadyNode: HubExecutionNodeStatus = {
+      ...onlineNodeBase,
+      mainSessionDirectDmBotKeys: [grokRouteKey]
+    }
+    const readyRes = resolveHubBotAvailability({
+      bot: authorizedGrok,
+      nodes: [mainReadyNode],
+      nowMs: NOW
+    })
+    expect(readyRes.directDmAvailable).toBe(true)
+    expect(readyRes.directDmState).toBe('local_online')
+    expect(readyRes.directDmSessionKind).toBe('main')
+    expect(readyRes.mainSessionDirectDmAuthorized).toBe(true)
+    expect(readyRes.mainSessionAuthVersion).toBe(3)
+    expect(readyRes.isolatedFreshSessionSupported).toBe(false)
+    expect(readyRes.autoCollabAvailable).toBe(false)
+    expect(localDirectDmRelayReady(authorizedGrok, [mainReadyNode], NOW)).toBe(true)
+
+    // shared_workspace scope MUST fail closed even if stale flags are true
+    const sharedGrok: HubBotDirectoryItem = {
+      ...authorizedGrok,
+      visibilityScope: 'shared_workspace'
+    }
+    const sharedRes = resolveHubBotAvailability({
+      bot: sharedGrok,
+      nodes: [mainReadyNode],
+      nowMs: NOW
+    })
+    expect(sharedRes.directDmAvailable).toBe(false)
+    expect(sharedRes.directDmState).toBe('main_session_auth_required')
+    expect(localDirectDmRelayReady(sharedGrok, [mainReadyNode], NOW)).toBe(false)
+
+    // P2-2: Degraded node advertising the bot aligns with Rust `degraded_error` (not `waiting_local_node`)
+    const degradedMainNode: HubExecutionNodeStatus = {
+      ...mainReadyNode,
+      status: 'degraded'
+    }
+    const degradedRes = resolveHubBotAvailability({
+      bot: authorizedGrok,
+      nodes: [degradedMainNode],
+      nowMs: NOW
+    })
+    expect(degradedRes.directDmAvailable).toBe(false)
+    expect(degradedRes.directDmState).toBe('degraded_error')
   })
 })

@@ -1350,6 +1350,7 @@ async fn test_hybrid_group_local_relay_end_to_end_writeback_mentions_cancel_and_
                 last_processed_message_id: Some("msg_dm_3".to_string()),
                 thread_cursors: None,
                 provider_session_id: Some("dm_private_sess_999".to_string()),
+                session_kind: None,
                 provider_session_scope: Some("dm".to_string()),
                 provider_session_generation: 1,
                 session_mode: "stateful".to_string(),

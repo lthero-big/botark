@@ -1426,6 +1426,19 @@ impl HubEngine {
                     )
                 };
 
+                // P1-1: POST /bots/batch MUST NEVER enable mainSessionDirectDmAuthorized.
+                if item
+                    .get("mainSessionDirectDmAuthorized")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    return Err(wrap_err(HubError::new(
+                        "MAIN_SESSION_NOT_AUTHORIZED",
+                        "mainSessionDirectDmAuthorized cannot be enabled via bot registration; use device-bound PATCH",
+                        StatusCode::FORBIDDEN,
+                    )));
+                }
+
                 let dn = display_name.trim();
                 if dn.is_empty() || dn.len() > 120 {
                     return Err(wrap_err(HubError::invalid_input(
@@ -1602,6 +1615,29 @@ impl HubEngine {
         let mut failed_count = 0usize;
 
         for (idx, item) in items.iter().enumerate() {
+            if item
+                .get("mainSessionDirectDmAuthorized")
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                let err = HubError::new(
+                    "MAIN_SESSION_NOT_AUTHORIZED",
+                    "mainSessionDirectDmAuthorized cannot be enabled via bot registration; use device-bound PATCH",
+                    StatusCode::FORBIDDEN,
+                );
+                if atomic {
+                    return Err(err);
+                }
+                failed_count += 1;
+                results.push(json!({
+                    "index": idx,
+                    "botId": item.get("botId").and_then(|v| v.as_str()).unwrap_or(""),
+                    "ok": false,
+                    "errorCode": err.code,
+                    "errorMessage": err.message
+                }));
+                continue;
+            }
             let caps = item.get("capabilities").and_then(|v| v.as_array()).map(|a| {
                 a.iter()
                     .filter_map(|x| x.as_str().map(String::from))

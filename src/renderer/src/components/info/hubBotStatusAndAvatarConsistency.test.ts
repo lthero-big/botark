@@ -412,9 +412,80 @@ describe('WorkspaceCanvas & sidebar cloud Bot status/avatar consistency', () => 
     const avatarErr = findByTestId(host, `mock-bot-avatar-${errorCloudBot.routeKey}`)
     expect(avatarErr?.getAttribute('data-avatar-status')).toBe('error')
 
-    expect(cardLocal?.textContent).toContain('等待本地节点')
+    // Unauthorized Grok shows main-session auth prompt (`未开启主会话跨端直聊`) with offline dot tone.
+    expect(cardLocal?.textContent).toContain('未开启主会话跨端直聊')
     const avatarLocal = findByTestId(host, `mock-bot-avatar-${offlineLocalBot.routeKey}`)
-    expect(avatarLocal?.getAttribute('data-avatar-status')).toBe('attention')
+    expect(avatarLocal?.getAttribute('data-avatar-status')).toBe('offline')
+  })
+
+  it('shows 等待本地节点 and attention avatar status for an authorized Grok DM when its local node is offline', () => {
+    const waitingLocalRoute = {
+      hubId: HUB_ID,
+      providerId: 'grok' as const,
+      accountId: ACCOUNT_A,
+      botId: 'bot_local_waiting'
+    }
+    const waitingLocalBot: HubBotDirectoryItem = {
+      route: waitingLocalRoute,
+      routeKey: buildBotRouteKey(waitingLocalRoute),
+      tenantId: 'tenant_1',
+      displayName: '小三',
+      accountAlias: ACCOUNT_A,
+      providerId: 'grok',
+      locality: 'desktop_local_node',
+      executionNodeId: 'node_mac_1',
+      onlineStatus: 'offline',
+      connectorState: 'ready',
+      enabled: true,
+      visibilityScope: 'owner_only',
+      mainSessionDirectDmAuthorized: true,
+      mainSessionAuthVersion: 1,
+      collaborationMode: 'isolated_account',
+      disambiguationLabel: `小三 · ${ACCOUNT_A} (grok)`,
+      capabilities: ['coding'],
+      acceptsDelegation: false
+    }
+    const offlineNode: HubExecutionNodeStatus = {
+      nodeId: 'node_mac_1',
+      hubId: HUB_ID,
+      tenantId: 'tenant_1',
+      accountId: ACCOUNT_A,
+      ownerId: 'usr_a',
+      displayName: 'MacBook',
+      platform: 'mac',
+      status: 'offline',
+      lastHeartbeatAtMs: Date.now() - 300_000,
+      exposedBotKeys: [],
+      mainSessionDirectDmBotKeys: [waitingLocalBot.routeKey]
+    }
+
+    setDirectoryBotAvatars(SCOPE_A, [waitingLocalBot])
+    seedConnectedHub(
+      makeScopedHubData({
+        bots: [waitingLocalBot],
+        nodes: [offlineNode],
+        conversationsById: {},
+        previews: [
+          {
+            conversationId: 'conv_local_waiting',
+            kind: 'dm',
+            surface: 'inbox',
+            title: '小三',
+            primaryBotRoute: waitingLocalBot.route,
+            lastVisibleSeq: 1,
+            lastActivityAtMs: 150,
+            unreadCount: 0,
+            pinned: false
+          }
+        ]
+      })
+    )
+
+    const host = mount(createElement(WorkspaceCanvas))
+    const cardLocalWaiting = findByTestId(host, 'workspace-sync-card-conv_local_waiting')
+    expect(cardLocalWaiting?.textContent).toContain('等待本地节点')
+    const avatarLocalWaiting = findByTestId(host, `mock-bot-avatar-${waitingLocalBot.routeKey}`)
+    expect(avatarLocalWaiting?.getAttribute('data-avatar-status')).toBe('attention')
   })
 
   it('renders group badge rather than a random BotAvatar for group cards', () => {

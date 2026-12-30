@@ -76,7 +76,9 @@ fn source_ctx(job: &GroupRelayJobRecord) -> RequestContext {
 }
 
 pub(super) fn is_grok_direct_dm(job: &GroupRelayJobRecord) -> bool {
-    job.job_purpose == RelayJobPurpose::DirectDm && job.target_route.provider_id == "grok"
+    job.job_purpose == RelayJobPurpose::DirectDm
+        && job.target_route.provider_id == "grok"
+        && job.session_kind != Some(RelaySessionKind::Main)
 }
 
 fn is_consulting(job: &GroupRelayJobRecord) -> bool {
@@ -406,8 +408,10 @@ impl RelayConsultPlan {
 
 impl HubEngine {
     /// Only a turn written by the bot owner in their own Grok DM may consult friends.
+    /// P1-8: Main session Direct DM is strictly excluded from Hub consultation / directory injection.
     pub(super) fn may_consult_friends_locked(inner: &HubInner, job: &GroupRelayJobRecord) -> bool {
         is_grok_direct_dm(job)
+            && job.session_kind != Some(RelaySessionKind::Main)
             && job.initiated_by_human
             && job.continuation_of_job_id.is_none()
             && job.source_account_id == job.target_route.account_id
@@ -432,7 +436,7 @@ impl HubEngine {
     /// Only what happened before this turn was leased matters, so the answer cannot change between
     /// its first preview and its reply.
     pub(super) fn directives_expected_locked(inner: &HubInner, job: &GroupRelayJobRecord) -> bool {
-        if !is_grok_direct_dm(job) {
+        if job.session_kind == Some(RelaySessionKind::Main) || !is_grok_direct_dm(job) {
             return false;
         }
         if job.consultation.is_some() {
@@ -974,6 +978,7 @@ impl HubEngine {
             DEFAULT_OFFLINE_QUEUE_TTL_MS,
             now,
             Some((&snap, consultation)),
+            None,
         )?;
         let updated = {
             let job = &mut inner.event_log.group_relay_jobs[idx];
@@ -1405,6 +1410,151 @@ mod tests {
         let line = data.lines().find(|l| l.starts_with('{')).unwrap();
         let v: Value = serde_json::from_str(line).unwrap();
         assert_eq!(v["results"][0]["reply"], evil, "the reply stays readable as data");
+    }
+
+    #[test]
+    fn p1_8_main_session_is_strictly_excluded_from_consult_and_directives_even_with_history() {
+        let route = BotRouteTuple {
+            hub_id: "hub-p18".into(),
+            provider_id: "grok".into(),
+            account_id: "acct_p18".into(),
+            bot_id: "grok-main-1".into(),
+        };
+        let route_key = route.route_key();
+        let now = now_ms();
+        let dir = std::env::temp_dir().join(format!("botark-p18-unit-{}", random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let master = crate::crypto::generate_master_key_base64url();
+        let storage = Arc::new(
+            crate::storage::EncryptedFileStorageBackend::new(&dir, &master, "hub-p18").unwrap(),
+        );
+        let engine = HubEngine::new(
+            HubConfig {
+                hub_id: "hub-p18".into(),
+                ..HubConfig::default()
+            },
+            storage,
+        )
+        .unwrap();
+        let mut inner = engine.inner.write().unwrap();
+        let conv_id = "conv_p18_dm".to_string();
+        let msg_id = "msg_p18_human".to_string();
+        let msg_key = conv_composite_key("default", &conv_id);
+        inner.event_log.messages_by_conversation.insert(
+            msg_key,
+            vec![HubMessageRecord {
+                tenant_id: "default".into(),
+                message_id: msg_id.clone(),
+                conversation_id: conv_id.clone(),
+                seq: 2,
+                thread_id: None,
+                parent_message_id: None,
+                reply_to_message_id: None,
+                author_id: "usr_p18".into(),
+                author_kind: "human".into(),
+                author_display_name: Some("Owner".into()),
+                author_route: None,
+                author_device_id: "dev_web".into(),
+                current_content_slot_id: "slot_1".into(),
+                version: 1,
+                status: "active".into(),
+                visibility: MessageVisibility::All,
+                metadata: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+                deleted_at_ms: None,
+                deleted_by: None,
+                revisions: Vec::new(),
+                audit: MessageAuditMeta {
+                    created_event_id: "evt_1".into(),
+                    created_by: "usr_p18".into(),
+                    created_device_id: "dev_web".into(),
+                    idempotency_key: None,
+                    last_event_id: "evt_1".into(),
+                    content_sha256: "abc".into(),
+                    deleted_audit_reason: None,
+                },
+                external_ref: None,
+                attachments: Vec::new(),
+                references: Vec::new(),
+            }],
+        );
+        // Simulate prior consultation history in the SAME DM conversation
+        let mut prior_payload = serde_json::Map::new();
+        prior_payload.insert("targetRouteKey".into(), json!(route_key));
+        prior_payload.insert("leaseId".into(), json!("njl_prior_consult"));
+        prior_payload.insert("consultation".into(), json!({ "stage": "directory" }));
+        inner.event_log.events.push(HubEvent {
+            event_id: "evt_prior_consult".into(),
+            tenant_id: "default".into(),
+            log_seq: 1,
+            conversation_id: conv_id.clone(),
+            conversation_seq: 1,
+            event_type: "group_relay.job_updated".into(),
+            actor_id: "usr_p18".into(),
+            device_id: "dev_mac".into(),
+            occurred_at_ms: now - 10_000,
+            idempotency_key: None,
+            visibility: MessageVisibility::All,
+            content_slot_id: None,
+            payload: prior_payload,
+        });
+
+        let main_job = GroupRelayJobRecord {
+            continuation_of_job_id: None,
+            consultation: Some(RelayConsultation {
+                stage: STAGE_DIRECTORY.into(),
+                ..Default::default()
+            }),
+            job_id: "grj_p18_main".into(),
+            tenant_id: "default".into(),
+            conversation_id: conv_id,
+            job_purpose: RelayJobPurpose::DirectDm,
+            session_kind: Some(RelaySessionKind::Main),
+            initiated_by_human: true,
+            offline_queue_policy: Some("fail_closed".into()),
+            expires_at_ms: None,
+            source_message_id: Some(msg_id),
+            source_actor_id: "usr_p18".into(),
+            source_account_id: "acct_p18".into(),
+            source_device_id: "dev_web".into(),
+            target_route: route,
+            target_route_key: route_key,
+            target_display_name: "Grok".into(),
+            target_account_alias: "acct_p18".into(),
+            execution_node_id: "node_p18".into(),
+            node_display_name: Some("Mac".into()),
+            isolated_session_mode: "authorized_main_session".into(),
+            includes_full_history: false,
+            prompt: "去问一下 Gemini 好友这个方案怎么看".into(),
+            authorized_excerpts: Vec::new(),
+            system_prefix: None,
+            dedup_key: "dedup_p18".into(),
+            state: GroupRelayJobState::Claimed,
+            lease_id: Some("njl_p18_main".into()),
+            lease_binding: None,
+            lease_expires_at_ms: Some(now + 60_000),
+            claimed_node_id: Some("node_p18".into()),
+            claimed_device_id: Some("dev_mac".into()),
+            claimed_at_ms: Some(now),
+            accepted_at_ms: None,
+            platform_approval_ref: None,
+            resume_state: None,
+            provider_session_id: None,
+            reply_message_id: None,
+            error_code: None,
+            error_message: None,
+            cancellation_outcome: None,
+            timeout_ms: 60_000,
+            deadline_at_ms: now + 60_000,
+            created_at_ms: now,
+            updated_at_ms: now,
+            completed_at_ms: None,
+        };
+
+        assert!(!is_grok_direct_dm(&main_job));
+        assert!(!HubEngine::may_consult_friends_locked(&inner, &main_job));
+        assert!(!HubEngine::directives_expected_locked(&inner, &main_job));
     }
 
     fn sample_exchange() -> FriendDmExchangeRecord {
