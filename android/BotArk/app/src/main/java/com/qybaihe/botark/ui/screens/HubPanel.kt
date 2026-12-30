@@ -965,6 +965,27 @@ internal fun HubPanel(
                             selectionError = if (selectedImages.size > 10) "最多 10 张，请重新选择。" else ""
                         }
                     }
+                    val dmPreview = state.previews.firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
+                    val dmRoute = (dmPreview?.get("primaryBotRoute") as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+                    val dmBot = dmRoute?.let { r -> state.botList?.bots?.firstOrNull { it.route == r } }
+                    val isMainSessionGrokDm = dmPreview?.string("kind") == "dm" && dmBot?.isLocalMainSessionBot() == true
+                    val isMainSessionBlocked = dmBot?.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED
+                    val isDesktopLocalDm = dmPreview?.string("kind") == "dm" && dmBot?.nodeId != null
+                    val roomMessages = remember(state.history[target]) { state.messages(target) }
+                    unsyncedDesktopHistoryNotice(isDesktopLocalDm, roomMessages)?.let { historyNotice ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(
+                                text = historyNotice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                     key(target) {
                         HubMessages(current, state, target, busy, limit, autoFold,
                             feed?.runs.orEmpty().filter { it.topic.room == target }, writable, change,
@@ -976,6 +997,7 @@ internal fun HubPanel(
                     }
                     val roomRelayJobs = remember(revision, target) { current.relayJobs(target) }
                     roomRelayJobs.forEach { job ->
+                        val jobIsMain = job.isMainSession || isMainSessionGrokDm
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             tonalElevation = 1.dp,
@@ -991,7 +1013,7 @@ internal fun HubPanel(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "${job.targetDisplayName ?: tr("本机 Bot")} · ${describeRelayJobStatus(job)}",
+                                        text = "${job.targetDisplayName ?: tr("本机 Bot")} · ${describeRelayJobStatus(job, isMainSession = jobIsMain)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -1002,7 +1024,7 @@ internal fun HubPanel(
                                                 run(current) {
                                                     val cancelled = current.cancelRelayJob(target, job.jobId)
                                                     runNonFatalHubRefresh { current.refreshRelayJobs(target) }
-                                                    describeRelayJobStatus(cancelled)
+                                                    describeRelayJobStatus(cancelled, isMainSession = jobIsMain)
                                                 }
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
@@ -1021,6 +1043,13 @@ internal fun HubPanel(
                                             Text(tr("收起"))
                                         }
                                     }
+                                }
+                                if (job.state == "queued_offline") {
+                                    Text(
+                                        text = tr("排队期间如需改写内容，请先取消排队再重新发送，避免发送旧文。"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                                 val previewText = job.progressPreview
                                 if (job.isActive && !previewText.isNullOrBlank()) {
@@ -1086,13 +1115,21 @@ internal fun HubPanel(
                     state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text + "（同步至 Hub 后可复制链接）") }
                     val participants = (state.history[target]?.get("conversation") as? JsonObject)
                         ?.get("participants") as? JsonArray
-                    val choices = remember(participants) {
+                    val isGroupRoom = dmPreview?.string("kind") != "dm"
+                    val knownBotsByRoute = remember(state.botList) {
+                        state.botList?.bots.orEmpty().associateBy { it.route }
+                    }
+                    val choices = remember(participants, isGroupRoom, knownBotsByRoute) {
                         participants.orEmpty().mapNotNull { item ->
                             val member = item as? JsonObject ?: return@mapNotNull null
                             if ("leftAtMs" in member) return@mapNotNull null
                             val route = runCatching { Json.decodeFromJsonElement<BotRoute>(member.getValue("route")) }
                                 .getOrNull() ?: return@mapNotNull null
                             if (route.hub != state.profile.hubId) return@mapNotNull null
+                            // Main-session local Grok Bots are strictly excluded from group auto-collab mentions.
+                            if (isGroupRoom && knownBotsByRoute[route]?.isLocalMainSessionBot() == true) {
+                                return@mapNotNull null
+                            }
                             route to (member["displayName"] as? JsonPrimitive)?.content.orEmpty()
                         }.toMap()
                     }
@@ -1142,6 +1179,13 @@ internal fun HubPanel(
                                 }
                             }
                         }
+                        mainSessionQuoteDropNotice(isMainSessionGrokDm, true)?.let { quoteHint ->
+                            Text(
+                                text = quoteHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     if (state.grant.attachmentRead) {
                         TextButton(enabled = !busy,onClick = { picker.launch(imageTypes.toTypedArray()) }) {
@@ -1154,10 +1198,20 @@ internal fun HubPanel(
                         if (selectionError.isNotEmpty()) Text(selectionError)
                     } else Text("图片功能需重新配对并授权 attachment:read，文字可继续发送。")
                     var allowOfflineQueue by remember(target) { mutableStateOf(false) }
-                    val dmPreview = state.previews.firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
-                    val dmRoute = (dmPreview?.get("primaryBotRoute") as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
-                    val dmBot = dmRoute?.let { r -> state.botList?.bots?.firstOrNull { it.route == r } }
-                    if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
+                    if (isMainSessionBlocked) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(
+                                text = tr("需在 Mac 端开启主会话直聊授权（手机端不可开启，仅支持查看已有记录）"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    } else if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(allowOfflineQueue, { allowOfflineQueue = it }, enabled = !busy)
                             Text(tr("节点离线时允许加入可取消队列（最长 15 分钟）"), style = MaterialTheme.typography.bodySmall)
@@ -1206,14 +1260,15 @@ internal fun HubPanel(
                     OutlinedTextField(draft, {
                         draft = if (it.text.length <= 16000) it
                             else TextFieldValue(it.text.take(16000), TextRange(minOf(it.selection.end, 16000)))
-                    }, enabled = !busy, label = { Text("消息") })
+                    }, enabled = !busy && !isMainSessionBlocked, label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
-                    Button(enabled = !busy && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
+                    Button(enabled = !busy && !isMainSessionBlocked && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft.text
                         val currentQuote = quoteDraft
                         val queueOffline = allowOfflineQueue && dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE
+                        val quoteDropHint = mainSessionQuoteDropNotice(isMainSessionGrokDm, currentQuote != null)
                         run(current) {
                             val uploads = try {
                                 var used = current.state.queue.sumOf { pending ->
@@ -1249,7 +1304,8 @@ internal fun HubPanel(
                             current.sync(target)
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
-                            if (current.state.blocked) tr("需升级，保留待发") else current.nodeNotice?.let(::tr) ?: tr("已同步")
+                            if (current.state.blocked) tr("需升级，保留待发")
+                            else current.nodeNotice?.let(::tr) ?: quoteDropHint ?: tr("已同步")
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
                 }

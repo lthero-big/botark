@@ -70,6 +70,7 @@ import com.qybaihe.botark.service.Revoked
 import com.qybaihe.botark.service.Unauthorized
 import com.qybaihe.botark.service.canEditHubBot
 import com.qybaihe.botark.service.canPinHubBot
+import com.qybaihe.botark.service.canRevokeMainSessionAuth
 import com.qybaihe.botark.service.computeUnifiedBotOverview
 import com.qybaihe.botark.service.hubChats
 import com.qybaihe.botark.service.shouldKeepWriteSheetOpen
@@ -90,14 +91,35 @@ internal data class HubManagementActions(
     val onRenameBotGroup: suspend (String, String, Long?) -> SyncedGroup,
     val onDeleteBotGroup: suspend (String) -> BotGroupDeletionResult,
     val onReorderBotGroups: suspend (List<Pair<String, Int>>) -> List<SyncedGroup>,
-    val onSetBotPinned: suspend (BotRoute, Boolean) -> BotPinResult
+    val onSetBotPinned: suspend (BotRoute, Boolean) -> BotPinResult,
+    val onRevokeMainSessionAuth: (suspend (BotRoute) -> HubBot)? = null
 )
 
 internal fun describeBotCapabilityStatus(bot: HubBot): String = when (bot.directDmStatus()) {
-    DirectDmStatus.READY -> tr("在线 · 可直接私聊")
-    DirectDmStatus.OFFLINE_QUEUEABLE -> tr("桌面节点离线 · 可加入离线队列")
+    DirectDmStatus.READY -> if (bot.isLocalMainSessionBot() && bot.isMainSessionAuthorized()) {
+        tr("已授权（主会话直聊）")
+    } else {
+        tr("在线 · 可直接私聊")
+    }
+    DirectDmStatus.OFFLINE_QUEUEABLE -> if (bot.isLocalMainSessionBot() && bot.isMainSessionAuthorized()) {
+        tr("已授权（桌面节点离线 · 可加入离线队列）")
+    } else {
+        tr("桌面节点离线 · 可加入离线队列")
+    }
+    DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED -> if (!bot.isPrivateVisibilityScope()) {
+        tr("共享范围不支持主会话直聊")
+    } else {
+        tr("需在 Mac 端开启主会话直聊授权")
+    }
     DirectDmStatus.MANUAL_BRIDGE -> tr("仅目录同步 · 请在本机桌面端或官方网页使用")
     DirectDmStatus.UNAVAILABLE -> tr("当前不可用")
+}
+
+internal fun describeMainSessionStatus(bot: HubBot, isOwn: Boolean): String = when {
+    !isOwn -> tr("仅限所属账号本人")
+    !bot.isPrivateVisibilityScope() -> tr("仅「仅本人」可见的 Bot 可开启")
+    bot.isMainSessionAuthorized() -> if (bot.available) tr("已开启（原主会话）") else tr("已开启（节点离线）")
+    else -> tr("未开启（需在 Mac 端开启主会话直聊授权）")
 }
 
 internal fun describeBotDeviceLabel(bot: HubBot): String =
@@ -236,7 +258,9 @@ internal fun HubBotDetailSheet(
     var feedback by remember(bot.route.key) { mutableStateOf<String?>(null) }
     var renameConflict by remember(bot.route.key) { mutableStateOf(false) }
     var moveConflict by remember(bot.route.key) { mutableStateOf(false) }
+    var confirmingMainSessionRevoke by remember(bot.route.key) { mutableStateOf(false) }
     val hasConflict = renameConflict || moveConflict
+    val canRevokeMainSession = canRevokeMainSessionAuth(hubState, bot) && actions?.onRevokeMainSessionAuth != null
 
     // Keep draft synchronized with remote updates unless the user has unsaved edits.
     LaunchedEffect(bot.name) {
@@ -244,6 +268,9 @@ internal fun HubBotDetailSheet(
             nameDraft = bot.name
         }
         lastSyncedName = bot.name
+    }
+    LaunchedEffect(bot.isMainSessionAuthorized()) {
+        if (!bot.isMainSessionAuthorized()) confirmingMainSessionRevoke = false
     }
 
     val draftBytes = nameDraft.trim().toByteArray(Charsets.UTF_8).size
@@ -295,6 +322,12 @@ internal fun HubBotDetailSheet(
                 DetailInfoRow(tr("分组"), currentGroupName)
                 HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
                 DetailInfoRow(tr("直聊状态"), describeBotCapabilityStatus(bot))
+                if (bot.isLocalMainSessionBot()) {
+                    HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
+                    DetailInfoRow(tr("主会话跨端直聊"), describeMainSessionStatus(bot, isOwn))
+                    HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
+                    DetailInfoRow(tr("独立隔离会话"), tr("平台暂不支持（不用于群聊与自动协作）"))
+                }
                 HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
                 DetailInfoRow(tr("所属设备"), describeBotDeviceLabel(bot))
                 HorizontalDivider(thickness = 0.6.dp, color = palette.hairline)
@@ -302,6 +335,96 @@ internal fun HubBotDetailSheet(
                     tr("归属"),
                     if (isOwn) tr("本账号") else tr("其他账号（只读）")
                 )
+            }
+
+            // Android revoke-only security boundary (`RHEA-919` / `RHEA-945`):
+            // NEVER offer an enable/grant toggle on mobile; only allow revoking an active grant.
+            if (bot.isLocalMainSessionBot() && isOwn) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.canvas)
+                        .border(0.8.dp, palette.hairline, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 13.dp, vertical = 10.dp)
+                ) {
+                    if (canRevokeMainSession) {
+                        if (!confirmingMainSessionRevoke) {
+                            OutlinedButton(
+                                enabled = !busy,
+                                onClick = { confirmingMainSessionRevoke = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(tr("撤销主会话直聊授权"), color = palette.rose)
+                            }
+                        } else {
+                            Text(
+                                text = tr("撤销后将停止跨端主会话直聊并中止在途任务，如需再次开启须回到 Mac 桌面端重新授权。"),
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = palette.textSecondary
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    enabled = !busy,
+                                    onClick = {
+                                        val requestProfileKey = hubState.profile.key
+                                        busy = true
+                                        feedback = null
+                                        renameConflict = false
+                                        moveConflict = false
+                                        scope.launch {
+                                            try {
+                                                actions!!.onRevokeMainSessionAuth!!.invoke(bot.route)
+                                                if (latestProfileKey == requestProfileKey) {
+                                                    confirmingMainSessionRevoke = false
+                                                    val okMsg = tr("已撤销主会话直聊授权")
+                                                    feedback = okMsg
+                                                    onNotice(okMsg)
+                                                }
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (e: Exception) {
+                                                if (latestProfileKey == requestProfileKey) {
+                                                    val msg = describeHubFailure(e)
+                                                    if (e is Revoked || e is MustChangePassword || e is Unauthorized) {
+                                                        onHubInvalidated()
+                                                        onDismiss()
+                                                        onNotice(msg)
+                                                    } else {
+                                                        feedback = msg
+                                                    }
+                                                }
+                                            } finally {
+                                                busy = false
+                                            }
+                                        }
+                                    }
+                                ) {
+                                    Text(tr("确认撤销"))
+                                }
+                                OutlinedButton(
+                                    enabled = !busy,
+                                    onClick = { confirmingMainSessionRevoke = false }
+                                ) {
+                                    Text(tr("取消"))
+                                }
+                            }
+                        }
+                    } else if (!bot.isMainSessionAuthorized()) {
+                        Text(
+                            text = if (!bot.isPrivateVisibilityScope()) {
+                                tr("主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区不可开启。")
+                            } else {
+                                tr("需在 Mac 端开启主会话直聊授权，手机端仅支持查看状态与撤销授权。")
+                            },
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = palette.textSecondary
+                        )
+                    }
+                }
             }
 
             if (busy) {

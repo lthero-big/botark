@@ -742,4 +742,79 @@ class LoopbackHubTest {
             assertTrue(hubHome(stranger.state, emptyList())!!.pinned.isEmpty())
         }
     }
+
+    @Test fun mainSessionDirectDmRevokeOnlyAndVersionMonotonicityLoopback() = withServers { cmd ->
+        events.clear()
+        val url = cmd("start a")
+        val owner = pair(cmd, url, "a", "work")
+        val stranger = pair(cmd, url, "a", "other")
+
+        val grokUnauth = BotRoute("a", "grok", "work", "grok-unauth")
+        val grokAuth = BotRoute("a", "grok", "work", "grok-auth")
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", grokUnauth.provider); put("botId", grokUnauth.bot)
+            put("displayName", "Grok Unauth"); put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1"); put("visibilityScope", "owner_only")
+            put("mainSessionDirectDmAuthorized", false); put("mainSessionAuthVersion", 0)
+            put("isolatedFreshSessionSupported", false)
+        })
+        owner.post("directory/bots", buildJsonObject {
+            put("providerId", grokAuth.provider); put("botId", grokAuth.bot)
+            put("displayName", "Grok Auth"); put("locality", "desktop_local_node")
+            put("executionNodeId", "mac-1"); put("visibilityScope", "owner_only")
+            put("mainSessionDirectDmAuthorized", true); put("mainSessionAuthVersion", 2)
+            put("isolatedFreshSessionSupported", false)
+        })
+        owner.post("nodes/status", buildJsonObject {
+            put("nodeId", "mac-1"); put("displayName", "MacBook"); put("platform", "mac"); put("status", "online")
+        })
+        owner.refreshBots()
+
+        val byKey = owner.state.botList!!.bots.associateBy { it.route.key }
+        val unauthBot = byKey.getValue(grokUnauth.key)
+        val authBot = byKey.getValue(grokAuth.key)
+        assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, unauthBot.directDmStatus())
+        assertFalse(unauthBot.available)
+        assertFalse(canRevokeMainSessionAuth(owner.state, unauthBot))
+        assertThrows(MainSessionAuthRequired::class.java) { owner.openDirectDm(grokUnauth) }
+
+        assertEquals(DirectDmStatus.READY, authBot.directDmStatus())
+        assertEquals(RelaySessionKind.MAIN, authBot.resolvedSessionKind())
+        assertTrue(canRevokeMainSessionAuth(owner.state, authBot))
+
+        // Mobile/Android wire PATCH with mainSessionDirectDmAuthorized=true is rejected 403 fail-closed.
+        val enableAttempt = assertThrows(HubRejected::class.java) {
+            http.requestWithMethod(
+                owner.state.profile,
+                "PATCH",
+                "directory/bots/${grokUnauth.wireKey}",
+                owner.state.grant!!.token,
+                buildJsonObject { put("mainSessionDirectDmAuthorized", true) },
+                UUID.randomUUID().toString(),
+                System.currentTimeMillis()
+            )
+        }
+        assertEquals(403, enableAttempt.status)
+        assertEquals("MAIN_SESSION_NOT_AUTHORIZED", enableAttempt.errorCode)
+
+        // Open canonical DM for authorized Grok, then revoke from Android -> broadcasts bot.updated and blocks future sends.
+        val dm = owner.openDirectDm(grokAuth)
+        owner.listen(null, events::offer).use {
+            await(StreamSignal.PONG)
+            val revoked = owner.revokeMainSessionDirectDmAuth(grokAuth)
+            assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, revoked.directDmStatus())
+            assertEquals(false, revoked.mainSessionDirectDmAuthorized)
+            assertEquals(3L, revoked.mainSessionAuthVersion)
+            await(StreamSignal.CONFIG_CHANGED)
+        }
+        owner.refreshBots()
+        val afterRefresh = owner.state.botList!!.bots.single { it.route == grokAuth }
+        assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, afterRefresh.directDmStatus())
+        assertEquals(3L, afterRefresh.mainSessionAuthVersion)
+        assertThrows(MainSessionAuthRequired::class.java) { owner.enqueue(dm.conversationId, "blocked after revoke") }
+
+        // Cross-account stranger cannot revoke owner's bot.
+        val crossRevoke = assertThrows(HubRejected::class.java) { stranger.revokeMainSessionDirectDmAuth(grokAuth) }
+        assertEquals(403, crossRevoke.status)
+    }
 }

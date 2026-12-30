@@ -462,6 +462,9 @@ private fun BotArkRoot(
             },
             onSetBotPinned = { route, pinned ->
                 withSelectedHubClient { it.setBotPinned(route, pinned) }
+            },
+            onRevokeMainSessionAuth = { route ->
+                withSelectedHubClient { it.revokeMainSessionDirectDmAuth(route) }
             }
         )
     }

@@ -333,5 +333,38 @@ class UiTextTest {
             assertTrue("KO should translate $zh", k != zh)
             assertTrue("KO should not equal JA for $zh", k != j)
         }
+
+        // Scheme B PR-3 main-session direct DM & revoke-only strings
+        val mainSessionSamples = listOf(
+            "需在 Mac 端开启主会话直聊授权",
+            "共享范围不支持主会话直聊",
+            "已授权（主会话直聊）",
+            "主会话跨端直聊",
+            "独立隔离会话",
+            "平台暂不支持（不用于群聊与自动协作）",
+            "撤销主会话直聊授权",
+            "确认撤销",
+            "已撤销主会话直聊授权",
+            "已请求中断（Grok 可能仍会完成并保留这条消息）",
+            "已停止等待（Grok 可能仍会完成并保留这条消息）",
+            "主会话直聊不会把引用摘录写入 Grok 官方对话，Grok 仅会收到本次输入正文。",
+            "此为跨端同步会话；桌面端既有本机历史默认仅保留在原设备（未经授权不自动上传）。此后在同步会话内发送的新消息将在跨端实时同步。",
+            "排队期间如需改写内容，请先取消排队再重新发送，避免发送旧文。",
+            "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。",
+            "主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。",
+            "主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。",
+            "该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。",
+            "该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。",
+            "桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。"
+        )
+        for (zh in mainSessionSamples) {
+            val e = en(zh)
+            val j = ja(zh)
+            val k = ko(zh)
+            assertTrue("EN should translate $zh", e != zh)
+            assertTrue("JA should translate $zh", j != zh)
+            assertTrue("KO should translate $zh", k != zh)
+            assertTrue("KO should not equal JA for $zh", k != j)
+        }
     }
 }

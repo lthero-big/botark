@@ -26,8 +26,33 @@ internal fun validateUtf8Name(
 /** Matches Rust Hub `VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS` (`availability.rs`). */
 internal val VERIFIED_LOCAL_DIRECT_DM_PROVIDERS = setOf("gemini-web", "grok", "meta-muse")
 
+/** Matches Rust Hub `VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS` (`availability.rs`). */
+internal val VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS = setOf("gemini-web", "meta-muse")
+
+/** Matches Rust Hub `VERIFIED_LOCAL_MAIN_SESSION_DIRECT_DM_PROVIDERS` (`availability.rs`). */
+internal val VERIFIED_LOCAL_MAIN_SESSION_DIRECT_DM_PROVIDERS = setOf("grok")
+
+/** Matches Rust Hub `VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS` (`availability.rs`). */
+internal val VERIFIED_LOCAL_AUTO_COLLAB_PROVIDERS = setOf("gemini-web", "meta-muse")
+
 /** Local providers without verified isolated direct DM sessions (fail-closed `catalog_only_manual_bridge`). */
 internal val MANUAL_BRIDGE_LOCAL_PROVIDERS = setOf("dot", "codex", "cue", "today", "orca", "ds-bot", "hark", "antigravity")
+
+internal fun requiresMainSessionForDirectDm(providerId: String): Boolean {
+    val normalized = providerId.trim().lowercase()
+    return normalized in VERIFIED_LOCAL_MAIN_SESSION_DIRECT_DM_PROVIDERS &&
+        normalized !in VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS
+}
+
+internal enum class RelaySessionKind(val wire: String) {
+    MAIN("main"),
+    NAMED("named");
+
+    companion object {
+        fun fromWire(raw: String?): RelaySessionKind? =
+            entries.firstOrNull { it.wire == raw?.trim()?.lowercase() }
+    }
+}
 
 internal enum class DirectDmCapability(val wire: String) {
     CLOUD_DIRECT("cloud_direct"),
@@ -48,6 +73,8 @@ internal enum class DirectDmStatus {
     READY,
     /** Authorized local Bot whose desktop node is offline; DM can open and queue offline with user opt-in. */
     OFFLINE_QUEUEABLE,
+    /** Local main-session Bot (e.g. Grok) without explicit Mac desktop main-session authorization or non-private scope. */
+    MAIN_SESSION_AUTH_REQUIRED,
     /** Catalog-only / manual-bridge local Bot (e.g. Dot Calpico); never supports direct DM relay. */
     MANUAL_BRIDGE,
     /** Unconnected, degraded, or revoked Bot. */
@@ -71,9 +98,41 @@ internal enum class DirectDmStatus {
     val directDmState: String? = null,
     val officialWebUrl: String? = null,
     val configVersion: Long? = null,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val visibilityScope: String? = null,
+    val directDmSessionKind: String? = null,
+    val mainSessionDirectDmAuthorized: Boolean? = null,
+    val mainSessionAuthVersion: Long? = null,
+    val isolatedFreshSessionSupported: Boolean? = null
 ) {
     fun isOwnedBy(accountId: String): Boolean = route.account == accountId
+
+    fun isLocalMainSessionBot(): Boolean =
+        nodeId != null && requiresMainSessionForDirectDm(route.provider)
+
+    fun isPrivateVisibilityScope(): Boolean =
+        visibilityScope == null || visibilityScope.equals("owner_only", ignoreCase = true)
+
+    fun isMainSessionAuthorized(): Boolean =
+        isLocalMainSessionBot() &&
+            mainSessionDirectDmAuthorized == true &&
+            isPrivateVisibilityScope() &&
+            directDmState != "main_session_auth_required"
+
+    fun resolvedSessionKind(): RelaySessionKind? =
+        RelaySessionKind.fromWire(directDmSessionKind) ?: when {
+            isLocalMainSessionBot() -> if (isMainSessionAuthorized()) RelaySessionKind.MAIN else null
+            nodeId != null && route.provider.lowercase() in VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS ->
+                RelaySessionKind.NAMED
+            else -> null
+        }
+
+    fun supportsAutoCollab(): Boolean {
+        if (isLocalMainSessionBot()) return false
+        if (resolvedDirectDmCapability() == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE) return false
+        return nodeId == null || route.provider.lowercase() in VERIFIED_LOCAL_AUTO_COLLAB_PROVIDERS
+    }
+
     fun resolvedDirectDmCapability(): DirectDmCapability =
         DirectDmCapability.fromWire(directDmCapability) ?: if (nodeId != null) {
             if (route.provider.lowercase() in VERIFIED_LOCAL_DIRECT_DM_PROVIDERS) {
@@ -91,6 +150,12 @@ internal enum class DirectDmStatus {
         val cap = resolvedDirectDmCapability()
         if (cap == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE || directDmState == "catalog_only_manual_bridge") {
             return DirectDmStatus.MANUAL_BRIDGE
+        }
+        if (directDmState == "main_session_auth_required") {
+            return DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED
+        }
+        if (isLocalMainSessionBot() && (mainSessionDirectDmAuthorized == false || !isPrivateVisibilityScope())) {
+            return DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED
         }
         if (available) return DirectDmStatus.READY
         if (cap == DirectDmCapability.REMOTE_ISOLATED_RELAY &&
@@ -197,6 +262,87 @@ internal enum class DirectDmStatus {
 
     fun withGroupsReordered(reordered: List<SyncedGroup>): HubBotList =
         copy(groups = reordered.distinctBy { it.id })
+
+    fun withMainSessionRevoked(
+        route: BotRoute,
+        authVersion: Long? = null,
+        configVersion: Long? = null
+    ): HubBotList = copy(
+        bots = bots.map { bot ->
+            if (bot.route != route) bot else {
+                val nextAuthVersion = when {
+                    authVersion != null -> maxOf(authVersion, bot.mainSessionAuthVersion ?: 0L)
+                    else -> (bot.mainSessionAuthVersion ?: 0L) + 1L
+                }
+                bot.copy(
+                    available = false,
+                    directDmState = "main_session_auth_required",
+                    directDmSessionKind = null,
+                    mainSessionDirectDmAuthorized = false,
+                    mainSessionAuthVersion = nextAuthVersion,
+                    configVersion = configVersion ?: bot.configVersion
+                )
+            }
+        }
+    )
+
+    /**
+     * Monotonic authorization-version reconciliation (`RHEA-919` risk #1 / `RHEA-945`).
+     * Prevents stale directory polls or offline reconnect snapshots with an older
+     * `mainSessionAuthVersion` from resurrecting a revoked main-session authorization.
+     */
+    fun reconcileMainSessionAuthVersions(
+        revokedFloors: Map<String, Long>,
+        previousBots: List<HubBot> = emptyList()
+    ): Pair<HubBotList, Map<String, Long>> {
+        if (revokedFloors.isEmpty() && previousBots.none { it.isLocalMainSessionBot() && it.mainSessionDirectDmAuthorized == false }) {
+            return this to revokedFloors
+        }
+        val prevByKey = previousBots.associateBy { it.route.key }
+        val nextFloors = revokedFloors.toMutableMap()
+        val reconciled = bots.map { bot ->
+            if (!bot.isLocalMainSessionBot()) return@map bot
+            val key = bot.route.key
+            val incomingVersion = bot.mainSessionAuthVersion ?: 0L
+            val prev = prevByKey[key]
+            val prevRevokedFloor = if (prev != null && prev.mainSessionDirectDmAuthorized == false && (prev.mainSessionAuthVersion ?: 0L) > 0L) {
+                prev.mainSessionAuthVersion!!
+            } else {
+                null
+            }
+            val effectiveFloor = listOfNotNull(revokedFloors[key], prevRevokedFloor).maxOrNull()
+            if (effectiveFloor == null) {
+                bot
+            } else if (bot.mainSessionDirectDmAuthorized == true && bot.isPrivateVisibilityScope()) {
+                if (incomingVersion > effectiveFloor) {
+                    // Server confirmed a strictly newer authorization version from Mac desktop.
+                    nextFloors.remove(key)
+                    bot
+                } else {
+                    // Stale snapshot: refuse to resurrect revoked main-session authorization.
+                    nextFloors[key] = effectiveFloor
+                    bot.copy(
+                        available = false,
+                        directDmState = "main_session_auth_required",
+                        directDmSessionKind = null,
+                        mainSessionDirectDmAuthorized = false,
+                        mainSessionAuthVersion = effectiveFloor
+                    )
+                }
+            } else {
+                val mergedFloor = maxOf(effectiveFloor, incomingVersion)
+                nextFloors[key] = mergedFloor
+                bot.copy(
+                    available = false,
+                    directDmState = "main_session_auth_required",
+                    directDmSessionKind = null,
+                    mainSessionDirectDmAuthorized = false,
+                    mainSessionAuthVersion = mergedFloor
+                )
+            }
+        }
+        return copy(bots = reconciled) to nextFloors
+    }
 }
 
 /** Accepts both `{routeKey, bot, availability}` entries and the older flat list. */
@@ -220,6 +366,21 @@ internal fun readBotList(
         val mark = avatar?.string("value")?.take(64)
         val locality = item.string("locality")
         val isLocal = locality == "desktop_local_node"
+        val visibilityScope = item.string("visibilityScope")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val parsedMainAuth = (status?.get("mainSessionDirectDmAuthorized") as? JsonPrimitive)?.booleanOrNull
+            ?: (item["mainSessionDirectDmAuthorized"] as? JsonPrimitive)?.booleanOrNull
+        val parsedMainAuthVersion = (
+            (status?.get("mainSessionAuthVersion") as? JsonPrimitive)?.longOrNull
+                ?: (item["mainSessionAuthVersion"] as? JsonPrimitive)?.longOrNull
+            )?.takeIf { it >= 0L }
+        val parsedIsolatedFresh = (status?.get("isolatedFreshSessionSupported") as? JsonPrimitive)?.booleanOrNull
+            ?: (item["isolatedFreshSessionSupported"] as? JsonPrimitive)?.booleanOrNull
+        val parsedSessionKind = RelaySessionKind.fromWire(status?.string("directDmSessionKind"))?.wire
+        val requiresMain = isLocal && requiresMainSessionForDirectDm(route.provider)
+        val sharedScopeForbidsMain = requiresMain && visibilityScope != null && visibilityScope != "owner_only"
+        val rawDirectDmState = status?.string("directDmState")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val mainAuthRequired = rawDirectDmState == "main_session_auth_required" ||
+            (requiresMain && (parsedMainAuth == false || sharedScopeForbidsMain))
         val fallbackExecCap = DirectDmCapability.fromWire(status?.string("executionCapability"))
         val resolvedCapability = DirectDmCapability.fromWire(status?.string("directDmExecutionCapability"))
             ?: DirectDmCapability.fromWire(item.string("directDmCapability"))
@@ -238,7 +399,7 @@ internal fun readBotList(
                     DirectDmCapability.PRIVATE_GATEWAY
                 else -> DirectDmCapability.CLOUD_DIRECT
             }
-        val resolvedAvailable = if (resolvedCapability == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE) {
+        val resolvedAvailable = if (resolvedCapability == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE || mainAuthRequired) {
             false
         } else if (status != null) {
             (status["directDmAvailable"] as? JsonPrimitive)?.booleanOrNull
@@ -246,15 +407,28 @@ internal fun readBotList(
         } else {
             item.string("onlineStatus") == "online"
         }
-        val resolvedDirectDmState = status?.string("directDmState")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            ?: when {
-                resolvedCapability == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE -> "catalog_only_manual_bridge"
-                status?.string("state")?.trim()?.isNotEmpty() == true -> status.string("state")!!.trim().lowercase()
-                isLocal && resolvedAvailable -> "local_online"
-                isLocal -> "waiting_local_node"
-                resolvedAvailable -> "cloud_ready"
-                else -> "unconnected"
-            }
+        val resolvedDirectDmState = when {
+            mainAuthRequired -> "main_session_auth_required"
+            rawDirectDmState != null -> rawDirectDmState
+            resolvedCapability == DirectDmCapability.CATALOG_ONLY_MANUAL_BRIDGE -> "catalog_only_manual_bridge"
+            status?.string("state")?.trim()?.isNotEmpty() == true -> status.string("state")!!.trim().lowercase()
+            isLocal && resolvedAvailable -> "local_online"
+            isLocal -> "waiting_local_node"
+            resolvedAvailable -> "cloud_ready"
+            else -> "unconnected"
+        }
+        val effectiveMainAuth = when {
+            mainAuthRequired -> false
+            else -> parsedMainAuth
+        }
+        val effectiveSessionKind = when {
+            mainAuthRequired -> null
+            parsedSessionKind != null -> parsedSessionKind
+            requiresMain && effectiveMainAuth == true -> RelaySessionKind.MAIN.wire
+            isLocal && route.provider.lowercase() in VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS ->
+                RelaySessionKind.NAMED.wire
+            else -> null
+        }
         HubBot(
             route = route,
             name = item.string("displayName")?.trim()?.take(200)?.ifBlank { null } ?: route.bot,
@@ -271,7 +445,12 @@ internal fun readBotList(
             directDmState = resolvedDirectDmState,
             officialWebUrl = status?.string("officialWebUrl")?.trim()?.take(256)?.takeIf { it.isNotEmpty() },
             configVersion = (item["configVersion"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L },
-            enabled = true
+            enabled = true,
+            visibilityScope = visibilityScope,
+            directDmSessionKind = effectiveSessionKind,
+            mainSessionDirectDmAuthorized = effectiveMainAuth,
+            mainSessionAuthVersion = parsedMainAuthVersion,
+            isolatedFreshSessionSupported = parsedIsolatedFresh
         )
     }.distinctBy { it.route.key }
     val known = read.map { it.route.key }.toSet()
@@ -369,7 +548,7 @@ internal fun hubHome(hub: HubState, local: List<SyncedBot>): HubHome? {
     )
 }
 
-internal enum class HomeTarget { LOCAL, HUB, OPEN_DM, MANUAL_BRIDGE, ASK, NONE }
+internal enum class HomeTarget { LOCAL, HUB, OPEN_DM, MAIN_SESSION_AUTH_REQUIRED, MANUAL_BRIDGE, ASK, NONE }
 
 /** Keeps the desktop chat, with everything it can do, whenever it can still send. */
 internal fun HomeBot.target(canSend: Boolean): HomeTarget = when {
@@ -378,11 +557,16 @@ internal fun HomeBot.target(canSend: Boolean): HomeTarget = when {
     // never route them to Hub direct chat or offer Hub DM in the offline-desktop prompt.
     hub?.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
         if (local != null) HomeTarget.LOCAL else HomeTarget.MANUAL_BRIDGE
+    // Unauthorized local main-session Bots (e.g. Grok before Mac opt-in or after revocation)
+    // must surface honest Mac-authorization guidance instead of silently opening/sending a Hub DM.
+    hub?.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED ->
+        if (local != null) HomeTarget.LOCAL else HomeTarget.MAIN_SESSION_AUTH_REQUIRED
     local != null && (chat != null || hub?.canOpenDirectDm() == true) -> HomeTarget.ASK
     local != null -> HomeTarget.LOCAL
     chat != null -> HomeTarget.HUB
     hub != null -> when (hub.directDmStatus()) {
         DirectDmStatus.READY, DirectDmStatus.OFFLINE_QUEUEABLE -> HomeTarget.OPEN_DM
+        DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED -> HomeTarget.MAIN_SESSION_AUTH_REQUIRED
         DirectDmStatus.MANUAL_BRIDGE -> HomeTarget.MANUAL_BRIDGE
         DirectDmStatus.UNAVAILABLE -> HomeTarget.NONE
     }
@@ -450,6 +634,14 @@ internal fun computeUnifiedBotOverview(
 
 internal fun canEditHubBot(state: HubState?, bot: HubBot): Boolean =
     canManageHubGroups(state) && bot.route.account == state!!.profile.accountId && bot.route.hub == state.profile.hubId
+
+/**
+ * Android revoke-only guard (`RHEA-919` / `RHEA-945`):
+ * Android may ONLY revoke an already-authorized own-account local main-session Bot;
+ * it NEVER exposes any enable/grant entry.
+ */
+internal fun canRevokeMainSessionAuth(state: HubState?, bot: HubBot): Boolean =
+    canEditHubBot(state, bot) && bot.isLocalMainSessionBot() && bot.isMainSessionAuthorized()
 
 internal fun canPinHubBot(state: HubState?, bot: HubBot): Boolean =
     canManageHubGroups(state) &&
