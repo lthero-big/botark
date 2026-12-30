@@ -10,7 +10,7 @@ import * as web from '../../src/renderer/src/services/hubClient'
 import { useHubConnectionStore, makeHubScopeKey } from '../../src/renderer/src/store/hubConnectionStore'
 import { LocalExecutionNodeManager, LocalRelayWorker } from '../../src/main/desktopServer/localExecutionNode'
 import { DesktopServerProfileStore } from '../../src/main/desktopServer/serverProfileStore'
-import { postCollabJob } from '../../src/main/desktopServer/hubTransport'
+import { DesktopHubTransportError, postCollabJob } from '../../src/main/desktopServer/hubTransport'
 import { RelaySessionStore } from '../../src/main/desktopServer/relaySessionStore'
 import { grokRelay } from '../../src/main/desktopServer/grokRelay'
 import { museRelay } from '../../src/main/desktopServer/museRelay'
@@ -110,6 +110,74 @@ async function reserveLoopbackPort() {
   await new Promise((resolve) => srv.close(() => resolve()))
   return port
 }
+
+function trackedWorker(executors) {
+  const leases = [],
+    beats = [],
+    finals = [],
+    failures = [],
+    abortedClaims = []
+  const worker = new LocalRelayWorker(executors, async (params, action, body, id, signal) => {
+    try {
+      const res = await postCollabJob(params, action, body, id, signal)
+      if (action === 'claim') leases.push(...res.leases)
+      if (action === 'heartbeat') beats.push({ id, body, res })
+      if (action === 'complete') finals.push({ id, body, res })
+      return res
+    } catch (e) {
+      if (action === 'claim' && signal?.aborted && e instanceof DesktopHubTransportError && e.code === 'aborted') {
+        abortedClaims.push(signal)
+      } else {
+        failures.push([action, e.message])
+      }
+      throw e
+    }
+  })
+  return { worker, leases, beats, finals, failures, abortedClaims }
+}
+
+it.each(['stop', 'device switch', 'HTTP 503'])('in-flight claim on %s', async (transition) => {
+  const server = http.createServer()
+  const { worker, abortedClaims, failures } = trackedWorker(new Map([['grok', {}]]))
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const params = {
+      endpointUrl: 'http://127.0.0.1:' + server.address().port,
+      kind: 'standalone_hub',
+      allowIsolatedLoopback: true,
+      accessToken: 'synthetic',
+      nodeId,
+      exposedBotKeys: ['synthetic-route'],
+    }
+    const incoming = once(server, 'request')
+    worker.start(params, hubId, 'synthetic-account', 'device-a')
+    const [req, res] = await incoming
+    expect(req.url).toBe('/api/hub/v1/nodes/' + nodeId + '/collab-jobs/claim')
+    req.resume()
+    if (transition === 'HTTP 503') {
+      res.writeHead(503, { 'Content-Type': 'application/json' }).end('{"ok":false}')
+      await vi.waitFor(() => expect(failures).toEqual([['claim', 'Relay request rejected']]))
+      expect(abortedClaims).toEqual([])
+      return
+    }
+
+    // Leave the response pending so only the client can end the long poll.
+    if (transition === 'stop') worker.stop()
+    else worker.start(params, hubId, 'synthetic-account', 'device-b')
+
+    await vi.waitFor(() => {
+      expect(abortedClaims).toHaveLength(1)
+      expect(res.destroyed).toBe(true)
+    })
+    expect(worker.isRunning()).toBe(transition === 'device switch')
+    expect(failures).toEqual([])
+  } finally {
+    worker.stop()
+    server.close()
+    server.closeAllConnections()
+  }
+}, 5000)
 
 it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
   const bin = process.env.BOTARK_RUST_HUB_BIN
@@ -229,22 +297,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         .slice(0, 3)
         .map((routeKey) => ({ routeKey, localAccountId: 'local-synth', selectedAgentId: 'agent_synth_42' })),
     )
-    const leases = [],
-      beats = [],
-      finals = [],
-      failures = []
-    const worker = new LocalRelayWorker(adapters(sessions), async (params, action, body, id) => {
-      try {
-        const res = await postCollabJob(params, action, body, id)
-        if (action === 'claim') leases.push(...res.leases)
-        if (action === 'heartbeat') beats.push({ id, body, res })
-        if (action === 'complete') finals.push({ id, body, res })
-        return res
-      } catch (e) {
-        failures.push([action, e.message])
-        throw e
-      }
-    })
+    const { worker, leases, beats, finals, failures } = trackedWorker(adapters(sessions))
     manager = new LocalExecutionNodeManager({ store, relay: worker, platform: 'mac', nodeId })
     const config = {
       hubId,
