@@ -48,6 +48,7 @@ pub(crate) mod grok_collab;
 pub mod message_refs;
 mod quote;
 pub(crate) mod relay;
+pub(crate) mod relay_consult;
 pub mod user_fields;
 pub(crate) mod workspaces;
 
@@ -644,6 +645,13 @@ pub struct HubEngine {
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
     pub(crate) relay_attachment_grants: std::sync::Mutex<HashMap<String, relay::RelayAttachmentGrant>>,
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
+    /// Consultations accepted under the state lock, started by the HTTP handler right after.
+    pending_relay_consults: std::sync::Mutex<Vec<relay_consult::PendingRelayConsult>>,
+    relay_claim_tickets: std::sync::atomic::AtomicU64,
+    /// Per tenant and node: the ticket of its newest valid claim request.
+    relay_claim_slots: std::sync::Mutex<HashMap<(String, String), Arc<std::sync::Mutex<u64>>>>,
+    /// Per tenant: how many consultations may really run at once, whatever started them.
+    consult_slots: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
     pub(crate) grok_routine_collab_links:
@@ -854,6 +862,10 @@ impl HubEngine {
             relay: Default::default(),
             relay_attachment_grants: Default::default(),
             relay_progress_throttle: Default::default(),
+            pending_relay_consults: Default::default(),
+            relay_claim_tickets: Default::default(),
+            relay_claim_slots: Default::default(),
+            consult_slots: Default::default(),
             friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry::new(),
             grok_routine,
             grok_routine_collab_links: RwLock::new(HashMap::new()),
@@ -7633,6 +7645,7 @@ impl HubEngine {
                             offline_queue_policy,
                             effective_offline_ttl_ms,
                             now,
+                            None,
                         ) {
                             Ok((job, ev_opt)) => {
                                 if job.state == GroupRelayJobState::QueuedOffline {
@@ -7801,6 +7814,104 @@ impl HubEngine {
         self.persist_security_state(&mut inner)?;
 
         Ok((hydrated, false, routing_receipts))
+    }
+
+    /// Appends the bot's reply to a relay job. Nothing is saved or announced here: the caller
+    /// commits the message together with the job it answers. Every check comes before the first
+    /// change.
+    #[allow(clippy::too_many_arguments)]
+    fn append_relay_reply_locked(
+        &self,
+        inner: &mut HubInner,
+        undo: &mut relay::RelayUndo,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        text: &str,
+        metadata: Value,
+        author: &InternalBotAuthor,
+        now: i64,
+    ) -> HubResult<(HubMessage, HubEvent)> {
+        if text.trim().is_empty() || text.len() > MAX_TEXT_CHARS {
+            return Err(HubError::invalid_input("Reply text is required (max 64 KiB text)"));
+        }
+        if let Err(e) = assert_no_secrets(text, Some(&metadata)) {
+            Self::push_audit(
+                inner,
+                "secret.blocked",
+                "deny",
+                Some(&ctx.tenant_id),
+                Some(&ctx.actor_id),
+                Some(&ctx.device_id),
+                Some(conversation_id),
+                Some("message"),
+                None,
+                Some("SECRET_REJECTED"),
+            );
+            let _ = self.persist_security_state(inner);
+            return Err(HubError { status: StatusCode::FORBIDDEN, ..e });
+        }
+        Self::ensure_device_active_locked(inner, &ctx.tenant_id, &ctx.device_id, false)?;
+        let (_, caller) = Self::require_active_participant(
+            inner,
+            &ctx.tenant_id,
+            conversation_id,
+            &ctx.actor_id,
+            &ctx.account_id,
+        )?;
+        if caller.role == "observer" || caller.muted == Some(true) {
+            return Err(HubError::forbidden(
+                "Observer or muted participants cannot post messages",
+            ));
+        }
+        self.validate_route_tuple(&author.author_route)?;
+
+        undo.conversation(inner, &ctx.tenant_id, conversation_id);
+        let (message_id, seq) = Self::append_internal_backing_bot_message_locked(
+            inner,
+            &ctx.tenant_id,
+            conversation_id,
+            author,
+            text,
+            None,
+            metadata.clone(),
+            now,
+        );
+        let mut payload = serde_json::Map::new();
+        payload.insert("messageId".into(), json!(message_id));
+        payload.insert("authorId".into(), json!(author.author_id));
+        payload.insert("authorKind".into(), json!("bot"));
+        payload.insert("authorDisplayName".into(), json!(author.author_display_name));
+        payload.insert("authorRoute".into(), json!(author.author_route));
+        payload.insert("version".into(), json!(1));
+        payload.insert("contentSha256".into(), json!(sha256_hex(text)));
+        payload.insert("metadata".into(), metadata);
+
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
+        let at = inner.event_log.messages_by_conversation[&key].len() - 1;
+        let first = &inner.event_log.messages_by_conversation[&key][at];
+        let (slot_id, device_id) =
+            (first.current_content_slot_id.clone(), first.author_device_id.clone());
+        let event = Self::append_event_locked(
+            inner,
+            &ctx.tenant_id,
+            conversation_id,
+            seq,
+            "message.created",
+            &author.author_id,
+            &device_id,
+            now,
+            None,
+            MessageVisibility::All,
+            Some(slot_id),
+            payload,
+        );
+        let record = &mut inner.event_log.messages_by_conversation.get_mut(&key).unwrap()[at];
+        record.audit.created_event_id = event.event_id.clone();
+        record.audit.last_event_id = event.event_id.clone();
+        record.audit.created_by = ctx.actor_id.clone();
+        record.audit.created_device_id = ctx.device_id.clone();
+        let record = record.clone();
+        Ok((Self::hydrate_message(inner, &record), event))
     }
 
     pub fn edit_message(
@@ -14993,6 +15104,7 @@ impl HubEngine {
         };
 
         let mut receipts = Vec::new();
+        let undo = relay::RelayUndo::begin(&inner);
         let mut enqueued_jobs: Vec<GroupRelayJobRecord> = Vec::new();
         let mut pending_events: Vec<HubEvent> = Vec::new();
 
@@ -15042,6 +15154,7 @@ impl HubEngine {
                     offline_queue_policy,
                     effective_offline_ttl_ms,
                     now,
+                    None,
                 )?;
                 if job.state == GroupRelayJobState::QueuedOffline {
                     receipt.delivery_status = "queued_offline".to_string();
@@ -15060,10 +15173,7 @@ impl HubEngine {
         }
 
         if !pending_events.is_empty() {
-            self.persist_event_log(&inner)?;
-            for ev in &pending_events {
-                self.broadcast_event_locked(&inner, ev);
-            }
+            self.commit_relay_locked(&mut inner, undo, &pending_events)?;
         }
 
         let any_offline = receipts
@@ -20428,6 +20538,17 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        if Self::consult_parent_stopped_locked(
+            &inner,
+            &ctx.tenant_id,
+            idempotency_key,
+            correlation_id,
+        ) {
+            return Err(HubError::conflict(
+                "PARENT_TURN_STOPPED",
+                "The direct DM turn that asked for this consultation is no longer active",
+            ));
+        }
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
         let (src_conv, caller_human) = Self::require_active_participant(
             &inner,
@@ -20551,6 +20672,9 @@ impl HubEngine {
             }
         }
 
+        let mut undo = relay::RelayUndo::begin(&inner);
+        undo.dedup(&inner, &dedup_key);
+
         // Resolve or create FriendCollabThread (`§2.1`: never silently revive `archived` or `closed_revoked`)
         let mut effective_topic = requested_topic.clone();
         let (_, mut scope_key, _, _, _) = compute_collab_scope_key(
@@ -20570,6 +20694,7 @@ impl HubEngine {
         });
 
         let thread_idx = if let Some(idx) = active_idx {
+            undo.thread(&inner, idx);
             idx
         } else {
             // If an archived thread already owns this scopeKey, allocate a fresh topic_<uuidv7>
@@ -20747,6 +20872,14 @@ impl HubEngine {
             now,
         );
         let run_ev = Self::append_collab_run_event_locked(&mut inner, &run, &ctx.device_id, now);
+        let audits = &inner.security_state.audit_log;
+        let evicted = audits.first().filter(|_| audits.len() >= MAX_AUDIT_ENTRIES).cloned();
+        let undo_audit = |inner: &mut HubInner| {
+            inner.security_state.audit_log.pop();
+            if let Some(oldest) = evicted {
+                inner.security_state.audit_log.insert(0, oldest);
+            }
+        };
         Self::push_audit(
             &mut inner,
             "collab.run_created",
@@ -20759,10 +20892,22 @@ impl HubEngine {
             Some(&run.run_id),
             Some("OK"),
         );
-        self.persist_event_log(&inner)?;
-        self.persist_security_state(&mut inner)?;
-        self.broadcast_event_locked(&inner, &thread_ev);
-        self.broadcast_event_locked(&inner, &run_ev);
+        // The run is saved last: a refused save must leave no run behind, or a retry would find
+        // one that nobody executes.
+        if let Err(e) = self.persist_security_state(&mut inner) {
+            undo_audit(&mut inner);
+            undo.restore(&mut inner);
+            return Err(e);
+        }
+        if let Err(e) = self.commit_relay_locked(&mut inner, undo, &[thread_ev, run_ev]) {
+            undo_audit(&mut inner);
+            // The file already says the run was created. If this fails too, the next save of the
+            // security state corrects it.
+            if let Err(e) = self.persist_security_state(&mut inner) {
+                tracing::error!(code = %e.code, "audit of an unsaved run is still on disk");
+            }
+            return Err(e);
+        }
 
         Ok(PreparedCollabRun {
             run,
@@ -20953,6 +21098,8 @@ impl HubEngine {
                 ),
             ));
         }
+        let mut undo = relay::RelayUndo::begin(&inner);
+        undo.run(&inner, idx);
         {
             let run = &mut inner.event_log.collab_runs[idx];
             run.state = next_state;
@@ -20985,7 +21132,13 @@ impl HubEngine {
         }
         let updated = inner.event_log.collab_runs[idx].clone();
         let ev = Self::append_collab_run_event_locked(&mut inner, &updated, device_id, now);
-        self.persist_event_log(&inner)?;
+        if let Err(e) = self.persist_event_log(&inner) {
+            // An ended run stays ended: its executor is gone, and the next save records it.
+            if !next_state.is_terminal() {
+                undo.restore(&mut inner);
+            }
+            return Err(e);
+        }
         self.broadcast_event_locked(&inner, &ev);
         Ok(Some(updated))
     }
@@ -21090,8 +21243,23 @@ impl HubEngine {
         outbound_text: &str,
         via_grok_routine_webhook: bool,
     ) -> HubResult<Option<(FriendCollabRun, String, u64)>> {
+        self.commit_run_dispatch(ctx, run_id, outbound_text, via_grok_routine_webhook, None)
+    }
+
+    /// `lease` is set when a desktop node takes the run; dispatch and lease are one save.
+    fn commit_run_dispatch(
+        &self,
+        ctx: &RequestContext,
+        run_id: &str,
+        outbound_text: &str,
+        via_grok_routine_webhook: bool,
+        lease: Option<relay::RunLease>,
+    ) -> HubResult<Option<(FriendCollabRun, String, u64)>> {
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
+        if let Some(l) = &lease {
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, l.device_id, true)?;
+        }
 
         let idx = inner
             .event_log
@@ -21101,6 +21269,23 @@ impl HubEngine {
             .ok_or_else(|| HubError::not_found(format!("Collab run not found: {}", run_id)))?;
         let run_snap = inner.event_log.collab_runs[idx].clone();
         if run_snap.state.is_terminal() {
+            return Ok(None);
+        }
+        if let Some(job_id) = Self::consult_parent_stopped_locked(
+            &inner,
+            &ctx.tenant_id,
+            &run_snap.idempotency_key,
+            &run_snap.correlation_id,
+        )
+        .then(|| relay_consult::parent_job_id(&run_snap))
+        .flatten()
+        {
+            let mut undo = relay::RelayUndo::begin(&inner);
+            let (events, stopped) =
+                Self::stop_consult_runs_locked(&mut inner, &mut undo, job_id, now);
+            self.commit_relay_locked(&mut inner, undo, &events)?;
+            drop(inner);
+            self.signal_consult_runs_stopped(&ctx.tenant_id, &stopped);
             return Ok(None);
         }
 
@@ -21188,6 +21373,9 @@ impl HubEngine {
             "sourceMessageId": run_snap.source_message_id,
             "initiatedByActorId": run_snap.initiated_by_actor_id
         });
+        let mut undo = relay::RelayUndo::begin(&inner);
+        undo.run(&inner, idx);
+        undo.conversation(&inner, &ctx.tenant_id, &thread_snap.backing_conversation_id);
         let (out_msg_id, out_seq) = Self::append_internal_backing_bot_message_locked(
             &mut inner,
             &ctx.tenant_id,
@@ -21209,14 +21397,17 @@ impl HubEngine {
             run.outbound_message_id = Some(out_msg_id.clone());
             run.updated_at_ms = now;
         }
+        if let Some(l) = lease {
+            if let Some(meta) = inner.event_log.collab_run_internals.get_mut(run_id) {
+                meta.relay_node_id = Some(l.node_id.to_owned());
+                meta.relay_device_id = Some(l.device_id.to_owned());
+                meta.lease_binding = Some(l.binding);
+            }
+        }
         let updated = inner.event_log.collab_runs[idx].clone();
         let run_ev = Self::append_collab_run_event_locked(&mut inner, &updated, &ctx.device_id, now);
 
-        // Persist content slots FIRST, then event log (including collab_run.updated),
-        // and broadcast WS ONLY AFTER durable persistence succeeds!
-        self.persist_content_slots(&inner)?;
-        self.persist_event_log(&inner)?;
-        self.broadcast_event_locked(&inner, &run_ev);
+        self.commit_relay_locked(&mut inner, undo, &[run_ev])?;
         Ok(Some((updated, out_msg_id, out_seq)))
     }
 
