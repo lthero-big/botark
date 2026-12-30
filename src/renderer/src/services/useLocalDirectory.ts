@@ -70,12 +70,17 @@ export function useLocalDirectory() {
   const conversationPrefsVersion = useHubConversationPrefsVersion()
   const groupsRead = useHubConnectionStore(s => s.botGroupsReadFor !== null && s.botGroupsReadFor === s.getActiveScopeKey())
 
-  // The socket can stay up while the server is marked offline because one read failed.
+  // The socket can stay up while the server is marked offline because one read failed, or while
+  // the post-reconnect fresh-directory barrier (`directoryRefreshPendingFor`) is still pending.
   const needsRead = useHubConnectionStore(s => {
     const profile = s.getActiveProfile()
-    return s.wsStatus === 'connected' && (profile?.connectionState === 'offline' ||
-      (crossDeviceSyncEnabled && s.botGroupsReadFor !== s.getActiveScopeKey() &&
-        Boolean(profile?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY))))
+    const activeScopeKey = s.getActiveScopeKey()
+    return s.wsStatus === 'connected' && (
+      profile?.connectionState === 'offline' ||
+      (s.directoryRefreshPendingFor !== null && s.directoryRefreshPendingFor === activeScopeKey) ||
+      (crossDeviceSyncEnabled && s.botGroupsReadFor !== activeScopeKey &&
+        Boolean(profile?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)))
+    )
   })
 
   // Syncing waits for a successful read. Connecting starts one, but if it fails or is overtaken by

@@ -842,6 +842,230 @@ describe('Scheme B PR-2 UI, canonical convergence & native thread link regressio
     }
   })
 
+  it('RHEA-942 P1 real-store E2E: publish-mode syncLocalNode returning only new Bot B NEVER deletes Bot A grant, aborts Bot A, or clears Bot A pendingHubRevokes', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { RelayMainSessionGrantStore } = await import('../../../../main/desktopServer/relayMainSessionGrantStore')
+    const { localRoutes } = await import('@/services/localNodeAccess')
+
+    const dir = mkdtempSync(join(tmpdir(), 'botark-rhea942-p1-publish-'))
+    const realGrantStore = new RelayMainSessionGrantStore({ userDataDir: dir })
+
+    const grantA = {
+      localAccountId: 'loc-grok-a',
+      botId: 'b-grok-a',
+      displayName: 'Grok A',
+      providerId: 'grok' as const,
+      selectedAgentId: 'agent_a',
+      connectorState: 'ready' as const
+    }
+    const grantB = {
+      localAccountId: 'loc-grok-b',
+      botId: 'b-grok-b',
+      displayName: 'Grok B (New)',
+      providerId: 'grok' as const,
+      selectedAgentId: 'agent_b',
+      connectorState: 'ready' as const
+    }
+    const computedAll = await localRoutes(HUB_ID, ACCOUNT_ID, 'dev-mac-1', [grantA, grantB])
+    const routeA = computedAll.routes[0]!.routeKey
+    const botIdA = computedAll.routes[0]!.botId
+    const routeB = computedAll.routes[1]!.routeKey
+    const botIdB = computedAll.routes[1]!.botId
+
+    const hubBotA = makeGrokHubBot({
+      route: { hubId: HUB_ID, providerId: 'grok', accountId: ACCOUNT_ID, botId: botIdA },
+      routeKey: routeA,
+      executionNodeId: computedAll.nodeId,
+      mainSessionDirectDmAuthorized: true,
+      mainSessionAuthVersion: 1
+    })
+    const hubBotB = makeGrokHubBot({
+      route: { hubId: HUB_ID, providerId: 'grok', accountId: ACCOUNT_ID, botId: botIdB },
+      routeKey: routeB,
+      executionNodeId: computedAll.nodeId,
+      mainSessionDirectDmAuthorized: false,
+      mainSessionAuthVersion: 0
+    })
+
+    const localBindings = new Map([
+      [routeA, { routeKey: routeA, localAccountId: 'loc-grok-a', selectedAgentId: 'agent_a' }],
+      [routeB, { routeKey: routeB, localAccountId: 'loc-grok-b', selectedAgentId: 'agent_b' }]
+    ])
+
+    const revokedCallbackRoutes: string[] = []
+    let currentMainKeys: string[] = [routeA]
+    const realBridge = {
+      getStatus: vi.fn(async () => ({
+        enabled: true,
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        namespaceKey: `${HUB_ID}::${ACCOUNT_ID}` as const,
+        nodeId: computedAll.nodeId,
+        displayName: 'BotArk Desktop',
+        platform: 'mac' as const,
+        status: 'online' as const,
+        catalogBotKeys: [routeA],
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [...currentMainKeys],
+        authorizedWorkspaceRoots: [],
+        relayActive: true,
+        lastHeartbeatAtMs: Date.now(),
+        legacyLanIndependent: true as const
+      })),
+      configure: vi.fn(async (cfg) => {
+        currentMainKeys = [...(cfg.mainSessionDirectDmBotKeys ?? [])]
+        return {
+          enabled: true,
+          hubId: HUB_ID,
+          accountId: ACCOUNT_ID,
+          namespaceKey: `${HUB_ID}::${ACCOUNT_ID}` as const,
+          nodeId: cfg.nodeId ?? computedAll.nodeId,
+          displayName: 'BotArk Desktop',
+          platform: 'mac' as const,
+          status: 'online' as const,
+          catalogBotKeys: cfg.catalogBotKeys ?? [],
+          exposedBotKeys: cfg.exposedBotKeys ?? [],
+          directDmBotKeys: cfg.directDmBotKeys ?? [],
+          mainSessionDirectDmBotKeys: [...currentMainKeys],
+          authorizedWorkspaceRoots: [],
+          relayActive: true,
+          lastHeartbeatAtMs: Date.now(),
+          legacyLanIndependent: true as const
+        }
+      }),
+      heartbeatNow: vi.fn(),
+      setOffline: vi.fn(),
+      onStatusChanged: () => () => {},
+      listMainSessionGrants: vi.fn(async (input) =>
+        realGrantStore.listGrantsForScope(input.hubId, input.accountId)
+      ),
+      reconcileMainSessionGrants: vi.fn(async (input) => {
+        const res = realGrantStore.reconcileWithHubSnapshot({
+          hubId: input.hubId,
+          accountId: input.accountId,
+          hubBots: input.hubBots,
+          localBindingsByRouteKey: localBindings,
+          clearedHubRevokeRouteKeys: input.clearedHubRevokeRouteKeys
+        })
+        for (const rk of res.revokedRouteKeys) {
+          revokedCallbackRoutes.push(rk)
+        }
+        return res
+      })
+    }
+
+    const patchPayloads: Array<{ url: string; body: Record<string, unknown> }> = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'POST' && url.includes('/directory/bots')) {
+        // Real Rust Hub batch registration returns ONLY the newly registered Bot B subset!
+        return new Response(JSON.stringify({ ok: true, bots: [hubBotB], failedCount: 0 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      if (method === 'PATCH' && url.includes('/directory/bots/')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        patchPayloads.push({ url, body })
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: { ...hubBotA, mainSessionDirectDmAuthorized: false, mainSessionAuthVersion: 2 }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    try {
+      // Scenario 1: Bot A is authorized & confirmed -> publish ONLY new Bot B -> Bot A MUST stay intact!
+      realGrantStore.beginGrant({
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        routeKey: routeA,
+        localAccountId: 'loc-grok-a',
+        agentId: 'agent_a',
+        authorizedByDeviceId: 'dev-mac-1'
+      })
+      realGrantStore.confirmGrant({ hubId: HUB_ID, accountId: ACCOUNT_ID, routeKey: routeA, authVersion: 1 })
+
+      await syncLocalNode(
+        realBridge as never,
+        { endpointUrl: 'https://hub.synth.invalid', accessToken: 'tok-1' } as never,
+        HUB_ID,
+        ACCOUNT_ID,
+        'dev-mac-1',
+        [grantB],
+        () => true,
+        { publish: true }
+      )
+
+      expect(
+        realGrantStore.hasAuthorizedMainSession({
+          hubId: HUB_ID,
+          accountId: ACCOUNT_ID,
+          routeKey: routeA,
+          localAccountId: 'loc-grok-a',
+          agentId: 'agent_a'
+        })
+      ).toBe(true)
+      expect(revokedCallbackRoutes).toEqual([])
+      expect(currentMainKeys).toEqual([routeA])
+
+      // Scenario 2: Bot A has a persisted pendingHubRevoke -> publish ONLY new Bot B ->
+      // pendingHubRevokes MUST remain intact, and the NEXT full-directory reconcile retries PATCH false & clears it!
+      expect(
+        realGrantStore.revokeGrant(HUB_ID, ACCOUNT_ID, routeA, {
+          markPendingHubRevoke: true,
+          baseAuthVersion: 1
+        }).ok
+      ).toBe(true)
+      currentMainKeys = []
+      expect(realGrantStore.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(1)
+
+      await syncLocalNode(
+        realBridge as never,
+        { endpointUrl: 'https://hub.synth.invalid', accessToken: 'tok-1' } as never,
+        HUB_ID,
+        ACCOUNT_ID,
+        'dev-mac-1',
+        [grantB],
+        () => true,
+        { publish: true }
+      )
+
+      expect(realGrantStore.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toEqual([
+        expect.objectContaining({ routeKey: routeA, baseAuthVersion: 1 })
+      ])
+      expect(patchPayloads).toEqual([])
+
+      // Subsequent full-directory reconcile retries PATCH false and clears pendingHubRevokes ONLY after 200!
+      await syncLocalNode(
+        realBridge as never,
+        { endpointUrl: 'https://hub.synth.invalid', accessToken: 'tok-1' } as never,
+        HUB_ID,
+        ACCOUNT_ID,
+        'dev-mac-1',
+        [grantA, grantB],
+        () => true,
+        { publish: false, directory: [hubBotA, hubBotB] }
+      )
+
+      expect(patchPayloads).toContainEqual(
+        expect.objectContaining({ body: expect.objectContaining({ mainSessionDirectDmAuthorized: false }) })
+      )
+      expect(realGrantStore.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toEqual([])
+    } finally {
+      fetchSpy.mockRestore()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('P1-F: startNewGrokSession fails closed with zero StartFresh RPC when main-session direct DM is authorized, and ChatHeader hides New conversation button', async () => {
     const { useBotStore } = await import('@/store/botStore')
     const { ChatHeader } = await import('@/components/chat/ChatHeader')

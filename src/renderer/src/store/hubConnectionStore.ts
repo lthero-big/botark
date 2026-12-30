@@ -2986,9 +2986,28 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       updateScopeData(hubId, accountId, prev => reprojectScopedDataFromDirectory({
         ...prev, bots: visible, policy, nodes: visibleNodes(nodes, visible, hubId, accountId, session.tenantId),
         ...(groups ? { botGroups: groups } : {}),
-        ...(connectors ? { connectors } : {})
+        ...(connectors ? { connectors } : {}),
+        ...(prev.pendingMainSessionRevokeByRouteKey
+          ? (() => {
+              const nextPending: Record<string, true> = {}
+              for (const rk of Object.keys(prev.pendingMainSessionRevokeByRouteKey)) {
+                const freshBot = bots.find((b) => b.routeKey === rk)
+                if (freshBot && freshBot.enabled && freshBot.mainSessionDirectDmAuthorized === true) {
+                  nextPending[rk] = true
+                }
+              }
+              return {
+                pendingMainSessionRevokeByRouteKey: Object.keys(nextPending).length
+                  ? nextPending
+                  : undefined
+              }
+            })()
+          : {})
       }))
-      set({ botGroupsReadFor: groups ? key : null })
+      set({
+        botGroupsReadFor: groups ? key : null,
+        ...(get().directoryRefreshPendingFor === key ? { directoryRefreshPendingFor: null } : {})
+      })
     } catch {
       // runAuthed handles network recovery and revocation.
     } finally {

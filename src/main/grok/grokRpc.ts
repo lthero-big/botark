@@ -286,7 +286,15 @@ export async function watchUntilReply(
       echoEntryId ??= history?.echoId
       anchor = history?.entries[0]
       const following = history?.entries.slice(1).find((entry) => entry.role === 'user')
-      if (following) nextPrompt = { entry: following }
+      if (following) {
+        nextPrompt = { entry: following }
+        args.onEntryObserved?.({
+          role: 'user',
+          entryId: following.entryId,
+          ...(following.requestId ? { requestId: following.requestId } : {}),
+          isFollowingUserTurn: true
+        })
+      }
     }
     if (sentId && !anchor) return false
     if (anchor) {

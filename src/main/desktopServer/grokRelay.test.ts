@@ -1107,4 +1107,45 @@ describe('grokRelay Scheme B official main-session executor (RHEA-919 P1-9..P1-1
       echoEntryId: 'echo_mid_acc'
     })
   })
+
+  it('RHEA-942 P2 #3: still interrupts when getSendStatus throws or returns UNKNOWN if local watch already observed active streaming for this turn', async () => {
+    for (const statusCase of [
+      { label: 'throw', getSendStatus: vi.fn(async () => { throw new Error('status rpc unavailable') }) },
+      { label: 'UNKNOWN', getSendStatus: vi.fn(async () => ({ status: 'UNKNOWN' })) }
+    ]) {
+      const dir = makeDir()
+      const { bindings, grants } = seedAuthorizedStore(dir)
+      const coordinator = new GrokMainSessionCoordinator({ userDataDir: dir })
+      const unary = vi.fn(async () => ({ interrupted: true }))
+      const ac = new AbortController()
+      const exec = grokRelay(bindings, grants, {
+        getClient: async () =>
+          ({
+            unary,
+            listTranscriptEntries: vi.fn(async () => ({ currentUpdatedSeq: '1' })),
+            sendUserMessage: vi.fn(async () => ({ delivery: 1, echoEntryId: 'e_stream_1' })),
+            getSendStatus: statusCase.getSendStatus
+          }) as unknown as GrokConnectClient,
+        watchReply: vi.fn(
+          async (_c: unknown, params: { onDelta?: (d: { text: string; done: boolean }) => void }) => {
+            params.onDelta?.({ text: 'Actively streaming partial reply...', done: false })
+            ac.abort('user_cancelled')
+            throw new DOMException('Aborted', 'AbortError')
+          }
+        ) as never,
+        coordinator
+      })
+      const res = await exec(makeMainLease(), ac.signal, async () => undefined)
+      expect(res, statusCase.label).toEqual({
+        outcome: 'cancelled',
+        cancellationOutcome: 'remote_interrupted'
+      })
+      expect(unary, statusCase.label).toHaveBeenCalledWith(
+        'InterruptGrokBotAgentRun',
+        { agent_id: 'agent_synth_42', session_id: '', reason: 'user_interrupt' },
+        'grokbot',
+        expect.anything()
+      )
+    }
+  })
 })

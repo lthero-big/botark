@@ -114,7 +114,10 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
     }))
 
   let confirmedMainSet = new Set<string>()
-  if (bridge.reconcileMainSessionGrants) {
+  // RHEA-942 P1: Never reconcile local main-session grants against the partial subset returned by
+  // batch registration (`mode.publish === true`); read existing confirmed grants from disk instead
+  // and let the next full-directory reconcile (`mode.publish === false`) perform authoritative sync.
+  if (!mode.publish && bridge.reconcileMainSessionGrants) {
     const reconcileRes = await bridge.reconcileMainSessionGrants({
       hubId,
       accountId,
