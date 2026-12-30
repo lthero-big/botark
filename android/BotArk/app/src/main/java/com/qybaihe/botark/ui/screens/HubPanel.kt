@@ -129,6 +129,19 @@ internal fun isGroupMentionExcludedForMainSession(
 }
 
 /**
+ * Restores an isolated rejected draft into the room composer only when the room is not blocked
+ * and the user has not already started typing a new draft (`RHEA-948` R3).
+ */
+internal fun restoreRejectedDraftTextIfEmpty(
+    currentText: String,
+    isBlocked: Boolean,
+    consume: () -> String?
+): String? {
+    if (isBlocked || currentText.isNotBlank()) return null
+    return consume()
+}
+
+/**
  * Runs a secondary Hub refresh (relay jobs / bot list) without swallowing fatal security or
  * cancellation exceptions (`CancellationException`, `Revoked`, `MustChangePassword`, `Unauthorized`,
  * `SSLException`).
@@ -1094,6 +1107,13 @@ internal fun HubPanel(
                         (dmBot?.isLocalMainSessionBot() == true || (dmRoute != null && dmBot == null && requiresMainSessionForDirectDm(dmRoute.provider)))
                     val isMainSessionBlocked = isMainSessionDmComposerBlocked(dmPreview, dmRoute, dmBot)
                     val isDesktopLocalDm = dmPreview?.string("kind") == "dm" && dmBot?.nodeId != null
+                    LaunchedEffect(current, target, revision, isMainSessionBlocked) {
+                        restoreRejectedDraftTextIfEmpty(draft.text, isMainSessionBlocked) {
+                            current.consumeRejectedDraft(target)
+                        }?.let { restored ->
+                            draft = TextFieldValue(restored, TextRange(restored.length))
+                        }
+                    }
                     val roomMessages = remember(state.history[target]) { state.messages(target) }
                     unsyncedDesktopHistoryNotice(isDesktopLocalDm, roomMessages)?.let { historyNotice ->
                         Surface(
@@ -1433,11 +1453,11 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
-                            current.consumeRejectedDraft(target)?.let { restored ->
-                                androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
-                                    if (draft.text.isBlank()) {
-                                        draft = TextFieldValue(restored, TextRange(restored.length))
-                                    }
+                            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                                restoreRejectedDraftTextIfEmpty(draft.text, isMainSessionBlocked) {
+                                    current.consumeRejectedDraft(target)
+                                }?.let { restored ->
+                                    draft = TextFieldValue(restored, TextRange(restored.length))
                                 }
                             }
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
