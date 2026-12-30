@@ -38,6 +38,7 @@ import com.qybaihe.botark.service.HubConfigConflictException
 import com.qybaihe.botark.service.HubDiscoveryResult
 import com.qybaihe.botark.service.HubRejected
 import com.qybaihe.botark.service.InvalidPairing
+import com.qybaihe.botark.service.MainSessionAuthRequired
 import com.qybaihe.botark.service.MustChangePassword
 import com.qybaihe.botark.service.NODE_NOTICE
 import com.qybaihe.botark.service.NodeOffline
@@ -111,6 +112,27 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         "CAPABILITY_RESTRICTED_MANUAL_BRIDGE"
     ) ->
         tr("该本地 Bot 暂无隔离远程通道，请在本机桌面端或官方网页使用。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() in setOf(
+        "MAIN_SESSION_NOT_AUTHORIZED",
+        "MAIN_SESSION_AUTH_REQUIRED"
+    ) ->
+        tr("该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_AUTOMATION_FORBIDDEN" ->
+        tr("主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_AGENT_MISMATCH" ->
+        tr("桌面端当前绑定的 Bot 身份与授权记录不一致，请在桌面端重新确认授权。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" ->
+        tr("主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_AUTH_REVOKED" ->
+        tr("该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_BUSY" ->
+        tr("该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_SEND_STATUS_UNKNOWN" ->
+        tr("桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "SECRET_REJECTED" ->
+        tr("消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。")
+    error is MainSessionAuthRequired ->
+        tr("需在 Mac 端开启主会话直聊授权")
     error is HubAuthRejected -> {
         val safeDetail = error.errorMessage?.takeUnless { "::" in it || error.authCode == HubAuthErrorCode.FORBIDDEN }
         describeHubAuthError(error.authCode, safeDetail, error.status).summary
@@ -135,6 +157,20 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
     error is IllegalArgumentException || error is NoSuchElementException ->
         error.message?.takeIf { it.isNotBlank() } ?: "协议数据不兼容，请核对账号和服务器版本。"
     else -> "操作失败（${error.javaClass.simpleName}），请检查本机存储与授权状态。"
+}
+
+/**
+ * User-facing copy for main-session authorization revocation failures (`RHEA-946` P2-4).
+ * On network `IOException`, never falsely claim the message outbox was kept; state honestly
+ * that revocation status could not be confirmed and ask the user to refresh and retry.
+ */
+internal fun describeMainSessionRevokeFailure(
+    error: Exception,
+    client: HubClient? = null
+): String = when {
+    error is CancellationException -> throw error
+    error is java.io.IOException -> tr("未能确认是否已撤销，请刷新后重试。")
+    else -> describeHubFailure(error, client)
 }
 
 /**

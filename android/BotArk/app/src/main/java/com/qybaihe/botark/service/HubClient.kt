@@ -43,7 +43,9 @@ internal fun versionNumber(value: String): Long {
     val files: List<Upload> = emptyList(),
     val quoteSelection: MessageTextQuoteSelector? = null,
     val offlineQueuePolicy: String? = null,
-    val offlineQueueTtlMs: Long? = null
+    val offlineQueueTtlMs: Long? = null,
+    /** Captured `mainSessionAuthVersion` when queued for a local main-session Bot (`RHEA-947` N2). */
+    val mainSessionAuthVersion: Long? = null
 )
 @Serializable internal data class HubState(
     val profile: HubProfile, val grant: Grant? = null, val queue: List<Pending> = emptyList(),
@@ -58,7 +60,15 @@ internal fun versionNumber(value: String): Long {
     val user: HubAuthUser? = null,
     val mustChangePassword: Boolean = false,
     val publicOrigin: String? = null,
-    val botList: HubBotList? = null
+    val botList: HubBotList? = null,
+    /** Monotonic per-Bot main-session revocation version floor (`route.key -> authVersion`). */
+    val revokedMainSessionVersions: Map<String, Long> = emptyMap(),
+    /**
+     * Authoritative canonical DM conversationId per Bot route (`route.key -> conversationId`),
+     * populated strictly from server responses (`POST /conversations/direct` or `directDmCanonical=true`
+     * snapshot) and never inferred from `readChats` (`RHEA-947` P1).
+     */
+    val canonicalDirectDmRooms: Map<String, String> = emptyMap()
 )
 
 internal open class HubRejected(val status: Int, val errorCode: String? = null, val errorMessage: String? = null) :
@@ -70,6 +80,8 @@ internal class Unauthorized(val errorCode: String? = null, val errorMessage: Str
 internal class NodeOffline(val queueable: Boolean) : IOException()
 internal class DirectDmUnsupported(val route: BotRoute, val officialWebUrl: String? = null) :
     IOException(tr("该本地 Bot 仅支持目录同步与本机/官网桥接，不支持远程直接私聊。"))
+internal class MainSessionAuthRequired(val route: BotRoute) :
+    IOException(tr("需在 Mac 端开启主会话直聊授权"))
 internal enum class ConfigConflictTarget { BOT_RENAME, BOT_GROUP_MOVE, GROUP_RENAME }
 internal class HubConfigConflictException(
     val target: ConfigConflictTarget,
@@ -109,6 +121,8 @@ internal data class RelayJobSnapshot(
     val conversationId: String,
     val state: String,
     val jobPurpose: String = "direct_dm",
+    val sessionKind: String? = null,
+    val sourceMessageId: String? = null,
     val targetDisplayName: String? = null,
     val targetRouteKey: String? = null,
     val nodeDisplayName: String? = null,
@@ -126,6 +140,7 @@ internal data class RelayJobSnapshot(
     val isActive: Boolean get() = state in ACTIVE_RELAY_JOB_STATES
     val isCancellable: Boolean get() = isActive
     val isTerminal: Boolean get() = !isActive
+    val isMainSession: Boolean get() = sessionKind == RelaySessionKind.MAIN.wire
 }
 
 internal data class OfflineQueuePrompt(
@@ -156,6 +171,8 @@ internal fun parseRelayJobSnapshot(expectedRoom: String, obj: JsonObject): Relay
         conversationId = expectedRoom,
         state = rawState,
         jobPurpose = obj.string("jobPurpose")?.trim()?.take(64).orEmpty().ifBlank { "direct_dm" },
+        sessionKind = RelaySessionKind.fromWire(obj.string("sessionKind"))?.wire,
+        sourceMessageId = obj.string("sourceMessageId")?.trim()?.takeIf { SAFE_PATH_ID.matches(it) },
         targetDisplayName = (obj.string("targetDisplayName") ?: obj.string("displayName"))?.trim()?.take(120)?.takeIf { it.isNotEmpty() },
         targetRouteKey = (obj.string("targetRouteKey") ?: obj.string("routeKey"))?.trim()?.take(256)?.takeIf { it.isNotEmpty() },
         nodeDisplayName = obj.string("nodeDisplayName")?.trim()?.take(120)?.takeIf { it.isNotEmpty() },
@@ -175,30 +192,91 @@ internal fun parseRelayJobSnapshot(expectedRoom: String, obj: JsonObject): Relay
     )
 }
 
-internal fun describeRelayFailedStatus(errorCode: String?): String = tr(
-    when (errorCode?.trim()?.uppercase()) {
-        "COLLAB_PERMISSION_REVOKED", "BOT_REVOKED", "BOT_DISABLED" ->
-            "该 Bot 已禁用或授权已撤销，执行已终止。"
-        "CONNECTOR_NOT_READY" ->
-            "本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"
-        "PROVIDER_AUTH_EXPIRED" ->
-            "本机平台登录态已失效，请在桌面端重新登录后重试。"
-        "EXECUTION_NODE_OFFLINE", "NODE_OFFLINE" ->
-            "桌面本地执行节点离线，任务未完成。"
-        "DIRECT_DM_AUTOMATION_FORBIDDEN", "TARGET_NO_ISOLATED_SESSION", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE" ->
-            "该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"
-        "ISOLATED_ACCOUNT_DENIED" ->
-            "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
-        "RATE_LIMITED" ->
-            "目标平台请求过于频繁，请稍后重试。"
-        "PROVIDER_TIMEOUT", "EXECUTION_TIMEOUT", "OFFLINE_QUEUE_TTL_EXPIRED" ->
-            "执行超时，请检查桌面节点与回复状态。"
-        else ->
-            "执行失败，请检查桌面节点与平台登录状态。"
-    }
+/** Static whitelist mirroring `src/shared/hub/relayFailureReasons.ts` (`RELAY_FAILURE_REASON_CODES`). */
+internal val RELAY_FAILURE_REASON_CODES = setOf(
+    "PROVIDER_AUTH_EXPIRED",
+    "GROK_ISOLATED_SESSION_UNAVAILABLE",
+    "RELAY_SESSION_NOT_OWNED",
+    "PROVIDER_GATEWAY_NOT_READY",
+    "LOCAL_BINDING_MISSING",
+    "GROK_AGENT_UNRESOLVED",
+    "PROVIDER_EMPTY_REPLY",
+    "PROVIDER_TURN_FAILED",
+    "RELAY_SECRET_BLOCKED",
+    "NODE_EXECUTION_FAILED",
+    "MAIN_SESSION_NOT_AUTHORIZED",
+    "MAIN_SESSION_AUTH_REQUIRED",
+    "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+    "MAIN_SESSION_AGENT_MISMATCH",
+    "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN",
+    "MAIN_SESSION_AUTH_REVOKED",
+    "MAIN_SESSION_BUSY",
+    "MAIN_SESSION_SEND_STATUS_UNKNOWN"
 )
 
-internal fun describeRelayJobStatus(job: RelayJobSnapshot): String = when (job.state) {
+internal fun sanitizeRelayFailureReason(value: String?): String? {
+    val trimmed = value?.trim()?.uppercase() ?: return null
+    return trimmed.takeIf { it in RELAY_FAILURE_REASON_CODES }
+}
+
+internal fun describeRelayFailedStatus(errorCode: String?, errorMessage: String? = null): String {
+    val effectiveCode = sanitizeRelayFailureReason(errorMessage)
+        ?: sanitizeRelayFailureReason(errorCode)
+        ?: errorCode?.trim()?.uppercase()
+    return tr(
+        when (effectiveCode) {
+            "COLLAB_PERMISSION_REVOKED", "BOT_REVOKED", "BOT_DISABLED" ->
+                "该 Bot 已禁用或授权已撤销，执行已终止。"
+            "CONNECTOR_NOT_READY" ->
+                "本机桌面连接器尚未就绪，请检查桌面端平台状态后重试。"
+            "PROVIDER_AUTH_EXPIRED" ->
+                "本机平台登录态已失效，请在桌面端重新登录后重试。"
+            "EXECUTION_NODE_OFFLINE", "NODE_OFFLINE" ->
+                "桌面本地执行节点离线，任务未完成。"
+            "DIRECT_DM_AUTOMATION_FORBIDDEN", "TARGET_NO_ISOLATED_SESSION", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE" ->
+                "该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"
+            "ISOLATED_ACCOUNT_DENIED" ->
+                "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+            "RATE_LIMITED" ->
+                "目标平台请求过于频繁，请稍后重试。"
+            "PROVIDER_TIMEOUT", "EXECUTION_TIMEOUT", "OFFLINE_QUEUE_TTL_EXPIRED" ->
+                "执行超时，请检查桌面节点与回复状态。"
+            "GROK_ISOLATED_SESSION_UNAVAILABLE" ->
+                "未能创建独立的 Grok 隔离会话，请在桌面端确认登录与会话状态后重试。"
+            "RELAY_SESSION_NOT_OWNED" ->
+                "本机没有此会话的续聊记录，为保护原有对话已停止发送；目前无法在此会话中自动恢复。"
+            "PROVIDER_GATEWAY_NOT_READY" ->
+                "桌面端平台网关尚未就绪，请在桌面端打开并连接该账号后重试。"
+            "LOCAL_BINDING_MISSING", "GROK_AGENT_UNRESOLVED" ->
+                "桌面端尚未完成该 Bot 的本地账号绑定，请在桌面端重新同步后再试。"
+            "PROVIDER_TURN_FAILED", "PROVIDER_EMPTY_REPLY" ->
+                "目标平台未能返回有效回复，请稍后重试。"
+            "RELAY_SECRET_BLOCKED" ->
+                "回复包含受保护的本机敏感信息，已被安全策略拦截。"
+            "MAIN_SESSION_NOT_AUTHORIZED", "MAIN_SESSION_AUTH_REQUIRED" ->
+                "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
+            "MAIN_SESSION_AUTOMATION_FORBIDDEN" ->
+                "主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。"
+            "MAIN_SESSION_AGENT_MISMATCH" ->
+                "桌面端当前绑定的 Bot 身份与授权记录不一致，请在桌面端重新确认授权。"
+            "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" ->
+                "主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。"
+            "MAIN_SESSION_AUTH_REVOKED" ->
+                "该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。"
+            "MAIN_SESSION_BUSY" ->
+                "该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。"
+            "MAIN_SESSION_SEND_STATUS_UNKNOWN" ->
+                "桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。"
+            else ->
+                "执行失败，请检查桌面节点与平台登录状态。"
+        }
+    )
+}
+
+internal fun describeRelayJobStatus(
+    job: RelayJobSnapshot,
+    isMainSession: Boolean = job.isMainSession
+): String = when (job.state) {
     "queued" -> tr("已排队，等待桌面执行节点认领…")
     "queued_offline" -> tr("桌面节点离线，已加入离线队列（最长 15 分钟，可随时取消）")
     "claimed" -> tr("桌面执行节点已认领，准备发送…")
@@ -210,21 +288,34 @@ internal fun describeRelayJobStatus(job: RelayJobSnapshot): String = when (job.s
     }
     "waiting_approval" -> tr("等待平台安全审批，请在桌面端确认")
     "completed" -> tr("回复已完成")
-    "cancelled" -> when (job.cancellationOutcome) {
-        "queued_cancelled" -> tr("已取消排队中的任务")
-        "remote_interrupted" -> tr("已停止并中断上游生成")
-        "local_wait_aborted" -> tr("已取消本端等待（上游可能已接收）")
-        else -> tr("已取消本次执行")
+    "cancelled" -> if (isMainSession) {
+        when (job.cancellationOutcome) {
+            "queued_cancelled" -> tr("已从离线队列取消（未发送）")
+            "remote_interrupted" -> tr("已请求中断（Grok 可能仍会完成并保留这条消息）")
+            "local_wait_aborted" -> tr("已停止等待（Grok 可能仍会完成并保留这条消息）")
+            else -> tr("已取消（Grok 可能仍会完成并保留这条消息）")
+        }
+    } else {
+        when (job.cancellationOutcome) {
+            "queued_cancelled" -> tr("已取消排队中的任务")
+            "remote_interrupted" -> tr("已停止并中断上游生成")
+            "local_wait_aborted" -> tr("已取消本端等待（上游可能已接收）")
+            else -> tr("已取消本次执行")
+        }
     }
-    "revoked_cancelled" -> tr("因权限或节点授权撤销，任务已中止")
+    "revoked_cancelled" -> if (job.errorCode?.trim()?.equals("MAIN_SESSION_AUTH_REVOKED", ignoreCase = true) == true) {
+        tr("该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。")
+    } else {
+        tr("因权限或节点授权撤销，任务已中止")
+    }
     "timeout" -> if (job.errorCode == "OFFLINE_QUEUE_TTL_EXPIRED") {
         tr("离线等待已超时（15 分钟），任务已终止")
     } else {
         tr("执行超时，请检查桌面节点与回复状态")
     }
     "node_offline" -> tr("执行期间桌面节点离线，任务已中断")
-    // Strict errorCode whitelist only: never pass raw job.errorMessage through to end users.
-    "failed" -> describeRelayFailedStatus(job.errorCode)
+    // Strict static errorCode/whitelisted errorMessage only: never pass raw free-form text to users.
+    "failed" -> describeRelayFailedStatus(job.errorCode, job.errorMessage)
     else -> tr("执行状态更新中…")
 }
 
@@ -242,11 +333,45 @@ private fun describeRelayEnqueueFailureZh(errorCode: String?): String =
             "该本地 Bot 暂无隔离远程执行通道，请在本机桌面端或官方网页使用。"
         "ISOLATED_ACCOUNT_DENIED" ->
             "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+        "MAIN_SESSION_NOT_AUTHORIZED", "MAIN_SESSION_AUTH_REQUIRED" ->
+            "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
+        "MAIN_SESSION_AUTOMATION_FORBIDDEN" ->
+            "主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。"
+        "MAIN_SESSION_AGENT_MISMATCH" ->
+            "桌面端当前绑定的 Bot 身份与授权记录不一致，请在桌面端重新确认授权。"
+        "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" ->
+            "主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。"
+        "MAIN_SESSION_AUTH_REVOKED" ->
+            "该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。"
+        "MAIN_SESSION_BUSY" ->
+            "该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。"
+        "MAIN_SESSION_SEND_STATUS_UNKNOWN" ->
+            "桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。"
         else ->
             "本地执行任务入队失败，请检查桌面节点与 Bot 授权状态后重试。"
     }
 
 internal fun describeRelayEnqueueFailure(errorCode: String?): String = tr(describeRelayEnqueueFailureZh(errorCode))
+
+internal fun mainSessionQuoteDropNotice(isMainSessionDm: Boolean, hasQuote: Boolean): String? =
+    if (isMainSessionDm && hasQuote) {
+        tr("主会话直聊不会把引用摘录写入 Grok 官方对话，Grok 仅会收到本次输入正文。")
+    } else {
+        null
+    }
+
+internal fun unsyncedDesktopHistoryNotice(isDesktopLocalDm: Boolean, messages: List<JsonObject>): String? {
+    if (!isDesktopLocalDm) return null
+    val hasSyncedBotReply = messages.any { row ->
+        row.string("status") != "deleted" &&
+            (row.string("authorKind") == "bot" || row["authorRoute"] is JsonObject)
+    }
+    return if (messages.isEmpty() || !hasSyncedBotReply) {
+        tr("此为跨端同步会话；桌面端既有本机历史默认仅保留在原设备（未经授权不自动上传）。此后在同步会话内发送的新消息将在跨端实时同步。")
+    } else {
+        null
+    }
+}
 
 internal fun truncateUtf8Bytes(raw: String, maxBytes: Int): String {
     if (maxBytes <= 0 || raw.isEmpty()) return ""
@@ -441,6 +566,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         stream = null
         relayJobsByRoom.clear()
         offlinePromptsByRoom.clear()
+        rejectedDraftsByRoom.clear()
         lastRevokedReason = null
         forgetPromptTemplates()
         save(next)
@@ -454,11 +580,13 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         if (!membership) {
             relayJobsByRoom.clear()
             offlinePromptsByRoom.clear()
+            rejectedDraftsByRoom.clear()
             lastRevokedReason = reason
             forgetPromptTemplates()
         } else if (room != null) {
             relayJobsByRoom.remove(room)
             offlinePromptsByRoom.remove(room)
+            rejectedDraftsByRoom.remove(room)
         }
         state = if (!membership) HubState(profile) else state.copy(
             appliedRevision = null,
@@ -469,7 +597,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             queue = state.queue.filterNot { it.room == room },
             botList = state.botList?.let { list ->
                 list.pruneChats(profile, list.chats.filterValues { it.room != room })
-            })
+            },
+            canonicalDirectDmRooms = state.canonicalDirectDmRooms.filterValues { it != room })
         persist(state)
         if (!membership) notifyAuthInvalidated()
     }
@@ -527,9 +656,14 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         return offlinePromptsByRoom[room]
     }
 
+    private val rejectedDraftsByRoom = mutableMapOf<String, String>()
+
     @Synchronized fun clearOfflineQueuePrompt(room: String) {
         offlinePromptsByRoom.remove(room)
     }
+
+    /** Returns and clears the last isolated-403 message text for [room] so the composer can restore it (`RHEA-947` N6). */
+    @Synchronized fun consumeRejectedDraft(room: String): String? = rejectedDraftsByRoom.remove(room)
 
     @Synchronized internal fun handleStreamSignal(room: String?, signal: StreamSignal) {
         when (signal) {
@@ -872,9 +1006,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         stream = null
         relayJobsByRoom.clear()
         offlinePromptsByRoom.clear()
+        rejectedDraftsByRoom.clear()
         // Signed out from here on, even if signing in again below fails.
         forgetPromptTemplates()
-        save(state.copy(grant = null, user = updatedUser, mustChangePassword = false))
+        save(
+            state.copy(
+                grant = null,
+                user = updatedUser,
+                mustChangePassword = false,
+                revokedMainSessionVersions = emptyMap(),
+                canonicalDirectDmRooms = emptyMap()
+            )
+        )
         if (autoRelogin && loginId != null) {
             loginWithPassword(loginId, newPassword, attachments, deviceName)
             return true
@@ -986,6 +1129,263 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         return state.grant!!.token
     }
 
+    private enum class CanonicalDmCheck { CONFIRMED_CANONICAL, CONFIRMED_NON_CANONICAL, UNCONFIRMED }
+
+    private enum class QueuePruneReason { NONE, REVOKED_OR_UNAUTHORIZED, AUTH_VERSION_CHANGED, NON_CANONICAL_OR_CROSS_CHAT }
+
+    /**
+     * Authoritative canonical DM check (`RHEA-947` P1):
+     * - Never uses `readChats` (`botList.chats`) to infer canonical DM identity;
+     * - Never treats a cached `directDmCanonical=false` or missing field as permanent truth
+     *   (another device may have upgraded the DM without emitting an event).
+     */
+    private fun checkCanonicalDmForBotLocked(
+        room: String,
+        roomPreview: JsonObject,
+        botRoute: BotRoute
+    ): CanonicalDmCheck {
+        if (roomPreview.string("kind") != "dm") return CanonicalDmCheck.CONFIRMED_NON_CANONICAL
+        val primaryDmRoute = (roomPreview["primaryBotRoute"] as? JsonObject)?.let {
+            runCatching { it.botRoute() }.getOrNull()
+        } ?: return CanonicalDmCheck.CONFIRMED_NON_CANONICAL
+        if (primaryDmRoute != botRoute) return CanonicalDmCheck.CONFIRMED_NON_CANONICAL
+        val authoritativeId = state.canonicalDirectDmRooms[botRoute.key]
+        if (authoritativeId != null) {
+            return if (authoritativeId == room) CanonicalDmCheck.CONFIRMED_CANONICAL
+            else CanonicalDmCheck.CONFIRMED_NON_CANONICAL
+        }
+        val historyConv = state.history[room]?.get("conversation") as? JsonObject
+        if ((historyConv?.get("directDmCanonical") as? JsonPrimitive)?.booleanOrNull == true) {
+            return CanonicalDmCheck.CONFIRMED_CANONICAL
+        }
+        return CanonicalDmCheck.UNCONFIRMED
+    }
+
+    /**
+     * Validates a message against main-session Direct DM security boundaries.
+     * Returns the authorized local main-session [BotRoute] whose canonical DM ID still needs online
+     * confirmation via `POST /conversations/direct` (`UNCONFIRMED`), or `null` if already confirmed / not applicable.
+     */
+    private fun validateMainSessionMessageLocked(
+        room: String,
+        mentions: List<BotRoute>,
+        queuedAuthVersion: Long? = null
+    ): BotRoute? {
+        val roomPreview = state.previews.firstOrNull { it.jsonObject.field("conversationId") == room }?.jsonObject
+        require(roomPreview != null)
+        val roomKind = roomPreview.string("kind")
+        val primaryDmRoute = if (roomKind == "dm") {
+            (roomPreview["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+        } else {
+            null
+        }
+        val botListLoaded = state.botList != null
+        val knownBotsByRoute = state.botList?.bots.orEmpty().associateBy { it.route }
+        var routeNeedingCanonicalConfirm: BotRoute? = null
+
+        if (primaryDmRoute != null) {
+            val primaryBot = knownBotsByRoute[primaryDmRoute]
+            if (primaryBot != null) {
+                if (primaryBot.isLocalMainSessionBot()) {
+                    if (primaryBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
+                        throw MainSessionAuthRequired(primaryDmRoute)
+                    }
+                    if (queuedAuthVersion != null &&
+                        primaryBot.mainSessionAuthVersion != null &&
+                        primaryBot.mainSessionAuthVersion != queuedAuthVersion
+                    ) {
+                        throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTH_VERSION_CHANGED",
+                            tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
+                        )
+                    }
+                    when (checkCanonicalDmForBotLocked(room, roomPreview, primaryDmRoute)) {
+                        CanonicalDmCheck.CONFIRMED_CANONICAL -> Unit
+                        CanonicalDmCheck.CONFIRMED_NON_CANONICAL -> throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                            tr("主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。")
+                        )
+                        CanonicalDmCheck.UNCONFIRMED -> routeNeedingCanonicalConfirm = primaryDmRoute
+                    }
+                }
+            } else if (requiresMainSessionForDirectDm(primaryDmRoute.provider) &&
+                (!botListLoaded || primaryDmRoute.account == profile.accountId)
+            ) {
+                // Cold-start / unverified own-account Grok DM fails closed until botList confirms cloud_bot or authorized local owner_only.
+                throw MainSessionAuthRequired(primaryDmRoute)
+            }
+        }
+
+        for (mentionedRoute in mentions) {
+            val mentionedBot = knownBotsByRoute[mentionedRoute]
+            if (mentionedBot != null) {
+                if (mentionedBot.isLocalMainSessionBot()) {
+                    if (mentionedBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
+                        throw MainSessionAuthRequired(mentionedRoute)
+                    }
+                    if (queuedAuthVersion != null &&
+                        mentionedBot.mainSessionAuthVersion != null &&
+                        mentionedBot.mainSessionAuthVersion != queuedAuthVersion
+                    ) {
+                        throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTH_VERSION_CHANGED",
+                            tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
+                        )
+                    }
+                    when (checkCanonicalDmForBotLocked(room, roomPreview, mentionedRoute)) {
+                        CanonicalDmCheck.CONFIRMED_CANONICAL -> Unit
+                        CanonicalDmCheck.CONFIRMED_NON_CANONICAL -> throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                            tr("主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。")
+                        )
+                        CanonicalDmCheck.UNCONFIRMED -> routeNeedingCanonicalConfirm = mentionedRoute
+                    }
+                }
+            } else if (requiresMainSessionForDirectDm(mentionedRoute.provider) &&
+                (!botListLoaded || mentionedRoute.account == profile.accountId)
+            ) {
+                // Cold-start or unknown own-account Grok fails closed; when botList is loaded, foreign
+                // group members' cloud Grok bots (omitted by readBotList) are left for Hub enforcement (`RHEA-947` N4).
+                if (roomKind != "dm" || primaryDmRoute != mentionedRoute) {
+                    throw HubRejected(
+                        403,
+                        "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                        tr("主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。")
+                    )
+                }
+                throw MainSessionAuthRequired(mentionedRoute)
+            }
+        }
+        return routeNeedingCanonicalConfirm
+    }
+
+    private fun pruneUnauthorizedMainSessionQueueLocked(
+        queue: List<Pending>,
+        revokedRoutes: Set<BotRoute>,
+        botList: HubBotList?
+    ): Pair<List<Pending>, QueuePruneReason> {
+        if (queue.isEmpty()) return queue to QueuePruneReason.NONE
+        val previewsById = state.previews.associate {
+            val obj = it.jsonObject
+            obj.field("conversationId") to obj
+        }
+        val knownBotsByRoute = botList?.bots.orEmpty().associateBy { it.route }
+        val knownBotsByKey = botList?.bots.orEmpty().associateBy { it.route.key }
+        val revokedKeys = revokedRoutes.mapTo(mutableSetOf()) { it.key }
+        val authoritativeRouteByRoom = state.canonicalDirectDmRooms.entries.associate { (k, v) -> v to k }
+
+        val kept = mutableListOf<Pending>()
+        var reason = QueuePruneReason.NONE
+        fun recordReason(candidate: QueuePruneReason) {
+            if (reason == QueuePruneReason.NONE || candidate == QueuePruneReason.REVOKED_OR_UNAUTHORIZED) {
+                reason = candidate
+            }
+        }
+
+        for (msg in queue) {
+            val roomPreview = previewsById[msg.room]
+            val primaryDmRoute = if (roomPreview?.string("kind") == "dm") {
+                (roomPreview["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+            } else {
+                null
+            }
+            val dmRouteKey = primaryDmRoute?.key ?: authoritativeRouteByRoom[msg.room]
+            var dropReason = QueuePruneReason.NONE
+            if (dmRouteKey != null && dmRouteKey in revokedKeys) {
+                dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
+            }
+            if (dropReason == QueuePruneReason.NONE && msg.mentions.any { it.key in revokedKeys }) {
+                dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
+            }
+            if (dropReason == QueuePruneReason.NONE && botList != null) {
+                val primaryBot = primaryDmRoute?.let { knownBotsByRoute[it] } ?: dmRouteKey?.let { knownBotsByKey[it] }
+                if (primaryBot != null && primaryBot.isLocalMainSessionBot()) {
+                    if (primaryBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
+                        dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
+                    } else if (msg.mainSessionAuthVersion != null &&
+                        primaryBot.mainSessionAuthVersion != null &&
+                        primaryBot.mainSessionAuthVersion != msg.mainSessionAuthVersion
+                    ) {
+                        dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
+                    } else if (roomPreview != null &&
+                        checkCanonicalDmForBotLocked(msg.room, roomPreview, primaryBot.route) == CanonicalDmCheck.CONFIRMED_NON_CANONICAL
+                    ) {
+                        dropReason = QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT
+                    }
+                }
+            }
+            if (dropReason == QueuePruneReason.NONE && botList != null) {
+                for (m in msg.mentions) {
+                    val b = knownBotsByRoute[m] ?: continue
+                    if (b.isLocalMainSessionBot()) {
+                        if (b.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
+                            dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
+                            break
+                        }
+                        if (msg.mainSessionAuthVersion != null &&
+                            b.mainSessionAuthVersion != null &&
+                            b.mainSessionAuthVersion != msg.mainSessionAuthVersion
+                        ) {
+                            dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
+                            break
+                        }
+                        if (roomPreview != null &&
+                            checkCanonicalDmForBotLocked(msg.room, roomPreview, m) == CanonicalDmCheck.CONFIRMED_NON_CANONICAL
+                        ) {
+                            dropReason = QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT
+                            break
+                        }
+                    }
+                }
+            }
+            if (dropReason != QueuePruneReason.NONE) {
+                recordReason(dropReason)
+            } else {
+                kept += msg
+            }
+        }
+        return kept to reason
+    }
+
+    private fun queuePruneNoticeZh(reason: QueuePruneReason): String? = when (reason) {
+        QueuePruneReason.NONE -> null
+        QueuePruneReason.REVOKED_OR_UNAUTHORIZED ->
+            "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。"
+        QueuePruneReason.AUTH_VERSION_CHANGED ->
+            "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。"
+        QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT ->
+            "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
+    }
+
+    private fun singleMessage403RejectionNoticeZh(errorCode: String?): String? =
+        when (errorCode?.trim()?.uppercase()) {
+            "MAIN_SESSION_NOT_AUTHORIZED", "MAIN_SESSION_AUTH_REQUIRED" ->
+                "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
+            "MAIN_SESSION_AUTOMATION_FORBIDDEN" ->
+                "主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。"
+            "MAIN_SESSION_AGENT_MISMATCH" ->
+                "桌面端当前绑定的 Bot 身份与授权记录不一致，请在桌面端重新确认授权。"
+            "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" ->
+                "主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。"
+            "MAIN_SESSION_AUTH_REVOKED" ->
+                "该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。"
+            "MAIN_SESSION_AUTH_VERSION_CHANGED" ->
+                "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。"
+            "SECRET_REJECTED" ->
+                "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。"
+            "DIRECT_DM_AUTOMATION_FORBIDDEN", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE", "TARGET_NO_ISOLATED_SESSION" ->
+                "该本地 Bot 仅支持目录同步与本机/官网桥接，暂不支持手机远程直聊。"
+            "COLLAB_PERMISSION_REVOKED" ->
+                "该 Bot 已禁用或授权已撤销，无法发起私聊。"
+            "ISOLATED_ACCOUNT_DENIED" ->
+                "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+            else -> null
+        }
+
     @Synchronized fun enqueue(room: String, text: String, mentions: List<BotRoute> = emptyList(),
         reply: String? = null, files: List<Upload> = emptyList(),
         quoteSelection: MessageTextQuoteSelector? = null,
@@ -996,8 +1396,23 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
         }
         check(state.grant != null && !state.blocked && text.isNotBlank() && text.length <= 16000)
-        require(state.previews.any { it.jsonObject.field("conversationId") == room })
+        val roomPreview = state.previews.firstOrNull { it.jsonObject.field("conversationId") == room }?.jsonObject
+        require(roomPreview != null)
         require(mentions.all { it.hub == profile.hubId })
+        validateMainSessionMessageLocked(room, mentions)
+        val knownBotsByRoute = state.botList?.bots.orEmpty().associateBy { it.route }
+        val primaryDmRoute = if (roomPreview.string("kind") == "dm") {
+            (roomPreview["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+        } else {
+            null
+        }
+        val capturedMainAuthVersion = primaryDmRoute
+            ?.let { knownBotsByRoute[it] }
+            ?.takeIf { it.isLocalMainSessionBot() }
+            ?.mainSessionAuthVersion
+            ?: mentions.mapNotNull { r ->
+                knownBotsByRoute[r]?.takeIf { it.isLocalMainSessionBot() }?.mainSessionAuthVersion
+            }.maxOrNull()
         require(offlineQueuePolicy == null || offlineQueuePolicy in setOf(OFFLINE_QUEUE_FAIL_CLOSED, OFFLINE_QUEUE_CANCELLABLE))
         require(offlineQueueTtlMs == null || offlineQueueTtlMs in 1_000L..DEFAULT_OFFLINE_QUEUE_TTL_MS)
         val replyIndex = if (reply == null) -1 else state.indexOfMessage(room,reply)
@@ -1017,7 +1432,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         save(state.copy(queue = state.queue + Pending(room, text, mentions = mentions.distinct(),
             reply = reply, files = files, quoteSelection = quoteSelection,
-            offlineQueuePolicy = offlineQueuePolicy, offlineQueueTtlMs = offlineQueueTtlMs)))
+            offlineQueuePolicy = offlineQueuePolicy, offlineQueueTtlMs = offlineQueueTtlMs,
+            mainSessionAuthVersion = capturedMainAuthVersion)))
         nodeNotice = null
     }
 
@@ -1041,8 +1457,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         if (knownBot != null && knownBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE) {
             throw DirectDmUnsupported(route, knownBot.officialWebUrl)
         }
+        if (knownBot != null && knownBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
+            throw MainSessionAuthRequired(route)
+        }
         if (knownBot == null && route.provider.lowercase() in MANUAL_BRIDGE_LOCAL_PROVIDERS) {
             throw DirectDmUnsupported(route, null)
+        }
+        if (knownBot == null &&
+            requiresMainSessionForDirectDm(route.provider) &&
+            route.account == profile.accountId
+        ) {
+            // Cold-start / unverified own-account Grok route fails closed until botList confirms authorization.
+            throw MainSessionAuthRequired(route)
         }
         if (offsetMs == null) probe()
         check(!state.blocked && state.grant != null)
@@ -1102,7 +1528,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         resolvedTitle: String,
         updatedAtMs: Long,
         directDmCapability: String? = null,
-        preserveExpiredPreviews: Boolean = false
+        preserveExpiredPreviews: Boolean = false,
+        authoritativeCanonical: Boolean = true
     ) {
         val existingPreview = state.previews.firstOrNull {
             it.jsonObject.string("conversationId") == conversationId
@@ -1141,7 +1568,33 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             pinned = pinned,
             directDmCapability = directDmCapability
         )
-        save(state.copy(previews = nextPreviews, botList = nextBotList))
+        // Update both authoritative canonical map and any cached history snapshot (`RHEA-947` P1)
+        // so a stale `directDmCanonical=false` in `state.history` never overrides `/conversations/direct`.
+        val nextCanonicalRooms = if (authoritativeCanonical) {
+            state.canonicalDirectDmRooms + (route.key to conversationId)
+        } else {
+            state.canonicalDirectDmRooms
+        }
+        val nextHistory = if (authoritativeCanonical) {
+            val existingHist = state.history[conversationId]
+            val existingConv = existingHist?.get("conversation") as? JsonObject
+            if (existingHist != null && existingConv != null) {
+                val upgradedConv = JsonObject(existingConv + ("directDmCanonical" to JsonPrimitive(true)))
+                state.history + (conversationId to JsonObject(existingHist + ("conversation" to upgradedConv)))
+            } else {
+                state.history
+            }
+        } else {
+            state.history
+        }
+        save(
+            state.copy(
+                previews = nextPreviews,
+                history = nextHistory,
+                botList = nextBotList,
+                canonicalDirectDmRooms = nextCanonicalRooms
+            )
+        )
         notifyStateChanged()
     }
 
@@ -1252,6 +1705,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val updatedAtMs = (returnedConversation?.get("updatedAtMs") as? JsonPrimitive)?.longOrNull
             ?: fallbackUpdatedAtMs
 
+        val pinReturnedCanonical = (returnedConversation?.get("directDmCanonical") as? JsonPrimitive)?.booleanOrNull == true
         applyCanonicalDmStateLocked(
             route = route,
             conversationId = conversationId,
@@ -1259,7 +1713,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             resolvedTitle = resolvedTitle,
             updatedAtMs = updatedAtMs,
             directDmCapability = directDmCap,
-            preserveExpiredPreviews = true
+            preserveExpiredPreviews = true,
+            authoritativeCanonical = createdDirect || pinReturnedCanonical || state.canonicalDirectDmRooms[route.key] == conversationId
         )
         return BotPinResult(
             conversationId = conversationId,
@@ -1318,6 +1773,66 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         return snapshot
     }
 
+    /**
+     * Returns in-memory `queued_offline` relay jobs holding the pre-edit text of [messageId].
+     */
+    @Synchronized fun queuedOfflineJobsForMessage(conversationId: String, messageId: String): List<RelayJobSnapshot> {
+        if (state.grant == null || state.blocked || state.mustChangePassword) return emptyList()
+        if (state.previews.none { it.jsonObject.field("conversationId") == conversationId }) return emptyList()
+        return relayJobsByRoom[conversationId]?.values.orEmpty()
+            .filter { it.state == "queued_offline" && it.sourceMessageId == messageId }
+    }
+
+    /**
+     * Reserved offline-edit boundary helper (`RHEA-926` P2-4 / `RHEA-940` P2-8 / `RHEA-945`):
+     * Android does not yet expose a Hub message edit UI entry point; future message-edit UI MUST
+     * call this helper before submitting edits so pending `queued_offline` relay jobs holding
+     * pre-edit text are cancelled first (or fail closed on non-404/405 `/relay-jobs` errors).
+     */
+    @Synchronized fun cancelQueuedOfflineJobsBeforeEdit(
+        conversationId: String,
+        messageId: String
+    ): List<RelayJobSnapshot> {
+        ensurePasswordReady()
+        check(!state.blocked && state.grant != null)
+        if (state.grant?.syncWrite == false) {
+            throw HubRejected(403, "FORBIDDEN", tr("当前设备缺少写入权限（sync:write）"))
+        }
+        require(conversationId.matches(SAFE_PATH_ID) && messageId.matches(SAFE_PATH_ID))
+        val preview = state.previews.firstOrNull { it.jsonObject.field("conversationId") == conversationId }?.jsonObject
+        require(preview != null)
+        var stale = queuedOfflineJobsForMessage(conversationId, messageId)
+        if (stale.isEmpty() && preview.string("kind") == "dm") {
+            val response = try {
+                call("conversations/$conversationId/relay-jobs", token())
+            } catch (e: HubRejected) {
+                if (e.status in setOf(404, 405, 501)) null else throw e
+            }
+            if (response != null) {
+                response.checkOwner(profile)
+                require(response["ok"] == JsonPrimitive(true))
+                val items = response["jobs"]?.jsonArray.orEmpty()
+                require(items.size <= 500)
+                for (entry in items) {
+                    val parsed = parseRelayJobSnapshot(conversationId, entry.jsonObject) ?: continue
+                    recordRelayJobLocked(parsed)
+                }
+                stale = queuedOfflineJobsForMessage(conversationId, messageId)
+            }
+        }
+        val cancelled = mutableListOf<RelayJobSnapshot>()
+        for (job in stale) {
+            try {
+                cancelled += cancelRelayJob(conversationId, job.jobId)
+            } catch (e: HubRejected) {
+                val alreadyTerminal = e.status == 404 ||
+                    (e.status == 409 && e.errorCode?.trim()?.equals("RUN_ALREADY_TERMINAL", ignoreCase = true) == true)
+                if (!alreadyTerminal) throw e
+            }
+        }
+        return cancelled
+    }
+
     // A configuration notification cannot select a room or flush the outbox.
     @Synchronized fun refreshPreviews(): Set<String> {
         ensurePasswordReady()
@@ -1348,10 +1863,12 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         relayJobsByRoom.keys.retainAll(ids)
         offlinePromptsByRoom.keys.retainAll(ids)
+        rejectedDraftsByRoom.keys.retainAll(ids)
         save(state.copy(lastConfigSeq = seq, anchors = state.anchors.filterKeys { it in ids },
             lastReadMessageId = state.lastReadMessageId.filterKeys { it in ids }, previews = previews, history = history, cachedAt = now(),
             expanded = state.expanded.filterKeys { it in ids },
-            botList = prunedBotList))
+            botList = prunedBotList,
+            canonicalDirectDmRooms = state.canonicalDirectDmRooms.filterValues { it in ids }))
         return ids
     }
 
@@ -1746,6 +2263,106 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         return parsed
     }
 
+    /**
+     * Revoke-only per-Bot main-session Direct DM authorization (`PATCH /api/hub/v1/directory/bots/{routeKey}`).
+     * Security invariant (`RHEA-919` / `RHEA-945`): Android NEVER sends `mainSessionDirectDmAuthorized: true`.
+     * Records a monotonic `mainSessionAuthVersion` floor so stale polls/reconnects never resurrect authorization.
+     */
+    @Synchronized fun revokeMainSessionDirectDmAuth(
+        route: BotRoute,
+        idempotencyKey: String? = null
+    ): HubBot {
+        requireOwnedRouteForWrite(route)
+        if (!requiresMainSessionForDirectDm(route.provider)) {
+            throw HubRejected(
+                403,
+                "MAIN_SESSION_NOT_AUTHORIZED",
+                tr("该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。")
+            )
+        }
+        if (offsetMs == null) probe()
+        check(!state.blocked && state.grant != null)
+        val existing = state.botList?.bots?.firstOrNull { it.route == route }
+        val key = idempotencyKey?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        val body = buildJsonObject {
+            put("mainSessionDirectDmAuthorized", false)
+        }
+        val response = callWithMethod("PATCH", "directory/bots/${route.wireKey}", token(), body, key)
+        require(response["ok"] == JsonPrimitive(true))
+        val returned = response["bot"] as? JsonObject
+        val returnedAuthVersion = (returned?.get("mainSessionAuthVersion") as? JsonPrimitive)?.longOrNull
+            ?.takeIf { it >= 0L }
+        val returnedConfigVersion = (returned?.get("configVersion") as? JsonPrimitive)?.longOrNull
+            ?.takeIf { it >= 0L }
+            ?: (response["configSeq"] as? JsonPrimitive)?.longOrNull?.takeIf { it >= 0L }
+            ?: existing?.configVersion
+        val prevFloor = state.revokedMainSessionVersions[route.key] ?: 0L
+        val existingVersion = existing?.mainSessionAuthVersion ?: 0L
+        val nextFloor = maxOf(
+            prevFloor,
+            returnedAuthVersion ?: (existingVersion + 1L),
+            existingVersion
+        )
+        val nextBotList = state.botList?.withMainSessionRevoked(
+            route = route,
+            authVersion = nextFloor,
+            configVersion = returnedConfigVersion
+        )
+        val nextFloors = state.revokedMainSessionVersions + (route.key to nextFloor)
+        // Immediately clear any pending offline-queue prompt or active relay job across all DM rooms for this Bot.
+        val dmRoomIds = buildSet {
+            state.canonicalDirectDmRooms[route.key]?.let { add(it) }
+            hubChats(state)[route.key]?.room?.let { add(it) }
+            state.previews.forEach { elem ->
+                val obj = elem.jsonObject
+                if (obj.string("kind") == "dm") {
+                    val primary = (obj["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+                    if (primary == route) add(obj.field("conversationId"))
+                }
+            }
+        }
+        for (dmRoomId in dmRoomIds) {
+            offlinePromptsByRoom.remove(dmRoomId)
+            relayJobsByRoom[dmRoomId]?.let { roomJobs ->
+                for ((jobId, snap) in roomJobs.toMap()) {
+                    if (snap.isActive && (snap.targetRouteKey == null || snap.targetRouteKey == route.wireKey)) {
+                        roomJobs[jobId] = snap.copy(
+                            state = "revoked_cancelled",
+                            progressPreview = null,
+                            progressPhase = null,
+                            transient = false,
+                            errorCode = "MAIN_SESSION_AUTH_REVOKED",
+                            updatedAtMs = maxOf(snap.updatedAtMs + 1L, now())
+                        )
+                    }
+                }
+            }
+        }
+        val (prunedQueue, pruneReason) = pruneUnauthorizedMainSessionQueueLocked(
+            queue = state.queue,
+            revokedRoutes = setOf(route),
+            botList = nextBotList
+        )
+        queuePruneNoticeZh(pruneReason)?.let { nodeNotice = it }
+        save(
+            state.copy(
+                queue = prunedQueue,
+                botList = nextBotList,
+                revokedMainSessionVersions = nextFloors
+            )
+        )
+        notifyStateChanged()
+        return state.botList?.bots?.firstOrNull { it.route == route }
+            ?: (existing ?: HubBot(route = route, name = route.bot, nodeId = existing?.nodeId)).copy(
+                available = false,
+                directDmState = "main_session_auth_required",
+                directDmSessionKind = null,
+                mainSessionDirectDmAuthorized = false,
+                mainSessionAuthVersion = nextFloor,
+                configVersion = returnedConfigVersion
+            )
+    }
+
     /** Reads Bots, groups and pins. The saved list stays untouched unless the whole read succeeds. */
     @Synchronized fun refreshBots() {
         refreshPreviews()
@@ -1753,7 +2370,35 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         val bots = optional { call("directory/bots/availability", token()) } ?: call("directory/bots", token())
         // Read after the Bots, so that a group created in between is known here.
         val groups = optional { call("bot-groups", token()) }
-        save(state.copy(botList = readBotList(profile, bots, groups, state.previews, now())))
+        val parsedList = readBotList(profile, bots, groups, state.previews, now())
+        val (reconciledList, nextFloors) = parsedList.reconcileMainSessionAuthVersions(
+            revokedFloors = state.revokedMainSessionVersions,
+            previousBots = state.botList?.bots.orEmpty()
+        )
+        val blockedBotRoutes = reconciledList.bots
+            .filter { it.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED }
+            .mapTo(mutableSetOf()) { it.route }
+        val blockedDmRooms = buildSet {
+            blockedBotRoutes.forEach { r ->
+                state.canonicalDirectDmRooms[r.key]?.let { add(it) }
+                reconciledList.chats[r.key]?.room?.let { add(it) }
+            }
+            state.previews.forEach { elem ->
+                val obj = elem.jsonObject
+                if (obj.string("kind") == "dm") {
+                    val primary = (obj["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+                    if (primary != null && primary in blockedBotRoutes) add(obj.field("conversationId"))
+                }
+            }
+        }
+        blockedDmRooms.forEach { offlinePromptsByRoom.remove(it) }
+        val (prunedQueue, pruneReason) = pruneUnauthorizedMainSessionQueueLocked(
+            queue = state.queue,
+            revokedRoutes = emptySet(),
+            botList = reconciledList
+        )
+        queuePruneNoticeZh(pruneReason)?.let { nodeNotice = it }
+        save(state.copy(queue = prunedQueue, botList = reconciledList, revokedMainSessionVersions = nextFloors))
     }
 
     private val promptLock = Any()
@@ -1882,6 +2527,59 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 continue
             }
             check(msg.room.matches(Regex("[A-Za-z0-9_:-]+")))
+            val unconfirmedRoute = try {
+                validateMainSessionMessageLocked(msg.room, msg.mentions, msg.mainSessionAuthVersion)
+            } catch (e: MainSessionAuthRequired) {
+                if (state.botList != null) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    rejectedDraftsByRoom[msg.room] = msg.text
+                    nodeNotice = "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
+                } else {
+                    nodeNotice = "正在核验 Bot 授权状态，暂未发送待发消息。"
+                }
+                continue
+            } catch (e: HubRejected) {
+                if (state.botList != null) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    rejectedDraftsByRoom[msg.room] = msg.text
+                }
+                nodeNotice = singleMessage403RejectionNoticeZh(e.errorCode)
+                    ?: "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
+                continue
+            }
+            // Authoritatively confirm canonical DM ID via idempotent `POST /conversations/direct` when unconfirmed
+            // (e.g. cached `directDmCanonical=false` or missing from previews, `RHEA-947` P1).
+            if (unconfirmedRoute != null) {
+                val confirmedResult = try {
+                    openDirectDm(unconfirmedRoute)
+                } catch (e: MainSessionAuthRequired) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    rejectedDraftsByRoom[msg.room] = msg.text
+                    nodeNotice = "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
+                    continue
+                } catch (e: HubRejected) {
+                    if (e.status in setOf(404, 405, 501)) {
+                        null
+                    } else if (e.status == 403) {
+                        val isolatedNotice = singleMessage403RejectionNoticeZh(e.errorCode)
+                        if (isolatedNotice != null) {
+                            save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                            rejectedDraftsByRoom[msg.room] = msg.text
+                            nodeNotice = isolatedNotice
+                            continue
+                        }
+                        throw e
+                    } else {
+                        throw e
+                    }
+                }
+                if (confirmedResult != null && confirmedResult.conversationId != msg.room) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    rejectedDraftsByRoom[msg.room] = msg.text
+                    nodeNotice = "主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。"
+                    continue
+                }
+            }
             val result = try {
                 val attachments = upload(msg)
                 call("conversations/${msg.room}/messages", token(), buildJsonObject {
@@ -1912,8 +2610,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 )
                 if (invalidSelection) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    rejectedDraftsByRoom[msg.room] = msg.text
                     nodeNotice = "引用的原文选区已变更或不可用，待发消息已取消发送，请重新引用后再试。"
                     continue
+                }
+                if (e.status == 403) {
+                    val isolatedNotice = singleMessage403RejectionNoticeZh(e.errorCode)
+                    if (isolatedNotice != null) {
+                        save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                        rejectedDraftsByRoom[msg.room] = msg.text
+                        nodeNotice = isolatedNotice
+                        continue
+                    }
                 }
                 throw e
             }
@@ -1965,7 +2673,17 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                     nodeNotice = NODE_NOTICE + "消息已提交，可点击下方按钮以离线队列方式重新提交执行（仅含文本）。"
                 }
                 capabilityRestrictedReceipt != null -> {
-                    nodeNotice = "消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"
+                    val restrictedCode = capabilityRestrictedReceipt.string("errorCode")?.trim()?.uppercase()
+                    nodeNotice = when (restrictedCode) {
+                        "MAIN_SESSION_NOT_AUTHORIZED", "MAIN_SESSION_AUTH_REQUIRED" ->
+                            "消息已保存，但该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
+                        "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" ->
+                            "消息已保存，但主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。"
+                        "MAIN_SESSION_AUTOMATION_FORBIDDEN" ->
+                            "消息已保存，但主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。"
+                        else ->
+                            "消息已保存，但该本地 Bot 仅支持目录同步与本机/官网桥接，不会自动触发远程回复。"
+                    }
                 }
                 failedReceipt != null -> {
                     nodeNotice = "消息已提交，但${describeRelayEnqueueFailureZh(failedReceipt.string("errorCode"))}"
@@ -2069,7 +2787,21 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     private fun cache(room: String, view: JsonObject) {
         val cached = JsonObject(view + ("cachedAt" to JsonPrimitive(now())))
-        save(state.copy(history = state.history + (room to cached)))
+        val conv = view["conversation"] as? JsonObject
+        val confirmedCanonicalRoute = if (
+            conv?.string("kind") == "dm" &&
+            (conv["directDmCanonical"] as? JsonPrimitive)?.booleanOrNull == true
+        ) {
+            (conv["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+        } else {
+            null
+        }
+        val nextCanonicalRooms = if (confirmedCanonicalRoute != null) {
+            state.canonicalDirectDmRooms + (confirmedCanonicalRoute.key to room)
+        } else {
+            state.canonicalDirectDmRooms
+        }
+        save(state.copy(history = state.history + (room to cached), canonicalDirectDmRooms = nextCanonicalRooms))
     }
 
     private fun upload(msg: Pending): List<String> {

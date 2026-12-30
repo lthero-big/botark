@@ -423,7 +423,16 @@ class AndroidLoopbackHubInstance {
         acceptsDelegation: Boolean(body.acceptsDelegation),
         enabled: body.enabled !== false,
         onlineStatus: body.onlineStatus === 'offline' ? 'offline' : 'online',
-        visibilityScope: body.visibilityScope === 'shared_workspace' ? 'shared_workspace' : 'owner_only'
+        visibilityScope: body.visibilityScope === 'shared_workspace' ? 'shared_workspace' : 'owner_only',
+        ...(typeof body.mainSessionDirectDmAuthorized === 'boolean'
+          ? { mainSessionDirectDmAuthorized: body.mainSessionDirectDmAuthorized }
+          : {}),
+        ...(typeof body.mainSessionAuthVersion === 'number'
+          ? { mainSessionAuthVersion: body.mainSessionAuthVersion }
+          : {}),
+        ...(typeof body.isolatedFreshSessionSupported === 'boolean'
+          ? { isolatedFreshSessionSupported: body.isolatedFreshSessionSupported }
+          : {})
       }
       this.state.bots[key] = bot
       this.saveState()
@@ -470,6 +479,26 @@ class AndroidLoopbackHubInstance {
           const target = this.state.botGroups[body.groupId]
           if (target && target.accountId === dev.accountId) {
             bot.groupId = target.groupId
+          }
+        }
+      }
+      if (typeof body.mainSessionDirectDmAuthorized === 'boolean') {
+        if (body.mainSessionDirectDmAuthorized === true) {
+          // Android / non-bound devices MUST NEVER be allowed to enable main-session auth.
+          return writeJson(res, 403, {
+            ok: false,
+            code: 'MAIN_SESSION_NOT_AUTHORIZED',
+            message: 'Main session direct DM can only be enabled by the bound desktop device'
+          })
+        }
+        bot.mainSessionDirectDmAuthorized = false
+        bot.mainSessionAuthVersion = (bot.mainSessionAuthVersion ?? 0) + 1
+        for (const job of Object.values(this.state.relayJobs ?? {})) {
+          if (job.targetRouteKey === routeKey && ['queued', 'queued_offline', 'claimed', 'running', 'waiting_approval'].includes(job.state)) {
+            job.state = 'revoked_cancelled'
+            job.status = 'revoked_cancelled'
+            job.errorCode = 'MAIN_SESSION_AUTH_REVOKED'
+            job.updatedAtMs = Date.now()
           }
         }
       }
@@ -660,10 +689,17 @@ class AndroidLoopbackHubInstance {
           const cap = !isLocal ? 'cloud_direct' : (verifiedLocal ? 'remote_isolated_relay' : 'catalog_only_manual_bridge')
           const node = isLocal ? this.state.nodes[`${bot.route.accountId}::${bot.executionNodeId}`] : null
           const nodeOnline = !isLocal || (node && node.status === 'online')
-          const directAvailable = bot.enabled !== false && cap !== 'catalog_only_manual_bridge' && Boolean(nodeOnline)
+          const isMainTracked = isLocal && bot.route.providerId === 'grok'
+          const mainAuthRequired = isMainTracked && (bot.mainSessionDirectDmAuthorized !== true || bot.visibilityScope !== 'owner_only')
+          const directAvailable = bot.enabled !== false && cap !== 'catalog_only_manual_bridge' && !mainAuthRequired && Boolean(nodeOnline)
           const directState = cap === 'catalog_only_manual_bridge'
             ? 'catalog_only_manual_bridge'
-            : (!isLocal ? 'cloud_ready' : (nodeOnline ? 'local_online' : 'waiting_local_node'))
+            : mainAuthRequired
+              ? 'main_session_auth_required'
+              : (!isLocal ? 'cloud_ready' : (nodeOnline ? 'local_online' : 'waiting_local_node'))
+          const sessionKind = isMainTracked
+            ? (mainAuthRequired ? undefined : 'main')
+            : (isLocal && ['gemini-web', 'meta-muse'].includes(bot.route.providerId) ? 'named' : undefined)
           return {
             routeKey: routeKeyOf(bot.route),
             bot,
@@ -671,9 +707,19 @@ class AndroidLoopbackHubInstance {
               directDmAvailable: directAvailable,
               directDmExecutionCapability: cap,
               directDmState: directState,
-              isAvailable: directAvailable && Boolean(bot.acceptsDelegation),
+              ...(sessionKind ? { directDmSessionKind: sessionKind } : {}),
+              ...(isMainTracked ? {
+                mainSessionDirectDmAuthorized: Boolean(bot.mainSessionDirectDmAuthorized),
+                mainSessionAuthVersion: bot.mainSessionAuthVersion ?? 0,
+                isolatedFreshSessionSupported: false
+              } : {}),
+              isAvailable: directAvailable && Boolean(bot.acceptsDelegation) && !isMainTracked,
               state: directState,
-              compactLabel: cap === 'catalog_only_manual_bridge' ? '仅目录/手工' : (nodeOnline ? '本机在线' : '等待本地节点')
+              compactLabel: cap === 'catalog_only_manual_bridge'
+                ? '仅目录/手工'
+                : mainAuthRequired
+                  ? '未开启主会话跨端直聊'
+                  : (nodeOnline ? '本机在线' : '等待本地节点')
             }
           }
         })

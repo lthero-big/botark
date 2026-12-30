@@ -35,7 +35,7 @@ internal const val ACTIVE_HUB = "activeHubKey"
 internal fun selectedHub(clients: List<HubClient>, key: String?) =
     clients.singleOrNull { it.state.profile.key == key }
 
-internal enum class StreamSyncAction { NONE, SYNC_ROOM, REFRESH_CONFIG }
+internal enum class StreamSyncAction { NONE, SYNC_ROOM, REFRESH_CONFIG, SYNC_ROOM_AND_REFRESH_CONFIG }
 
 /**
  * Resolves the required sync action for a signal dequeued from the CONFLATED stream channel.
@@ -52,6 +52,80 @@ internal fun consumeStreamSyncAction(signal: StreamSignal?, roomDirty: AtomicBoo
         StreamSyncAction.SYNC_ROOM
     }
     else -> StreamSyncAction.NONE
+}
+
+/**
+ * Conflated stream-signal resolver tracking both room message events (`roomDirty`) and config/bot
+ * authorization updates (`configDirty`, `RHEA-946` P2-2) so a `CONFIG_CHANGED` revocation signal is
+ * never starved by concurrent `EVENT` or `RELAY_PROGRESS` frames.
+ */
+internal fun consumeStreamSyncAction(
+    signal: StreamSignal?,
+    roomDirty: AtomicBoolean,
+    configDirty: AtomicBoolean
+): StreamSyncAction {
+    val needConfig = configDirty.getAndSet(false) || signal == StreamSignal.CONFIG_CHANGED
+    return when (signal) {
+        StreamSignal.RELAY_PROGRESS -> {
+            val needRoom = roomDirty.getAndSet(false)
+            when {
+                needRoom && needConfig -> StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG
+                needRoom -> StreamSyncAction.SYNC_ROOM
+                needConfig -> StreamSyncAction.REFRESH_CONFIG
+                else -> StreamSyncAction.NONE
+            }
+        }
+        StreamSignal.CONFIG_CHANGED ->
+            if (roomDirty.getAndSet(false)) StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG
+            else StreamSyncAction.REFRESH_CONFIG
+        StreamSignal.EVENT, null -> {
+            roomDirty.set(false)
+            if (needConfig) StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG
+            else StreamSyncAction.SYNC_ROOM
+        }
+        else -> StreamSyncAction.NONE
+    }
+}
+
+/**
+ * Cold-start & unauthorized fail-closed composer guard (`RHEA-946` P2-1):
+ * Blocks sending in a Grok DM both when `botList` reports `MAIN_SESSION_AUTH_REQUIRED` and when
+ * `dmBot == null` (before `refreshBots()` confirms cloud vs authorized local owner_only).
+ */
+internal fun isMainSessionDmComposerBlocked(
+    dmPreview: JsonObject?,
+    dmRoute: BotRoute?,
+    dmBot: HubBot?
+): Boolean {
+    if (dmBot?.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) return true
+    if (dmPreview?.string("kind") == "dm" &&
+        dmRoute != null &&
+        dmBot == null &&
+        requiresMainSessionForDirectDm(dmRoute.provider)
+    ) {
+        return true
+    }
+    return false
+}
+
+/**
+ * Group mention picker guard (`RHEA-946` P2-1 / `RHEA-947` N4):
+ * - Excludes confirmed local main-session Grok Bots;
+ * - Excludes unknown Grok routes on cold start (`botListLoaded == false`) or for own-account routes;
+ * - When `botList` is loaded, allows foreign members' unknown Grok routes in shared groups to be
+ *   evaluated by the Hub instead of misblocking colleagues' cloud Grok bots.
+ */
+internal fun isGroupMentionExcludedForMainSession(
+    isGroupRoom: Boolean,
+    route: BotRoute,
+    knownBot: HubBot?,
+    botListLoaded: Boolean = false,
+    ownAccountId: String? = null
+): Boolean {
+    if (!isGroupRoom) return false
+    if (knownBot != null) return knownBot.isLocalMainSessionBot()
+    if (!requiresMainSessionForDirectDm(route.provider)) return false
+    return !botListLoaded || ownAccountId == null || route.account == ownAccountId
 }
 
 /**
@@ -809,8 +883,9 @@ internal fun HubPanel(
                         // HTTP request must not cancel its own recovery loop.
                         while (isActive && current.state.grant != null && !current.state.mustChangePassword) {
                             // Bursts need only one snapshot. Terminal signals always arrive last.
-                            // A later config hint can replace EVENT in the conflated channel.
+                            // Track both room events and config/authorization updates independently.
                             val roomDirty = AtomicBoolean()
+                            val configDirty = AtomicBoolean()
                             val signals = Channel<StreamSignal>(Channel.CONFLATED)
                             var handle: HubStream? = null
                             try {
@@ -819,12 +894,12 @@ internal fun HubPanel(
                                 busy = true
                                 try {
                                     withContext(Dispatchers.IO) {
-                                        current.sync(target)
                                         if (!current.state.blocked && current.state.grant != null &&
-                                            !current.state.mustChangePassword && current.state.botList == null
+                                            !current.state.mustChangePassword
                                         ) {
                                             runNonFatalHubRefresh { current.refreshBots() }
                                         }
+                                        current.sync(target)
                                         if (target != null && !current.state.blocked && current.state.grant != null) {
                                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                                         }
@@ -835,6 +910,7 @@ internal fun HubPanel(
                                         if (!current.state.blocked) {
                                             handle = current.listen(target) {
                                                 if (it == StreamSignal.EVENT) roomDirty.set(true)
+                                                if (it == StreamSignal.CONFIG_CHANGED) configDirty.set(true)
                                                 if (it != StreamSignal.PONG) signals.trySend(it)
                                             }
                                         }
@@ -856,9 +932,40 @@ internal fun HubPanel(
                                         StreamSignal.RELAY_PROGRESS -> {
                                             streaming = true
                                             revision++
-                                            if (consumeStreamSyncAction(signal, roomDirty) == StreamSyncAction.SYNC_ROOM) {
-                                                while (busy) delay(100)
-                                                if (online) sync()
+                                            when (consumeStreamSyncAction(signal, roomDirty, configDirty)) {
+                                                StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG -> {
+                                                    while (busy) delay(100)
+                                                    if (online) run(current) {
+                                                        runNonFatalHubRefresh { current.refreshBots() }
+                                                        if (!current.state.blocked) {
+                                                            runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
+                                                        }
+                                                        current.sync(target)
+                                                        if (target != null && !current.state.blocked && current.state.grant != null) {
+                                                            runNonFatalHubRefresh { current.refreshRelayJobs(target) }
+                                                        }
+                                                        reconcile(target)
+                                                        if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
+                                                        else tr("已刷新会话与 Bot 状态")
+                                                    }
+                                                }
+                                                StreamSyncAction.SYNC_ROOM -> {
+                                                    while (busy) delay(100)
+                                                    if (online) sync()
+                                                }
+                                                StreamSyncAction.REFRESH_CONFIG -> {
+                                                    while (busy) delay(100)
+                                                    if (online) run(current) {
+                                                        runNonFatalHubRefresh { current.refreshBots() }
+                                                        if (!current.state.blocked) {
+                                                            runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
+                                                        }
+                                                        reconcile(target)
+                                                        if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
+                                                        else tr("已刷新会话与 Bot 状态")
+                                                    }
+                                                }
+                                                StreamSyncAction.NONE -> Unit
                                             }
                                         }
                                         StreamSignal.DISCONNECTED -> {
@@ -883,16 +990,31 @@ internal fun HubPanel(
                                             streaming = streaming || signal != null
                                             while (busy) delay(100)
                                             if (!online) continue
-                                            if (consumeStreamSyncAction(signal, roomDirty) == StreamSyncAction.SYNC_ROOM) {
-                                                sync()
-                                            } else run(current) {
-                                                runNonFatalHubRefresh { current.refreshBots() }
-                                                if (!current.state.blocked) {
-                                                    runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
+                                            when (consumeStreamSyncAction(signal, roomDirty, configDirty)) {
+                                                StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG -> run(current) {
+                                                    runNonFatalHubRefresh { current.refreshBots() }
+                                                    if (!current.state.blocked) {
+                                                        runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
+                                                    }
+                                                    current.sync(target)
+                                                    if (target != null && !current.state.blocked && current.state.grant != null) {
+                                                        runNonFatalHubRefresh { current.refreshRelayJobs(target) }
+                                                    }
+                                                    reconcile(target)
+                                                    if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
+                                                    else tr("已刷新会话与 Bot 状态")
                                                 }
-                                                reconcile(target)
-                                                if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
-                                                else tr("已刷新会话与 Bot 状态")
+                                                StreamSyncAction.SYNC_ROOM -> sync()
+                                                StreamSyncAction.REFRESH_CONFIG -> run(current) {
+                                                    runNonFatalHubRefresh { current.refreshBots() }
+                                                    if (!current.state.blocked) {
+                                                        runNonFatalHubRefresh { current.refreshStalePromptTemplates() }
+                                                    }
+                                                    reconcile(target)
+                                                    if (current.state.blocked) tr("服务器身份或协议版本不兼容，已停止收发。")
+                                                    else tr("已刷新会话与 Bot 状态")
+                                                }
+                                                StreamSyncAction.NONE -> Unit
                                             }
                                         }
                                     }
@@ -965,6 +1087,28 @@ internal fun HubPanel(
                             selectionError = if (selectedImages.size > 10) "最多 10 张，请重新选择。" else ""
                         }
                     }
+                    val dmPreview = state.previews.firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
+                    val dmRoute = (dmPreview?.get("primaryBotRoute") as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+                    val dmBot = dmRoute?.let { r -> state.botList?.bots?.firstOrNull { it.route == r } }
+                    val isMainSessionGrokDm = dmPreview?.string("kind") == "dm" &&
+                        (dmBot?.isLocalMainSessionBot() == true || (dmRoute != null && dmBot == null && requiresMainSessionForDirectDm(dmRoute.provider)))
+                    val isMainSessionBlocked = isMainSessionDmComposerBlocked(dmPreview, dmRoute, dmBot)
+                    val isDesktopLocalDm = dmPreview?.string("kind") == "dm" && dmBot?.nodeId != null
+                    val roomMessages = remember(state.history[target]) { state.messages(target) }
+                    unsyncedDesktopHistoryNotice(isDesktopLocalDm, roomMessages)?.let { historyNotice ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(
+                                text = historyNotice,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
                     key(target) {
                         HubMessages(current, state, target, busy, limit, autoFold,
                             feed?.runs.orEmpty().filter { it.topic.room == target }, writable, change,
@@ -976,6 +1120,7 @@ internal fun HubPanel(
                     }
                     val roomRelayJobs = remember(revision, target) { current.relayJobs(target) }
                     roomRelayJobs.forEach { job ->
+                        val jobIsMain = job.isMainSession || isMainSessionGrokDm
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
                             tonalElevation = 1.dp,
@@ -991,7 +1136,7 @@ internal fun HubPanel(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        text = "${job.targetDisplayName ?: tr("本机 Bot")} · ${describeRelayJobStatus(job)}",
+                                        text = "${job.targetDisplayName ?: tr("本机 Bot")} · ${describeRelayJobStatus(job, isMainSession = jobIsMain)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         modifier = Modifier.weight(1f)
                                     )
@@ -1002,7 +1147,7 @@ internal fun HubPanel(
                                                 run(current) {
                                                     val cancelled = current.cancelRelayJob(target, job.jobId)
                                                     runNonFatalHubRefresh { current.refreshRelayJobs(target) }
-                                                    describeRelayJobStatus(cancelled)
+                                                    describeRelayJobStatus(cancelled, isMainSession = jobIsMain)
                                                 }
                                             },
                                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
@@ -1021,6 +1166,13 @@ internal fun HubPanel(
                                             Text(tr("收起"))
                                         }
                                     }
+                                }
+                                if (job.state == "queued_offline") {
+                                    Text(
+                                        text = tr("排队期间如需改写内容，请先取消排队再重新发送，避免发送旧文。"),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                                 val previewText = job.progressPreview
                                 if (job.isActive && !previewText.isNullOrBlank()) {
@@ -1086,13 +1238,29 @@ internal fun HubPanel(
                     state.queue.filter { it.room == target }.forEach { Text("待发 · " + it.text + "（同步至 Hub 后可复制链接）") }
                     val participants = (state.history[target]?.get("conversation") as? JsonObject)
                         ?.get("participants") as? JsonArray
-                    val choices = remember(participants) {
+                    val isGroupRoom = dmPreview?.string("kind") != "dm"
+                    val knownBotsByRoute = remember(state.botList) {
+                        state.botList?.bots.orEmpty().associateBy { it.route }
+                    }
+                    val choices = remember(participants, isGroupRoom, knownBotsByRoute) {
                         participants.orEmpty().mapNotNull { item ->
                             val member = item as? JsonObject ?: return@mapNotNull null
                             if ("leftAtMs" in member) return@mapNotNull null
                             val route = runCatching { Json.decodeFromJsonElement<BotRoute>(member.getValue("route")) }
                                 .getOrNull() ?: return@mapNotNull null
                             if (route.hub != state.profile.hubId) return@mapNotNull null
+                            // Main-session local Grok Bots (and unverified cold-start / own-account Grok routes)
+                            // are strictly excluded from group auto-collab mentions.
+                            if (isGroupMentionExcludedForMainSession(
+                                    isGroupRoom = isGroupRoom,
+                                    route = route,
+                                    knownBot = knownBotsByRoute[route],
+                                    botListLoaded = state.botList != null,
+                                    ownAccountId = state.profile.accountId
+                                )
+                            ) {
+                                return@mapNotNull null
+                            }
                             route to (member["displayName"] as? JsonPrimitive)?.content.orEmpty()
                         }.toMap()
                     }
@@ -1142,6 +1310,13 @@ internal fun HubPanel(
                                 }
                             }
                         }
+                        mainSessionQuoteDropNotice(isMainSessionGrokDm, true)?.let { quoteHint ->
+                            Text(
+                                text = quoteHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                     if (state.grant.attachmentRead) {
                         TextButton(enabled = !busy,onClick = { picker.launch(imageTypes.toTypedArray()) }) {
@@ -1154,10 +1329,20 @@ internal fun HubPanel(
                         if (selectionError.isNotEmpty()) Text(selectionError)
                     } else Text("图片功能需重新配对并授权 attachment:read，文字可继续发送。")
                     var allowOfflineQueue by remember(target) { mutableStateOf(false) }
-                    val dmPreview = state.previews.firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
-                    val dmRoute = (dmPreview?.get("primaryBotRoute") as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
-                    val dmBot = dmRoute?.let { r -> state.botList?.bots?.firstOrNull { it.route == r } }
-                    if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
+                    if (isMainSessionBlocked) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            tonalElevation = 1.dp,
+                            shape = MaterialTheme.shapes.small
+                        ) {
+                            Text(
+                                text = tr("需在 Mac 端开启主会话直聊授权（手机端不可开启，仅支持查看已有记录）"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    } else if (dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(allowOfflineQueue, { allowOfflineQueue = it }, enabled = !busy)
                             Text(tr("节点离线时允许加入可取消队列（最长 15 分钟）"), style = MaterialTheme.typography.bodySmall)
@@ -1206,14 +1391,15 @@ internal fun HubPanel(
                     OutlinedTextField(draft, {
                         draft = if (it.text.length <= 16000) it
                             else TextFieldValue(it.text.take(16000), TextRange(minOf(it.selection.end, 16000)))
-                    }, enabled = !busy, label = { Text("消息") })
+                    }, enabled = !busy && !isMainSessionBlocked, label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
-                    Button(enabled = !busy && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
+                    Button(enabled = !busy && !isMainSessionBlocked && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft.text
                         val currentQuote = quoteDraft
                         val queueOffline = allowOfflineQueue && dmBot?.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE
+                        val quoteDropHint = mainSessionQuoteDropNotice(isMainSessionGrokDm, currentQuote != null)
                         run(current) {
                             val uploads = try {
                                 var used = current.state.queue.sumOf { pending ->
@@ -1247,9 +1433,17 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
+                            current.consumeRejectedDraft(target)?.let { restored ->
+                                androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                                    if (draft.text.isBlank()) {
+                                        draft = TextFieldValue(restored, TextRange(restored.length))
+                                    }
+                                }
+                            }
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
-                            if (current.state.blocked) tr("需升级，保留待发") else current.nodeNotice?.let(::tr) ?: tr("已同步")
+                            if (current.state.blocked) tr("需升级，保留待发")
+                            else current.nodeNotice?.let(::tr) ?: quoteDropHint ?: tr("已同步")
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
                 }

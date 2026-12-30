@@ -73,6 +73,10 @@ internal data class HubHomeState(
 internal fun hubHomeVisibilityTransition(current: HubHomeState, visible: Boolean): HubHomeState =
     if (!visible && current.hub != null) HubHomeState() else current
 
+internal fun mainSessionAuthDialogTitle(bot: HubBot): String =
+    if (bot.isSharedVisibilityScope()) tr("共享范围不支持主会话直聊")
+    else tr("需在 Mac 端开启主会话直聊授权")
+
 /**
  * Follows the selected server account while the home screen is in front.
  * Read-only: it never sends the outbox and never moves a read position.
@@ -224,6 +228,23 @@ private class HomeRow(
     val unread: Long, val approvals: Int, val status: ConnectionStatus?
 )
 
+internal fun homeRowIdleSubtitle(item: HomeBot, hub: HubHomeState): String {
+    val hubBot = item.hub
+    val hubStatusText = hubBot?.statusText?.takeIf { it.isNotBlank() }
+    return when {
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED ->
+            if (hubBot.isSharedVisibilityScope()) tr("共享范围不支持主会话直聊")
+            else tr("需在 Mac 端开启主会话直聊授权")
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
+            hubStatusText ?: tr("仅本机/官网")
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE ->
+            hubStatusText ?: tr("节点离线 · 可排队")
+        hubBot != null && !hubBot.available && !hub.stale && hubStatusText != null ->
+            hubStatusText
+        else -> item.platform?.displayName ?: item.provider
+    }
+}
+
 @Composable
 private fun homeRow(
     item: HomeBot,
@@ -249,17 +270,7 @@ private fun homeRow(
         item.hub?.available == true -> ConnectionStatus.ONLINE
         else -> ConnectionStatus.OFFLINE
     }
-    val hubBot = item.hub
-    val hubStatusText = hubBot?.statusText?.takeIf { it.isNotBlank() }
-    val idle: String = when {
-        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
-            hubStatusText ?: tr("仅本机/官网")
-        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE ->
-            hubStatusText ?: tr("节点离线 · 可排队")
-        hubBot != null && !hubBot.available && !hub.stale && hubStatusText != null ->
-            hubStatusText
-        else -> item.platform?.displayName ?: item.provider
-    }
+    val idle = homeRowIdleSubtitle(item, hub)
     return HomeRow(
         item = item,
         title = homeTitle(item, all, state),
@@ -343,6 +354,7 @@ internal fun HubHomeList(
     var openingKey by remember { mutableStateOf<String?>(null) }
     var pinningKey by remember { mutableStateOf<String?>(null) }
     var manualBridgeBot by remember { mutableStateOf<HubBot?>(null) }
+    var mainSessionAuthBot by remember { mutableStateOf<HomeBot?>(null) }
     var detailBotKey by remember { mutableStateOf<String?>(null) }
     var showGroupManager by remember { mutableStateOf(false) }
     var sheetProfileKey by remember { mutableStateOf<String?>(null) }
@@ -371,6 +383,7 @@ internal fun HubHomeList(
             askingKey = null
             pinningKey = null
             manualBridgeBot = null
+            mainSessionAuthBot = null
             sheetProfileKey = null
         } else if (showGroupManager && !shouldKeepWriteSheetOpen(currentHub, sheetProfileKey)) {
             showGroupManager = false
@@ -443,6 +456,10 @@ internal fun HubHomeList(
             manualBridgeBot = hubBot
             return
         }
+        if (hubBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
+            mainSessionAuthBot = row
+            return
+        }
         val opener = onCreateDirectDm
         if (opener == null) {
             onNoChat()
@@ -457,6 +474,8 @@ internal fun HubHomeList(
                 throw e
             } catch (e: DirectDmUnsupported) {
                 manualBridgeBot = hubBot.copy(officialWebUrl = e.officialWebUrl ?: hubBot.officialWebUrl)
+            } catch (e: MainSessionAuthRequired) {
+                mainSessionAuthBot = row
             } catch (e: Exception) {
                 if (e is Revoked || e is MustChangePassword) onHubInvalidated()
                 onDirectDmNotice(describeHubFailure(e))
@@ -472,6 +491,7 @@ internal fun HubHomeList(
                 HomeTarget.LOCAL -> onOpenBot(bot.local!!.id)
                 HomeTarget.HUB -> onOpenHubRoom(bot.chat!!.room)
                 HomeTarget.OPEN_DM -> launchDirectDm(bot)
+                HomeTarget.MAIN_SESSION_AUTH_REQUIRED -> mainSessionAuthBot = bot
                 HomeTarget.MANUAL_BRIDGE -> manualBridgeBot = bot.hub
                 HomeTarget.ASK -> askingKey = bot.key
                 HomeTarget.NONE -> {
@@ -494,13 +514,49 @@ internal fun HubHomeList(
                 TextButton(onClick = {
                     askingKey = null
                     val existing = bot.chat
-                    if (existing != null) onOpenHubRoom(existing.room) else launchDirectDm(bot)
+                    if (existing != null && !bot.needsCanonicalDirectDmUpgrade()) onOpenHubRoom(existing.room)
+                    else launchDirectDm(bot)
                 }) { Text(tr("打开服务器对话")) }
             },
             dismissButton = {
                 TextButton(onClick = { askingKey = null; onOpenBot(bot.local!!.id) }) { Text(tr("查看电脑记录")) }
             }
         )
+    }
+    mainSessionAuthBot?.let { row ->
+        val bot = row.hub
+        if (bot != null) {
+            val sharedBlocked = bot.isSharedVisibilityScope()
+            AlertDialog(
+                onDismissRequest = { mainSessionAuthBot = null },
+                title = { Text(mainSessionAuthDialogTitle(bot)) },
+                text = {
+                    Text(
+                        if (sharedBlocked) {
+                            tr("主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区不可使用。")
+                        } else {
+                            tr("该本机 Grok Bot 默认未开启主会话跨端直聊。请在已绑定的 Mac 桌面端 Bot 详情中逐 Bot 显式开启；手机端不可开启，仅支持查看状态与撤销授权。已有桌面本机历史不会自动上传。")
+                        }
+                    )
+                },
+                confirmButton = {
+                    if (row.chat != null) {
+                        TextButton(onClick = {
+                            mainSessionAuthBot = null
+                            onOpenHubRoom(row.chat.room)
+                        }) { Text(tr("查看已有同步记录")) }
+                    } else {
+                        TextButton(onClick = {
+                            mainSessionAuthBot = null
+                            openDetailSheet(row)
+                        }) { Text(tr("查看 Bot 详情")) }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { mainSessionAuthBot = null }) { Text(tr("关闭")) }
+                }
+            )
+        }
     }
     manualBridgeBot?.let { bot ->
         val safeOfficialUrl = bot.officialWebUrl?.toHttpUrlOrNull()?.takeIf { safeUrl(it) }?.toString()
