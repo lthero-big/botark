@@ -784,3 +784,247 @@ describe('RHEA-859 node availability and uncertain sends', () => {
     for (const post of server.posts) expect(new Headers(post.headers).get('Idempotency-Key')).toBe(body.idempotencyKey)
   })
 })
+
+describe('RHEA-941 P1-E: useLocalDirectory waits for fresh Hub directory after reconnect', () => {
+  it('blocks reconcile while directoryRefreshPendingFor matches active scope, then reconciles once fresh directory arrives', async () => {
+    const hub = await createTestHub({ directory: { connectorState: 'ready' } })
+    const reconcileSpy = vi.fn(async () => ({
+      confirmedRouteKeys: [],
+      revokedRouteKeys: [],
+      needsHubRevokeRouteKeys: []
+    }))
+    ;(globalThis.window as { botark?: unknown }).botark = {
+      executionNode: {
+        getStatus: vi.fn(async () => ({
+          enabled: true,
+          hubId: HUB,
+          accountId: ACCOUNT,
+          namespaceKey: SCOPE,
+          nodeId: 'node-mac-1',
+          displayName: 'Mac',
+          platform: 'mac',
+          status: 'online',
+          catalogBotKeys: [],
+          exposedBotKeys: [],
+          directDmBotKeys: [],
+          mainSessionDirectDmBotKeys: [],
+          authorizedWorkspaceRoots: [],
+          relayActive: true,
+          lastHeartbeatAtMs: Date.now(),
+          legacyLanIndependent: true
+        })),
+        configure: vi.fn(async (cfg) => ({
+          enabled: true,
+          hubId: HUB,
+          accountId: ACCOUNT,
+          namespaceKey: SCOPE,
+          nodeId: cfg.nodeId ?? 'node-mac-1',
+          displayName: 'Mac',
+          platform: 'mac',
+          status: 'online',
+          catalogBotKeys: cfg.catalogBotKeys ?? [],
+          exposedBotKeys: cfg.exposedBotKeys ?? [],
+          directDmBotKeys: cfg.directDmBotKeys ?? [],
+          mainSessionDirectDmBotKeys: cfg.mainSessionDirectDmBotKeys ?? [],
+          authorizedWorkspaceRoots: [],
+          relayActive: true,
+          lastHeartbeatAtMs: Date.now(),
+          legacyLanIndependent: true
+        })),
+        heartbeatNow: vi.fn(),
+        setOffline: vi.fn(),
+        onStatusChanged: () => () => {},
+        reconcileMainSessionGrants: reconcileSpy
+      }
+    }
+
+    // Simulate WS just reconnected (`wsStatus: 'connected'`) BEFORE `syncActiveHub()` has finished fetching fresh directory!
+    useHubConnectionStore.setState({ wsStatus: 'connected', directoryRefreshPendingFor: SCOPE })
+    await mount()
+    await advance(500)
+
+    // MUST NOT have reconciled against the stale pre-disconnect directory snapshot!
+    expect(reconcileSpy).not.toHaveBeenCalled()
+
+    // Once `syncActiveHub()` finishes fetching the fresh directory and clears `directoryRefreshPendingFor`, reconcile runs!
+    await act(async () => {
+      useHubConnectionStore.setState({ directoryRefreshPendingFor: null })
+      await settle()
+    })
+    await advance(300)
+    expect(reconcileSpy).toHaveBeenCalled()
+    expect(hub.item.routeKey).toBeTruthy()
+    delete (globalThis.window as { botark?: unknown }).botark
+  })
+
+  it.each([
+    {
+      label: 'bot directory WS event arrives within 5s after Hub recovers',
+      capabilities: [BOT_GROUP_SYNC_CAPABILITY],
+      triggerBotWsEvent: true
+    },
+    {
+      label: 'Hub does NOT support bot-group-sync-v1 and recovers via needsRead retry',
+      capabilities: [] as string[],
+      triggerBotWsEvent: false
+    }
+  ])(
+    'RHEA-942 P2 #1 real WS reconnect: barrier clears after initial 500 -> recovery ($label) and retries pending Hub revoke',
+    async ({ capabilities, triggerBotWsEvent }) => {
+      const { mkdtempSync, rmSync } = await import('node:fs')
+      const { tmpdir } = await import('node:os')
+      const { join } = await import('node:path')
+      const { RelayMainSessionGrantStore } = await import('../../../main/desktopServer/relayMainSessionGrantStore')
+
+      class ReconnectSocket {
+        static readonly OPEN = 1
+        static all: ReconnectSocket[] = []
+        readyState = 1
+        onmessage?: (ev: { data: string }) => void
+        onclose?: (ev: { code: number; reason: string }) => void
+        constructor() {
+          ReconnectSocket.all.push(this)
+        }
+        send() {}
+        close() {}
+        ready() {
+          this.onmessage?.({ data: JSON.stringify({ type: 'ws.ready', capabilities }) })
+        }
+      }
+
+      const dir = mkdtempSync(join(tmpdir(), 'botark-rhea942-p21-ws-'))
+      const realGrantStore = new RelayMainSessionGrantStore({ userDataDir: dir })
+      const hub = await createTestHub({
+        capabilities,
+        bot: localBot({ platformId: 'grok', selectedAgentId: 'agent_ws_1' }),
+        directory: {
+          providerId: 'grok',
+          connectorState: 'ready',
+          mainSessionDirectDmAuthorized: true,
+          mainSessionAuthVersion: 1
+        }
+      })
+
+      // Seed real pendingHubRevoke (offline local revoke before WS reconnect)
+      realGrantStore.beginGrant({
+        hubId: HUB,
+        accountId: ACCOUNT,
+        routeKey: hub.routeKey,
+        localAccountId: 'acc-1',
+        agentId: 'agent_ws_1',
+        authorizedByDeviceId: 'dev-mac'
+      })
+      realGrantStore.confirmGrant({ hubId: HUB, accountId: ACCOUNT, routeKey: hub.routeKey, authVersion: 1 })
+      realGrantStore.revokeGrant(HUB, ACCOUNT, hub.routeKey, { markPendingHubRevoke: true, baseAuthVersion: 1 })
+      expect(realGrantStore.listPendingHubRevokesForScope(HUB, ACCOUNT)).toHaveLength(1)
+
+      const localBindings = new Map([
+        [hub.routeKey, { routeKey: hub.routeKey, localAccountId: 'acc-1', selectedAgentId: 'agent_ws_1' }]
+      ])
+
+      const origExec = (globalThis.window as { botark?: { executionNode?: Record<string, unknown> } }).botark
+        ?.executionNode
+      ;(globalThis.window as { botark?: unknown }).botark = {
+        executionNode: {
+          ...origExec,
+          reconcileMainSessionGrants: vi.fn(async (input) =>
+            realGrantStore.reconcileWithHubSnapshot({
+              hubId: input.hubId,
+              accountId: input.accountId,
+              hubBots: input.hubBots,
+              localBindingsByRouteKey: localBindings,
+              clearedHubRevokeRouteKeys: input.clearedHubRevokeRouteKeys
+            })
+          )
+        }
+      }
+
+      let failDirectory500 = true
+      const revokePatches: Array<Record<string, unknown>> = []
+      const baseFetch = globalThis.fetch
+      vi.stubGlobal('fetch', async (rawUrl: string, init: RequestInit = {}) => {
+        const url = String(rawUrl)
+        const method = (init.method ?? 'GET').toUpperCase()
+        if (url.includes('ticket')) {
+          return Response.json({ ticket: 'synthetic-ws-ticket', expiresAtMs: Date.now() + 60_000 })
+        }
+        if (failDirectory500 && url.includes('/directory/bots') && method === 'GET') {
+          return Response.json({ code: 'INTERNAL', message: 'temporary 500' }, { status: 500 })
+        }
+        if (url.endsWith('/bot-groups') && method === 'GET') {
+          return Response.json({ groups: [] })
+        }
+        if (url.includes('/conversations') && method === 'GET') {
+          return Response.json({ previews: [], conversations: [], messages: [], events: [] })
+        }
+        if (method === 'PATCH' && url.includes('/directory/bots/')) {
+          const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>
+          if (body.mainSessionDirectDmAuthorized === false) {
+            revokePatches.push(body)
+            hub.set({ mainSessionDirectDmAuthorized: false, mainSessionAuthVersion: 2 })
+            return Response.json({ ok: true, data: hub.item })
+          }
+        }
+        return baseFetch(rawUrl, init)
+      })
+      vi.stubGlobal('WebSocket', ReconnectSocket)
+
+      try {
+        // Start disconnected (simulating offline state when user revoked locally before WS reconnects!)
+        useHubConnectionStore.setState({ wsStatus: 'disconnected', botGroupsReadFor: null })
+        await mount()
+        // Trigger REAL WS reconnect (`connectActiveWs` -> `ws.ready` -> sets `directoryRefreshPendingFor` + kicks `syncActiveHub`)
+        await act(async () => {
+          await useHubConnectionStore.getState().connectActiveWs()
+          await settle()
+        })
+        await act(async () => {
+          ReconnectSocket.all.at(-1)!.ready()
+          await settle()
+        })
+
+        // Initial syncActiveHub failed with 500 -> barrier MUST still be active & pending revoke untouched!
+        expect(useHubConnectionStore.getState().directoryRefreshPendingFor).toBe(SCOPE)
+        expect(revokePatches).toEqual([])
+        expect(realGrantStore.listPendingHubRevokesForScope(HUB, ACCOUNT)).toHaveLength(1)
+
+        // Hub recovers!
+        failDirectory500 = false
+        if (triggerBotWsEvent) {
+          // Within 5s, a Bot directory WS event arrives and triggers `refreshDirectory`!
+          await act(async () => {
+            useHubConnectionStore.getState().applyLiveWsEventForTest(HUB, ACCOUNT, {
+              conversationId: '',
+              opaqueCursor: '',
+              event: {
+                eventId: 'ev-bot-rec-1',
+                conversationId: '',
+                visibleSeq: 0,
+                type: 'config.changed',
+                actorId: 'hub',
+                occurredAtMs: Date.now(),
+                payload: { domain: 'bot', configSeq: 2 }
+              }
+            })
+            await settle()
+          })
+          await advance(1_000)
+        } else {
+          // No WS event arrives & Hub has no bot-group-sync capability -> `needsRead` retry fires at 5s!
+          await advance(5_500)
+        }
+
+        // Allow reconcile debounce (250ms) to complete
+        await advance(500)
+
+        // Barrier MUST be cleared, reconcile MUST have run, PATCH false retried, and pendingHubRevoke cleared!
+        expect(useHubConnectionStore.getState().directoryRefreshPendingFor).toBeNull()
+        expect(revokePatches).toContainEqual(expect.objectContaining({ mainSessionDirectDmAuthorized: false }))
+        expect(realGrantStore.listPendingHubRevokesForScope(HUB, ACCOUNT)).toEqual([])
+      } finally {
+        useHubConnectionStore.getState().disconnectActive()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
+  )
+})

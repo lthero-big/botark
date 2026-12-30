@@ -13,10 +13,12 @@ import type { SecurityVaultStatus } from '@shared/ipc'
 import { ArkShieldVaultSvg } from '@/components/ui/ArkGlyphs'
 import { Button } from '@/components/ui/Button'
 import { getBridge } from '@/lib/bridge'
+import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
 import { cn } from '@/lib/cn'
 import { t, useT } from '@/lib/i18n'
 import { fetchSecurityVaultStatus, hardenSecurityVaultPermissions } from '@/lib/vaultClient'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import type { Bot } from '@/types'
 import type { InspectorTabId } from './platformInspector'
 
@@ -40,20 +42,35 @@ export function InspectorProtocolCard({
     bot.activeAccountId ? Boolean(s.accounts[bot.activeAccountId]?.pending) : false
   )
   const [busyAction, setBusyAction] = useState(false)
+  const [grokActionError, setGrokActionError] = useState<string | null>(null)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const grokMainSessionAuthorized =
+    bot.platformId === 'grok' && isLocalBotMainSessionAuthorized(bot.id, hubScope)
 
   const handleFreshGrokChat = async () => {
-    if (!bot.activeAccountId || !bot.selectedAgentId) return
+    if (!bot.activeAccountId || !bot.selectedAgentId || grokMainSessionAuthorized) return
     const grok = getBridge()?.grok
     if (!grok?.rpc) return
     setBusyAction(true)
+    setGrokActionError(null)
     try {
-      await grok.rpc({
+      const res = await grok.rpc({
         accountId: bot.activeAccountId,
         op: 'call',
         method: 'StartFreshGrokBotConversation',
         params: { agent_id: bot.selectedAgentId }
       })
+      if (!res?.ok) {
+        setGrokActionError(
+          res?.message || desktopCopy('该 Grok 对话暂不支持开启新会话', 'Grok does not support starting a fresh conversation here.')
+        )
+        return
+      }
       setSelectedAgent(bot.id, bot.selectedAgentId)
+    } catch (err) {
+      setGrokActionError(
+        err instanceof Error ? err.message : desktopCopy('开启新对话失败', 'Failed to start a new conversation.')
+      )
     } finally {
       setBusyAction(false)
     }
@@ -92,30 +109,39 @@ export function InspectorProtocolCard({
       )}
 
       {bot.platformId === 'grok' && (
-        <>
-          <button
-            type="button"
-            disabled={busyAction || !bot.activeAccountId || !bot.selectedAgentId}
-            onClick={() => void handleFreshGrokChat()}
-            className="press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12px] font-medium text-ink hover:bg-hover disabled:opacity-50"
-          >
-            <MessageSquarePlus className="size-3.5 text-ink-secondary" aria-hidden />
-            {t('New conversation')}
-          </button>
-          <button
-            type="button"
-            onClick={() => onSelectTab(activeTab === 'members' ? 'overview' : 'members')}
-            className={cn(
-              'press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium',
-              activeTab === 'members'
-                ? 'border-accent bg-accent-50 text-accent-600'
-                : 'border-line bg-surface text-ink hover:bg-hover'
+        <div className="flex flex-1 flex-col gap-1">
+          <div className="flex items-center gap-1.5">
+            {!grokMainSessionAuthorized && (
+              <button
+                type="button"
+                disabled={busyAction || !bot.activeAccountId || !bot.selectedAgentId}
+                onClick={() => void handleFreshGrokChat()}
+                className="press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-[12px] font-medium text-ink hover:bg-hover disabled:opacity-50"
+              >
+                <MessageSquarePlus className="size-3.5 text-ink-secondary" aria-hidden />
+                {t('New conversation')}
+              </button>
             )}
-          >
-            <Users className="size-3.5 text-ink-secondary" aria-hidden />
-            {tr("Manage all bots")}
-          </button>
-        </>
+            <button
+              type="button"
+              onClick={() => onSelectTab(activeTab === 'members' ? 'overview' : 'members')}
+              className={cn(
+                'press inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium',
+                activeTab === 'members'
+                  ? 'border-accent bg-accent-50 text-accent-600'
+                  : 'border-line bg-surface text-ink hover:bg-hover'
+              )}
+            >
+              <Users className="size-3.5 text-ink-secondary" aria-hidden />
+              {tr("Manage all bots")}
+            </button>
+          </div>
+          {grokActionError && (
+            <p role="alert" data-testid="grok-fresh-chat-error" className="text-[11px] text-status-error">
+              {grokActionError}
+            </p>
+          )}
+        </div>
       )}
 
       {bot.platformId === 'hark' && (

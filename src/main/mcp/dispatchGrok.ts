@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import type { DispatchAgentTarget, DispatchGrokAgentOption } from '@shared/dispatchMcp'
 import { runGrokRpc } from '../grok/grokRpc'
 import { extractAccountHandleFromJwt, listGrokAccountIds, loadGrokCredential } from '../grok/grokSandAuth'
@@ -57,80 +56,17 @@ export async function listGrokAgentsForAccounts(accountIds: string[] = listGrokA
 }
 
 export async function runDelegatedGrokTask(
-  target: DispatchAgentTarget,
-  task: string,
+  _target: DispatchAgentTarget,
+  _task: string,
   signal: AbortSignal
 ): Promise<string> {
-  const { accountId, agentId } = target
   signal.throwIfAborted()
-
-  let afterUpdatedSeq: string | undefined
-  try {
-    const watermarkRes = await runGrokRpc(
-      { accountId, op: 'listTranscriptEntries', agentId, sessionId: '', limit: 1, watermarkOnly: true },
-      signal
-    )
-    if (watermarkRes.ok) {
-      const seq = firstString(asRecord(watermarkRes.data), ['currentUpdatedSeq', 'current_updated_seq', 'watermark'])
-      if (seq) afterUpdatedSeq = seq
-    }
-  } catch {
-    /* watermark is best-effort; afterMessageId still anchors the reply */
-  }
-
-  const fresh = await runGrokRpc(
-    {
-      accountId,
-      op: 'call',
-      method: 'StartFreshGrokBotConversation',
-      params: { agent_id: agentId }
-    },
-    signal
+  // RHEA-919 P1-9 / Gap 1: Upstream Grok `StartFreshGrokBotConversation` returns
+  // `400 failed_precondition` ("Reset is not available for this conversation.") and
+  // does not support isolated fresh sessions. Sending with an empty sessionId would
+  // silently write automated/MCP tasks into the user's official main conversation.
+  // Fail closed BEFORE any upstream RPC (zero `StartFresh`, zero `sendUserMessage`).
+  throw new Error(
+    'Grok Bot does not support isolated fresh sessions (StartFreshGrokBotConversation is unavailable on upstream Grok); automated/MCP delegation to Grok is disabled to protect the official main conversation.'
   )
-  if (!fresh.ok) throw new Error(fresh.message || 'Could not start a fresh Grok conversation')
-  const sessionId = firstString(asRecord(fresh.data), ['sessionId', 'session_id'])
-
-  const messageId = randomUUID()
-  const sent = await runGrokRpc(
-    {
-      accountId,
-      op: 'sendUserMessage',
-      agentId,
-      sessionId,
-      messageId,
-      text: task,
-      sentAtMs: Date.now()
-    },
-    signal
-  )
-  if (!sent.ok) throw new Error(sent.message || 'Grok Bot refused the message')
-  signal.throwIfAborted()
-
-  const watched = await runGrokRpc(
-    {
-      accountId,
-      op: 'watchUntilReply',
-      agentId,
-      sessionId,
-      afterMessageId: messageId,
-      ...(afterUpdatedSeq ? { afterUpdatedSeq } : {}),
-      timeoutMs: 115_000
-    },
-    signal
-  )
-  if (!watched.ok) {
-    throw new Error(signal.aborted ? 'Timed out waiting for the Grok agent reply.' : watched.message || 'Grok watch failed')
-  }
-  const data = asRecord(watched.data)
-  const turnFailed = asRecord(data?.['turnFailed'])
-  if (turnFailed) {
-    throw new Error(firstString(turnFailed, ['summary', 'code']) || 'Grok Bot turn failed')
-  }
-  const messages = Array.isArray(data?.['messages']) ? (data!['messages'] as unknown[]) : []
-  const parts = messages
-    .map((msg) => (typeof asRecord(msg)?.['text'] === 'string' ? (asRecord(msg)!['text'] as string).trim() : ''))
-    .filter(Boolean)
-  const text = parts.length ? parts.join('\n\n') : typeof data?.['text'] === 'string' ? data['text'].trim() : ''
-  if (!text) throw new Error('The Grok agent did not send a text reply before the timeout.')
-  return text
 }

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { ArrowLeft, ExternalLink, MessageSquare, Share2, Trash2 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
+import { requiresMainSessionForDirectDm } from '@shared/hub/botAvailability'
 import type { HubBotDirectoryItem, HubExecutionNodeStatus } from '@shared/hub/types'
 import { CAPABILITY_LABEL } from '@/components/hub/BotDirectoryPanel'
 import { BotAvatar } from '@/components/ui/Avatar'
@@ -69,10 +70,12 @@ export function BotDetailDrawer({
 }: BotDetailDrawerProps) {
   const scope = useHubConnectionStore((s) => s.getActiveScopedData())
   const changeLocalGrant = useHubConnectionStore((s) => s.changeLocalGrant)
+  const setMainSessionDirectDmAuth = useHubConnectionStore((s) => s.setMainSessionDirectDmAuth)
   const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
   const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const [busy, setBusy] = useState(false)
   const [statusNotice, setStatusNotice] = useState('')
+  const [confirmingMainAuth, setConfirmingMainAuth] = useState(false)
 
   const [editingKey, setEditingKey] = useState<string>()
   const scopeKey = useHubConnectionStore((s) => s.getActiveScopeKey())
@@ -105,6 +108,23 @@ export function BotDetailDrawer({
   const isOwnerLocal =
     Boolean(hubBot && scope && hubBot.locality === 'desktop_local_node' && hubBot.route.accountId === scope.accountId)
   const isPrivateOnly = hubBot?.visibilityScope === 'owner_only'
+  const isMainSessionPlatform = Boolean(hubBot && isOwnerLocal && requiresMainSessionForDirectDm(hubBot.providerId))
+  const isDesktopRuntime = Boolean(typeof window !== 'undefined' && window.botark?.executionNode?.beginMainSessionGrant)
+  const isLocallyPendingMainRevoke = Boolean(
+    hubBot && scope?.pendingMainSessionRevokeByRouteKey?.[hubBot.routeKey]
+  )
+  const isMainSessionAuthorized = Boolean(
+    hubBot?.mainSessionDirectDmAuthorized && isPrivateOnly && !isLocallyPendingMainRevoke
+  )
+  const matchedNodeOnline = Boolean(
+    hubBot &&
+      connected &&
+      nodes.some(
+        (n) =>
+          n.nodeId === hubBot.executionNodeId &&
+          n.status === 'online'
+      )
+  )
 
   // `localBot` is paired with `hubBot` by exact route key only (`buildLocalRouteMapping`).
   const syncedPair = isOwnerLocal && syncEnabled && scopeKey && hubBot && localBot ? { scopeKey, hubBot, bot: localBot } : null
@@ -306,6 +326,22 @@ export function BotDetailDrawer({
         <DetailRow label="平台">{providerDisplayLabel(platformId)}</DetailRow>
         {model && <DetailRow label="模型">{model}</DetailRow>}
         {abilities.length > 0 && <DetailRow label="擅长">{abilities.join('、')}</DetailRow>}
+        {isMainSessionPlatform && (
+          <>
+            <DetailRow label="主会话跨端直聊">
+              {isLocallyPendingMainRevoke
+                ? '本机已停止（服务器待同步）'
+                : isMainSessionAuthorized
+                  ? matchedNodeOnline
+                    ? '已开启（原主会话）'
+                    : '已开启（节点离线）'
+                  : isDesktopRuntime
+                    ? '未开启'
+                    : '未开启（需在 Mac 桌面端开启）'}
+            </DetailRow>
+            <DetailRow label="独立隔离会话">平台暂不支持（不用于群聊与自动协作）</DetailRow>
+          </>
+        )}
         {diag && summary && (
           <>
             <DetailRow label="执行能力">{actions || diag.execution}</DetailRow>
@@ -319,6 +355,124 @@ export function BotDetailDrawer({
           </>
         )}
       </dl>
+
+      {isMainSessionPlatform && hubBot && (
+        <div
+          data-testid="main-session-auth-section"
+          className="flex flex-col gap-2.5 rounded-xl border border-line bg-canvas/70 p-3 text-[12px]"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-ink">主会话跨端直聊</span>
+            {isLocallyPendingMainRevoke ? (
+              <span data-testid="main-session-auth-pending-revoke" className="text-[11.5px] text-ink-muted">
+                本机已停止，服务器撤权待同步
+              </span>
+            ) : isMainSessionAuthorized ? (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busy || (!connected && !isDesktopRuntime)}
+                data-testid="main-session-auth-revoke-btn"
+                onClick={() => {
+                  void (async () => {
+                    setBusy(true)
+                    setStatusNotice('')
+                    try {
+                      const res = await setMainSessionDirectDmAuth(hubBot.routeKey, false)
+                      setConfirmingMainAuth(false)
+                      setStatusNotice(
+                        res.ok
+                          ? res.notice || '已关闭主会话跨端直聊'
+                          : res.error || '撤销失败，请重试'
+                      )
+                    } finally {
+                      setBusy(false)
+                    }
+                  })()
+                }}
+              >
+                关闭主会话跨端直聊
+              </Button>
+            ) : !isPrivateOnly ? (
+              <span data-testid="main-session-auth-scope-hint" className="text-[11.5px] text-ink-muted">
+                仅「仅本人」可见的 Bot 可开启
+              </span>
+            ) : isDesktopRuntime ? (
+              !confirmingMainAuth && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy || !connected || !localBot?.selectedAgentId}
+                  data-testid="main-session-auth-enable-btn"
+                  onClick={() => {
+                    setStatusNotice('')
+                    setConfirmingMainAuth(true)
+                  }}
+                >
+                  开启主会话跨端直聊
+                </Button>
+              )
+            ) : (
+              <span data-testid="main-session-auth-web-hint" className="text-[11.5px] text-ink-muted">
+                请到 Mac 桌面端开启
+              </span>
+            )}
+          </div>
+
+          {confirmingMainAuth && !isMainSessionAuthorized && isDesktopRuntime && isPrivateOnly && (
+            <div data-testid="main-session-auth-confirm" className="space-y-2 border-t border-line/70 pt-2.5 text-ink-secondary">
+              <p className="leading-relaxed">
+                开启后，消息会进入该 Bot 的官方主会话；已有本机历史不会上传；仅限本人手动发送，不开放给群聊或后台协作。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={busy || !connected || !localBot?.selectedAgentId}
+                  data-testid="main-session-auth-confirm-btn"
+                  onClick={() => {
+                    void (async () => {
+                      setBusy(true)
+                      setStatusNotice('')
+                      try {
+                        const res = await setMainSessionDirectDmAuth(hubBot.routeKey, true, {
+                          localAccountId: localBot?.activeAccountId,
+                          selectedAgentId: localBot?.selectedAgentId
+                        })
+                        if (res.ok) {
+                          setConfirmingMainAuth(false)
+                          setStatusNotice('已开启主会话跨端直聊')
+                        } else {
+                          setStatusNotice(res.error || '开启失败，请重试')
+                        }
+                      } finally {
+                        setBusy(false)
+                      }
+                    })()
+                  }}
+                >
+                  确认开启
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  data-testid="main-session-auth-cancel-btn"
+                  onClick={() => setConfirmingMainAuth(false)}
+                >
+                  取消
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {isDesktopRuntime && !isMainSessionAuthorized && isPrivateOnly && !localBot?.selectedAgentId && (
+            <p className="text-[11.5px] text-ink-muted">
+              当前 Bot 尚未绑定具体 Grok Agent，无法开启主会话直聊。
+            </p>
+          )}
+        </div>
+      )}
 
       {(hubBot || localBot) && (
         <CollapsibleSection

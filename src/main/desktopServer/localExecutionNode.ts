@@ -17,6 +17,7 @@ import type {
 } from '@shared/desktopServerBridge'
 import {
   DesktopHubTransportError,
+  fetchCollabJobState,
   postExecutionNodeStatus,
   postCollabJob,
   type PostExecutionNodeStatusParams,
@@ -73,6 +74,7 @@ export class LocalExecutionNodeManager {
   private catalogBotKeys: string[] = []
   private exposedBotKeys: string[] = []
   private directDmBotKeys: string[] = []
+  private mainSessionDirectDmBotKeys: string[] = []
   private authorizedWorkspaceRoots: string[] = []
   private heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS
   private status: ExecutionNodeOnlineStatus = 'offline'
@@ -110,6 +112,7 @@ export class LocalExecutionNodeManager {
       catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: [...this.exposedBotKeys],
       directDmBotKeys: [...this.directDmBotKeys],
+      mainSessionDirectDmBotKeys: [...this.mainSessionDirectDmBotKeys],
       authorizedWorkspaceRoots: [...this.authorizedWorkspaceRoots],
       relayActive: Boolean(this.relay?.isRunning()),
       lastHeartbeatAtMs: this.lastHeartbeatAtMs,
@@ -178,6 +181,7 @@ export class LocalExecutionNodeManager {
     const oldRoots = this.authorizedWorkspaceRoots
     const oldExposed = this.exposedBotKeys
     const oldDirect = this.directDmBotKeys
+    const oldMain = this.mainSessionDirectDmBotKeys
     const targetChanged = this.hubId !== nextHubId || this.accountId !== nextAccountId
     this.hubId = nextHubId
     this.accountId = nextAccountId
@@ -192,6 +196,11 @@ export class LocalExecutionNodeManager {
     if (Array.isArray(input.directDmBotKeys)) {
       this.directDmBotKeys = Array.from(
         new Set(input.directDmBotKeys.map((k) => k.trim()).filter(Boolean))
+      )
+    }
+    if (Array.isArray(input.mainSessionDirectDmBotKeys)) {
+      this.mainSessionDirectDmBotKeys = Array.from(
+        new Set(input.mainSessionDirectDmBotKeys.map((k) => k.trim()).filter(Boolean))
       )
     }
     if (Array.isArray(input.authorizedWorkspaceRoots)) {
@@ -223,13 +232,45 @@ export class LocalExecutionNodeManager {
 
     if (targetChanged || oldNode !== this.nodeId || !sameKeys(oldRoots, this.authorizedWorkspaceRoots)) {
       this.relay?.stop()
-    } else if (!sameKeys(oldExposed, this.exposedBotKeys) || !sameKeys(oldDirect, this.directDmBotKeys)) {
-      // Only resume claiming after the Hub confirms the new grants.
-      this.relay?.pauseClaims()
+    } else {
+      // P1-10 & RHEA-941 P2 #7: Removing a Main-session bot during `configure` (e.g., temporary
+      // account non-readiness, NOT explicit user revocation) stops waiting locally WITHOUT sending
+      // an upstream `InterruptGrokBotAgentRun`. Explicit revocation uses `revokeMainSessionBotRoute`.
+      const nextMainSet = new Set(this.mainSessionDirectDmBotKeys)
+      for (const prevKey of oldMain) {
+        if (!nextMainSet.has(prevKey)) {
+          this.relay?.abortRoute(prevKey, 'main_session_key_removed')
+        }
+      }
+      if (
+        !sameKeys(oldExposed, this.exposedBotKeys) ||
+        !sameKeys(oldDirect, this.directDmBotKeys) ||
+        !sameKeys(oldMain, this.mainSessionDirectDmBotKeys)
+      ) {
+        // Only resume claiming after the Hub confirms the new grants.
+        this.relay?.pauseClaims()
+      }
     }
     this.inFlight = null
     this.scheduleTimer()
     return this.heartbeatNow()
+  }
+
+  /** P1-10: Per-bot revocation aborts ONLY the target route's in-flight jobs without stopping other bots. */
+  revokeMainSessionBotRoute(routeKey: string, reason = 'main_session_revoked'): void {
+    const clean = routeKey.trim()
+    if (!clean) return
+    const nextMain = this.mainSessionDirectDmBotKeys.filter((k) => k !== clean)
+    const changed = nextMain.length !== this.mainSessionDirectDmBotKeys.length
+    this.mainSessionDirectDmBotKeys = nextMain
+    this.relay?.abortRoute(clean, reason)
+    if (changed) {
+      this.relay?.updateMainSessionKeys(nextMain)
+      this.emit()
+      if (this.enabled && this.status === 'online') {
+        void this.heartbeatNow().catch(() => undefined)
+      }
+    }
   }
 
   /**
@@ -353,6 +394,7 @@ export class LocalExecutionNodeManager {
       catalogBotKeys: [...this.catalogBotKeys],
       exposedBotKeys: this.exposedBotKeys,
       directDmBotKeys: [...this.directDmBotKeys],
+      mainSessionDirectDmBotKeys: [...this.mainSessionDirectDmBotKeys],
       offlineReason: desiredStatus === 'offline' ? (offlineReason ?? 'desktop_offline') : undefined,
       timeoutMs,
       now: this.now
@@ -368,6 +410,7 @@ export class LocalExecutionNodeManager {
       return this.getStatus()
     }
     const confirmedDirectKeys = result.ok ? (result.node.directDmBotKeys ?? []) : []
+    const confirmedMainKeys = result.ok ? (result.node.mainSessionDirectDmBotKeys ?? []) : []
     const directDmConfirmed = this.directDmBotKeys.every(
       key => confirmedDirectKeys.includes(key) || (result.ok && result.node.exposedBotKeys.includes(key))
     )
@@ -375,8 +418,25 @@ export class LocalExecutionNodeManager {
         Math.abs(this.now() - result.node.lastHeartbeatAtMs) <= 90_000 &&
         this.exposedBotKeys.every(key => result.node.exposedBotKeys.includes(key)) &&
         directDmConfirmed) {
+      // P1-10: Reconcile `mainSessionDirectDmBotKeys` PER-BOT instead of global `relay.stop()`.
+      // Only bots missing from Hub's confirmed `mainSessionDirectDmBotKeys` are pruned & aborted;
+      // other bots' in-flight tasks continue untouched.
+      const confirmedMainSet = new Set(confirmedMainKeys)
+      const effectiveMainKeys: string[] = []
+      for (const key of this.mainSessionDirectDmBotKeys) {
+        if (confirmedMainSet.has(key)) {
+          effectiveMainKeys.push(key)
+        } else {
+          this.relay?.abortRoute(key, 'main_session_revoked')
+        }
+      }
+      this.mainSessionDirectDmBotKeys = effectiveMainKeys
+      const effectiveParams: PostExecutionNodeStatusParams = {
+        ...params,
+        mainSessionDirectDmBotKeys: effectiveMainKeys
+      }
       const ref = { hubId: this.hubId, accountId: this.accountId }
-      this.relay?.start(params, ref.hubId, ref.accountId, secret.deviceId, async () => {
+      this.relay?.start(effectiveParams, ref.hubId, ref.accountId, secret.deviceId, async () => {
         const latest = await this.store.readSessionSecretForMain(ref)
         const current = this.store.getProfile(ref.hubId)
         if (!latest || latest.deviceId !== secret.deviceId || current?.endpointUrl !== params.endpointUrl ||
@@ -426,7 +486,20 @@ type Progress = {
 }
 
 type RelayResult =
-  | { outcome: 'completed'; replyText: string; providerSessionId: string; acceptedAtMs?: number }
+  | {
+      outcome: 'completed'
+      replyText: string
+      providerSessionId?: string
+      sessionKind?: 'named' | 'main'
+      acceptedAtMs?: number
+      /**
+       * Optional post-delivery settlement hook (`RHEA-940 P1-C`).
+       * Called with `true` ONLY after Hub confirms `/complete`; called with `false` on every
+       * non-confirmed exit (revoked, cancelled, secret blocked, Hub rejection, or network failure)
+       * so suppressed local watch entries can be restored instead of being lost on both sides.
+       */
+      onDeliverySettled?: (hubConfirmed: boolean) => void
+    }
   | { outcome: 'failed' | 'timeout' | 'auth_expired'; acceptedAtMs?: number; errorMessage?: RelayFailureReasonCode }
   | { outcome: 'cancelled'; cancellationOutcome: 'remote_interrupted' | 'local_wait_aborted' | 'queued_cancelled' }
 
@@ -445,6 +518,7 @@ export class LocalRelayWorker {
   private readonly seen = new Map<string, number>()
   private readonly activeRouteSlots = new Set<string>()
   private readonly activeControllers = new Set<AbortController>()
+  private readonly activeControllersByRoute = new Map<string, Set<AbortController>>()
   private readonly routeQueues = new Map<string, Promise<void>>()
   private timer?: ReturnType<typeof setTimeout>
   private params?: PostExecutionNodeStatusParams
@@ -460,7 +534,8 @@ export class LocalRelayWorker {
 
   constructor(
     private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
-    private readonly post = postCollabJob
+    private readonly post = postCollabJob,
+    private readonly queryJobState: typeof fetchCollabJobState = fetchCollabJobState
   ) {}
 
   isRunning(): boolean {
@@ -478,7 +553,8 @@ export class LocalRelayWorker {
         old.trustedCertPinSha256 !== params.trustedCertPinSha256)) {
       this.stop()
     } else if (old && (!sameKeys(old.exposedBotKeys, params.exposedBotKeys) ||
-        !sameKeys(old.directDmBotKeys, params.directDmBotKeys))) {
+        !sameKeys(old.directDmBotKeys, params.directDmBotKeys) ||
+        !sameKeys(old.mainSessionDirectDmBotKeys, params.mainSessionDirectDmBotKeys))) {
       this.pauseClaims()
     }
     this.params = params
@@ -486,10 +562,35 @@ export class LocalRelayWorker {
     this.hubId = hubId
     this.accountId = accountId
     this.deviceId = deviceId
-    if (!this.paused || !this.adapters.size || !(params.exposedBotKeys.length || params.directDmBotKeys?.length)) return
+    if (!this.paused || !this.adapters.size || !(params.exposedBotKeys.length || params.directDmBotKeys?.length || params.mainSessionDirectDmBotKeys?.length)) return
     this.paused = false
     if (this.retryAfter > Date.now()) this.schedulePoll(this.retryAfter - Date.now())
     else void this.poll()
+  }
+
+  /** P1-10: Update active main-session keys in place without interrupting unrelated bots. */
+  updateMainSessionKeys(nextMainKeys: readonly string[]): void {
+    if (!this.params) return
+    this.params = {
+      ...this.params,
+      mainSessionDirectDmBotKeys: [...nextMainKeys]
+    }
+  }
+
+  /** P1-10: Abort ONLY in-flight relay jobs targeting `routeKey`, keeping all other bots running. */
+  abortRoute(routeKey: string, reason = 'route_revoked'): number {
+    const clean = routeKey.trim()
+    if (!clean) return 0
+    const controllers = this.activeControllersByRoute.get(clean)
+    if (!controllers || controllers.size === 0) return 0
+    let count = 0
+    for (const controller of [...controllers]) {
+      if (!controller.signal.aborted) {
+        controller.abort(reason)
+        count += 1
+      }
+    }
+    return count
   }
 
   // Notify wakes an outstanding claim. Only bypass the idle timer, never failure backoff.
@@ -525,6 +626,7 @@ export class LocalRelayWorker {
       controller.abort('worker_stopped')
     }
     this.activeControllers.clear()
+    this.activeControllersByRoute.clear()
     this.activeRouteSlots.clear()
   }
 
@@ -551,6 +653,9 @@ export class LocalRelayWorker {
       }
       if (params.directDmBotKeys?.length) {
         claimBody['directDmBotKeys'] = params.directDmBotKeys
+      }
+      if (params.mainSessionDirectDmBotKeys?.length) {
+        claimBody['mainSessionDirectDmBotKeys'] = params.mainSessionDirectDmBotKeys
       }
       let started = performance.now()
       const send = () => this.post(params, 'claim', claimBody, undefined, claim.signal)
@@ -596,12 +701,23 @@ export class LocalRelayWorker {
             this.activeRouteSlots.add(slotKey)
             const controller = new AbortController()
             this.activeControllers.add(controller)
+            let routeSet = this.activeControllersByRoute.get(routeKey)
+            if (!routeSet) {
+              routeSet = new Set()
+              this.activeControllersByRoute.set(routeKey, routeSet)
+            }
+            routeSet.add(controller)
             try {
               await this.executeLease(job, params, hub, account, controller, generation, deviceId)
             } catch {
               controller.abort()
             } finally {
               this.activeControllers.delete(controller)
+              const currentRouteSet = this.activeControllersByRoute.get(routeKey)
+              if (currentRouteSet) {
+                currentRouteSet.delete(controller)
+                if (currentRouteSet.size === 0) this.activeControllersByRoute.delete(routeKey)
+              }
               this.activeRouteSlots.delete(slotKey)
             }
           })
@@ -645,20 +761,55 @@ export class LocalRelayWorker {
         (job.jobKind && !['group_chat_relay', 'friend_collab'].includes(job.jobKind))) return
 
     const isDirectDm = job.jobPurpose === 'direct_dm'
-    const allowedDirectKeys = params.directDmBotKeys ?? []
-    const routeAuthorized = isDirectDm
-      ? allowedDirectKeys.includes(routeKey) || params.exposedBotKeys.includes(routeKey)
-      : params.exposedBotKeys.includes(routeKey)
-    const allowedProviders = isDirectDm
-      ? ['meta-muse', 'grok', 'gemini-web']
-      : ['meta-muse', 'grok', 'gemini-web', 'antigravity', 'hermes', 'hark']
+    const isMainSession = job.sessionKind === 'main'
     const effectiveSessionId = job.providerSessionId ?? job.collabProviderSessionId ?? null
-    if (!execute || !allowedProviders.includes(route.providerId) ||
-        route.accountId !== account || route.hubId !== hub || !routeAuthorized ||
-        job.includesFullHistory !== false || job.isolatedSessionMode !== 'fresh_session' ||
-        !/^njl_[a-f0-9-]+$/.test(job.leaseId) || !/^[a-f0-9]{64}$/.test(job.dedupKey) ||
-        !Number.isFinite(job.leaseExpiresAtMs) || job.leaseExpiresAtMs <= now ||
-        (job.turnIndex === 1 && effectiveSessionId != null)) return
+    if (
+      !execute ||
+      route.accountId !== account ||
+      route.hubId !== hub ||
+      job.includesFullHistory !== false ||
+      !/^njl_[a-f0-9-]+$/.test(job.leaseId) ||
+      !/^[a-f0-9]{64}$/.test(job.dedupKey) ||
+      !Number.isFinite(job.leaseExpiresAtMs) ||
+      job.leaseExpiresAtMs <= now
+    ) {
+      return
+    }
+
+    if (isMainSession) {
+      // P1-3 & P1-9: Main-session leases ONLY recognize `mainSessionDirectDmBotKeys` (never fall back
+      // to `directDmBotKeys` or `exposedBotKeys`), ONLY allow Grok human `direct_dm`, and MUST NOT
+      // carry `providerSessionId` or `continuationOfJobId`.
+      const mainKeys = params.mainSessionDirectDmBotKeys ?? []
+      if (
+        job.jobKind !== 'group_chat_relay' ||
+        !isDirectDm ||
+        Boolean(job.continuationOfJobId) ||
+        route.providerId !== 'grok' ||
+        job.isolatedSessionMode !== 'authorized_main_session' ||
+        !mainKeys.includes(routeKey) ||
+        (effectiveSessionId != null && String(effectiveSessionId).trim() !== '')
+      ) {
+        return
+      }
+    } else {
+      // Named isolated-session path: Grok is strictly excluded (no upstream fresh-session support).
+      const allowedDirectKeys = params.directDmBotKeys ?? []
+      const routeAuthorized = isDirectDm
+        ? allowedDirectKeys.includes(routeKey) || params.exposedBotKeys.includes(routeKey)
+        : params.exposedBotKeys.includes(routeKey)
+      const allowedProviders = isDirectDm
+        ? ['meta-muse', 'gemini-web']
+        : ['meta-muse', 'gemini-web', 'antigravity', 'hermes', 'hark']
+      if (
+        !allowedProviders.includes(route.providerId) ||
+        !routeAuthorized ||
+        job.isolatedSessionMode !== 'fresh_session' ||
+        (job.turnIndex === 1 && effectiveSessionId != null)
+      ) {
+        return
+      }
+    }
 
     if ((this.seen.get(job.dedupKey) ?? 0) > now) return
     return execute
@@ -829,7 +980,7 @@ export class LocalRelayWorker {
           if (res['revoked'] || res['cancelRequested']) {
             revoked = Boolean(res['revoked'])
             cancelled = !res['revoked']
-            controller.abort()
+            controller.abort(revoked ? 'revoked' : 'user_cancelled')
           }
         } catch (error: unknown) {
           if (controller.signal.aborted) return
@@ -837,7 +988,7 @@ export class LocalRelayWorker {
             error instanceof DesktopHubTransportError &&
             (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 409)
           if (isTerminalRejection) {
-            controller.abort()
+            controller.abort('heartbeat_rejected')
             return
           }
           // Only count authoritative lease-renewal heartbeats toward the consecutive failure
@@ -845,7 +996,7 @@ export class LocalRelayWorker {
           if (isLeaseRenewal) {
             consecutiveRenewalFailures += 1
             if (consecutiveRenewalFailures >= MAX_CONSECUTIVE_HEARTBEAT_FAILURES) {
-              controller.abort()
+              controller.abort('heartbeat_failed')
             }
           }
         }
@@ -891,48 +1042,167 @@ export class LocalRelayWorker {
       }
     }
 
-    await pending
-    if (revoked || !isSamePinnedTarget()) return
-    if (timedOut) {
-      await postWithTokenRefresh('complete', {
-        outcome: 'timeout',
-        ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
-      })
-      return
-    }
-    if (controller.signal.aborted && !cancelled) return
-    if (cancelled && result.outcome !== 'cancelled') {
-      result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
-    }
-    if (result.outcome === 'completed' && (containsLocalSecret(result.replyText) || containsLocalSecret(result.providerSessionId))) {
-      result = { outcome: 'failed', errorMessage: 'RELAY_SECRET_BLOCKED' }
-    }
-    const finalAcceptedAtMs =
-      (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
-        ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
-        : latchedAcceptedAtMs
-    const whitelistedErrorMessage =
-      result.outcome === 'failed' || result.outcome === 'auth_expired' || result.outcome === 'timeout'
-        ? sanitizeRelayFailureReason(result.errorMessage)
-        : undefined
-    const safeErrorMessage =
-      whitelistedErrorMessage && !containsLocalSecret(whitelistedErrorMessage)
-        ? whitelistedErrorMessage
-        : undefined
-    const body = result.outcome === 'completed'
-      ? {
-          outcome: result.outcome,
-          replyText: result.replyText,
-          providerSessionId: result.providerSessionId,
-          ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+    let hubDeliveryConfirmed = false
+    const settleDelivery = result.outcome === 'completed' ? result.onDeliverySettled : undefined
+    try {
+      await pending
+      if (revoked || !isSamePinnedTarget()) return
+      const routeKey = formatBotRouteKey(job.targetRoute)
+      if (
+        job.sessionKind === 'main' &&
+        !(this.params?.mainSessionDirectDmBotKeys?.includes(routeKey))
+      ) {
+        return
+      }
+      if (timedOut) {
+        await postWithTokenRefresh('complete', {
+          outcome: 'timeout',
+          ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
+        })
+        return
+      }
+      if (controller.signal.aborted && !cancelled) return
+      if (cancelled && result.outcome !== 'cancelled') {
+        result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+      }
+      if (
+        result.outcome === 'completed' &&
+        (containsLocalSecret(result.replyText) ||
+          (result.providerSessionId ? containsLocalSecret(result.providerSessionId) : false))
+      ) {
+        result = { outcome: 'failed', errorMessage: 'RELAY_SECRET_BLOCKED' }
+      }
+      const finalAcceptedAtMs =
+        (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
+          ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
+          : latchedAcceptedAtMs
+      const whitelistedErrorMessage =
+        result.outcome === 'failed' || result.outcome === 'auth_expired' || result.outcome === 'timeout'
+          ? sanitizeRelayFailureReason(result.errorMessage)
+          : undefined
+      const safeErrorMessage =
+        whitelistedErrorMessage && !containsLocalSecret(whitelistedErrorMessage)
+          ? whitelistedErrorMessage
+          : undefined
+      const isMainCompletion = job.sessionKind === 'main' || (result.outcome === 'completed' && result.sessionKind === 'main')
+      const body = result.outcome === 'completed'
+        ? isMainCompletion
+          ? {
+              outcome: result.outcome,
+              replyText: result.replyText,
+              sessionKind: 'main',
+              ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+            }
+          : {
+              outcome: result.outcome,
+              replyText: result.replyText,
+              providerSessionId: result.providerSessionId,
+              ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+            }
+        : result.outcome === 'cancelled'
+          ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
+          : {
+              outcome: result.outcome,
+              ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {}),
+              ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {})
+            }
+
+      // P1-C (`RHEA-940`) & RHEA-941 P2 #2 / P2 #5:
+      // - Bounded retry on transient /complete transport errors (never retry terminal 400/401/403/404/409).
+      // - P2 #5: Re-check revocation & main-session authorization BEFORE every retry attempt so a
+      //   local revocation during backoff aborts upload immediately.
+      // - P2 #2: On retry (`attempt > 1`) hitting `409 RUN_ALREADY_TERMINAL`, query the Hub job
+      //   state to verify whether the earlier attempt actually committed (`state === 'completed'`)
+      //   before deciding `hubDeliveryConfirmed` (avoids false local restore / double bubble).
+      const isRouteStillAuthorized = (): boolean => {
+        if (revoked || !isSamePinnedTarget()) return false
+        if (
+          controller.signal.aborted &&
+          (controller.signal.reason === 'revoked' ||
+            controller.signal.reason === 'main_session_revoked' ||
+            controller.signal.reason === 'route_revoked')
+        ) {
+          return false
         }
-      : result.outcome === 'cancelled'
-        ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
-        : {
-            outcome: result.outcome,
-            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {}),
-            ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {})
+        if (
+          job.sessionKind === 'main' &&
+          !(this.params?.mainSessionDirectDmBotKeys?.includes(routeKey))
+        ) {
+          return false
+        }
+        return true
+      }
+
+      const maxCompleteAttempts = result.outcome === 'completed' ? 3 : 1
+      let lastCompleteError: unknown
+      for (let attempt = 1; attempt <= maxCompleteAttempts; attempt += 1) {
+        if (!isRouteStillAuthorized()) {
+          lastCompleteError = undefined
+          break
+        }
+        try {
+          await postWithTokenRefresh('complete', body)
+          if (result.outcome === 'completed') {
+            hubDeliveryConfirmed = true
           }
-    await postWithTokenRefresh('complete', body)
+          lastCompleteError = undefined
+          break
+        } catch (error: unknown) {
+          lastCompleteError = error
+          const isAlreadyTerminal409 =
+            result.outcome === 'completed' &&
+            attempt > 1 &&
+            error instanceof DesktopHubTransportError &&
+            error.statusCode === 409 &&
+            error.serverCode === 'RUN_ALREADY_TERMINAL'
+          if (isAlreadyTerminal409 && job.conversationId && job.jobId) {
+            try {
+              const serverState = await this.queryJobState(
+                buildLeaseParams(activeAccessToken),
+                job.conversationId,
+                job.jobId
+              )
+              if (serverState === 'completed') {
+                hubDeliveryConfirmed = true
+                lastCompleteError = undefined
+              }
+            } catch {
+              /* conservative: if lookup fails, leave hubDeliveryConfirmed = false */
+            }
+            break
+          }
+          const isTerminal =
+            error instanceof DesktopHubTransportError &&
+            (error.statusCode === 400 ||
+              error.statusCode === 401 ||
+              error.statusCode === 403 ||
+              error.statusCode === 404 ||
+              error.statusCode === 409)
+          if (isTerminal || attempt >= maxCompleteAttempts || !isRouteStillAuthorized()) {
+            break
+          }
+          await new Promise<void>((resolve) => {
+            const delayTimer = setTimeout(resolve, attempt * 250)
+            delayTimer.unref?.()
+          })
+          // P2 #5: Re-check after backoff sleep before issuing the next retry!
+          if (!isRouteStillAuthorized()) {
+            lastCompleteError = undefined
+            break
+          }
+        }
+      }
+      if (lastCompleteError !== undefined) {
+        throw lastCompleteError
+      }
+    } finally {
+      if (settleDelivery) {
+        try {
+          settleDelivery(hubDeliveryConfirmed)
+        } catch {
+          /* isolate settlement callback error */
+        }
+      }
+    }
   }
 }

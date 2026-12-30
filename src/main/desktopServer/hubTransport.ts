@@ -53,12 +53,15 @@ export interface SecureHubRequestOptions {
 export class DesktopHubTransportError extends Error {
   readonly code: string
   readonly statusCode?: number
+  /** Preserved authoritative server error code (e.g. `RUN_ALREADY_TERMINAL`, `LEASE_EXPIRED`, `RHEA-941 P2 #2`). */
+  readonly serverCode?: string
 
-  constructor(code: string, message: string, statusCode?: number) {
+  constructor(code: string, message: string, statusCode?: number, serverCode?: string) {
     super(message)
     this.name = 'DesktopHubTransportError'
     this.code = code
     this.statusCode = statusCode
+    this.serverCode = serverCode
   }
 }
 
@@ -547,6 +550,7 @@ export interface PostExecutionNodeStatusParams {
   readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
   readonly directDmBotKeys?: readonly string[]
+  readonly mainSessionDirectDmBotKeys?: readonly string[]
   readonly offlineReason?: string
   readonly timeoutMs?: number
   readonly now?: () => number
@@ -586,6 +590,9 @@ export async function postExecutionNodeStatus(
         catalogBotKeys: params.catalogBotKeys ?? params.exposedBotKeys,
         exposedBotKeys: [...params.exposedBotKeys],
         ...(params.directDmBotKeys ? { directDmBotKeys: [...params.directDmBotKeys] } : {}),
+        ...(params.mainSessionDirectDmBotKeys
+          ? { mainSessionDirectDmBotKeys: [...params.mainSessionDirectDmBotKeys] }
+          : {}),
         ...(params.offlineReason ? { offlineReason: params.offlineReason } : {})
       },
       timeoutMs: params.timeoutMs
@@ -664,7 +671,50 @@ export async function postCollabJob(
     timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS + waitMs
   })
   if (response.statusCode !== 200 || response.body.ok !== true) {
-    throw new DesktopHubTransportError('relay_rejected', 'Relay request rejected', response.statusCode)
+    const serverCode =
+      typeof response.body.code === 'string' && response.body.code.trim()
+        ? response.body.code.trim()
+        : undefined
+    throw new DesktopHubTransportError(
+      'relay_rejected',
+      'Relay request rejected',
+      response.statusCode,
+      serverCode
+    )
   }
   return response.body
+}
+
+/**
+ * Queries a conversation's relay job state on Hub (`RHEA-941 P2 #2`) when a `/complete` retry
+ * receives `409 RUN_ALREADY_TERMINAL`, so the worker can distinguish an already-committed reply
+ * (`state === 'completed'`) from an expired/cancelled/failed lease before settling local display.
+ */
+export async function fetchCollabJobState(
+  params: PostExecutionNodeStatusParams,
+  conversationId: string,
+  jobId: string,
+  signal?: AbortSignal
+): Promise<string | undefined> {
+  const response = await sendSecureHubJsonRequest({
+    endpointUrl: params.endpointUrl,
+    kind: params.kind,
+    allowIsolatedLoopback: params.allowIsolatedLoopback,
+    legacyLanOptInConfirmed: params.legacyLanOptInConfirmed,
+    trustedCertPinSha256: params.trustedCertPinSha256,
+    path: '/api/hub/v1/conversations/' + encodeURIComponent(conversationId) + '/relay-jobs',
+    method: 'GET',
+    headers: {
+      Authorization: 'Bearer ' + params.accessToken
+    },
+    signal,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
+  })
+  if (response.statusCode !== 200 || !Array.isArray(response.body.jobs)) {
+    return undefined
+  }
+  const match = (response.body.jobs as Array<Record<string, unknown>>).find(
+    (j) => typeof j['jobId'] === 'string' && j['jobId'] === jobId
+  )
+  return typeof match?.['state'] === 'string' ? match['state'] : undefined
 }

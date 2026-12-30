@@ -170,16 +170,16 @@ it('reports explicit outcome=timeout with acceptedAtMs when job times out (P0-3)
     includesFullHistory: false,
     isolatedSessionMode: 'fresh_session',
     jobPurpose: 'direct_dm',
-    targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'bot', providerId: 'grok' },
+    targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'bot', providerId: 'gemini-web' },
     leaseExpiresAtMs: Date.now() + 60_000,
     timeoutMs: 1_500,
     turnIndex: 2,
-    providerSessionId: 'grok_iso_1'
+    providerSessionId: 'gw_iso_1'
   }
   const dmParams: PostExecutionNodeStatusParams = {
     ...params,
     exposedBotKeys: [],
-    directDmBotKeys: ['hub::grok::acct::bot']
+    directDmBotKeys: ['hub::gemini-web::acct::bot']
   }
   let claimed = false
   const post = vi.fn<typeof postCollabJob>(async (_, action) => {
@@ -193,7 +193,7 @@ it('reports explicit outcome=timeout with acceptedAtMs when job times out (P0-3)
   const worker = new LocalRelayWorker(
     new Map([
       [
-        'grok',
+        'gemini-web',
         async (_job, signal, report) => {
           await report({ phase: 'accepted_by_platform', acceptedAtMs: 123456789 })
           return await new Promise((resolve) => {
@@ -220,7 +220,7 @@ it('executes distinct bots concurrently and supports instant wakeNow() without 2
   const dmParams: PostExecutionNodeStatusParams = {
     ...params,
     exposedBotKeys: [],
-    directDmBotKeys: ['hub::grok::acct::b1', 'hub::meta-muse::acct::b2']
+    directDmBotKeys: ['hub::gemini-web::acct::b1', 'hub::meta-muse::acct::b2']
   }
   let claimCall = 0
   const post = vi.fn<typeof postCollabJob>(async (_, action) => {
@@ -236,7 +236,7 @@ it('executes distinct bots concurrently and supports instant wakeNow() without 2
               includesFullHistory: false,
               isolatedSessionMode: 'fresh_session',
               jobPurpose: 'direct_dm',
-              targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'b1', providerId: 'grok' },
+              targetRoute: { hubId: 'hub', accountId: 'acct', botId: 'b1', providerId: 'gemini-web' },
               leaseExpiresAtMs: Date.now() + 30_000,
               timeoutMs: 20_000,
               turnIndex: 1,
@@ -273,7 +273,7 @@ it('executes distinct bots concurrently and supports instant wakeNow() without 2
     return { outcome: 'completed', replyText: `done ${job.leaseId}`, providerSessionId: `s_${job.leaseId}` }
   }
 
-  const worker = new LocalRelayWorker(new Map([['grok', runBot], ['meta-muse', runBot]]), post)
+  const worker = new LocalRelayWorker(new Map([['gemini-web', runBot], ['meta-muse', runBot]]), post)
   worker.start(dmParams, 'hub', 'acct')
   await vi.advanceTimersByTimeAsync(10)
   // Trigger same-machine instant wake well before 2000ms timer!

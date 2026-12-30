@@ -11,16 +11,21 @@ vi.mock('electron', async () => {
 })
 
 vi.mock('@main/grok/grokRpc', () => ({
-  runGrokRpc: vi.fn(async (req: { op: string; method?: string; text?: string }) => {
+  runGrokRpc: vi.fn(async (req: { op: string }) => {
     if (req.op === 'listAgents') {
       return { ok: true, data: { agents: [{ agentId: 'agent-research', name: 'Research Bot' }, { agentId: 'agent-private', name: 'Private Bot' }] } }
     }
-    if (req.method === 'StartFreshGrokBotConversation') return { ok: true, data: { sessionId: 'sess_e2e' } }
-    if (req.op === 'sendUserMessage') return { ok: true }
-    if (req.op === 'watchUntilReply') return { ok: true, data: { messages: [{ text: `reply:${req.text ?? 'ok'}` }] } }
     return { ok: true, data: {} }
   })
 }))
+
+vi.mock('@main/mcp/dispatchGrok', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@main/mcp/dispatchGrok')>()
+  return {
+    ...actual,
+    runDelegatedGrokTask: vi.fn(async (_target: unknown, task: string) => `reply:${task || 'ok'}`)
+  }
+})
 
 vi.mock('@main/grok/grokSandAuth', () => ({
   listGrokAccountIds: () => ['acc-1'],

@@ -15,6 +15,12 @@ import { inferMediaMime } from '../mediaMime'
 import { GrokConnectClient, GrokConnectError } from './connectClient'
 import { getOrCreateGrokMachineId } from './grokMachineId'
 import {
+  getGrokMainSessionCoordinator,
+  inspectGrokSendRefusal,
+  type GrokMainSessionCoordinator,
+  type GrokTurnLockLease
+} from './grokMainSessionCoordinator'
+import {
   activeGrokCredentialSignal,
   forceRefreshSandAccessToken,
   getValidGrokCredential,
@@ -133,6 +139,15 @@ export async function watchUntilReply(
     suppressBroadcast?: boolean
     /** Optional delta callback for isolated relay progress previews. */
     onDelta?: (update: { messageId: string; text: string; done: boolean }) => void
+    /** Optional callback reporting exact entry/request identifiers for main-process suppression (`P1-13` & `P2 #3`). */
+    onEntryObserved?: (info: {
+      readonly role: 'user' | 'assistant'
+      readonly entryId: string
+      readonly requestId?: string
+      readonly echoEntryId?: string
+      readonly isStreaming?: boolean
+      readonly isFollowingUserTurn?: boolean
+    }) => void
   }
 ): Promise<Partial<GrokReplyBubble> & {
   text: string
@@ -240,6 +255,12 @@ export async function watchUntilReply(
         } else if (!advanceCursor && parsed.entryId === anchor.entryId) {
           anchorOrder = order
         }
+        args.onEntryObserved?.({
+          role: 'user',
+          entryId: parsed.entryId,
+          ...(parsed.requestId ? { requestId: parsed.requestId } : {}),
+          echoEntryId: parsed.entryId
+        })
       }
     }
     for (const { entry, order } of hydrated) {
@@ -265,7 +286,15 @@ export async function watchUntilReply(
       echoEntryId ??= history?.echoId
       anchor = history?.entries[0]
       const following = history?.entries.slice(1).find((entry) => entry.role === 'user')
-      if (following) nextPrompt = { entry: following }
+      if (following) {
+        nextPrompt = { entry: following }
+        args.onEntryObserved?.({
+          role: 'user',
+          entryId: following.entryId,
+          ...(following.requestId ? { requestId: following.requestId } : {}),
+          isFollowingUserTurn: true
+        })
+      }
     }
     if (sentId && !anchor) return false
     if (anchor) {
@@ -273,7 +302,15 @@ export async function watchUntilReply(
         const { entry, order } = candidate
         if (entry.role !== 'user' || isAnchor(entry) || !followsGrokEntry(entry, anchor, order, anchorOrder)) continue
         if (!nextPrompt || nextPrompt.entry.entryId === entry.entryId ||
-            followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) nextPrompt = candidate
+            followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) {
+          nextPrompt = candidate
+          args.onEntryObserved?.({
+            role: 'user',
+            entryId: entry.entryId,
+            ...(entry.requestId ? { requestId: entry.requestId } : {}),
+            isFollowingUserTurn: true
+          })
+        }
       }
     }
 
@@ -302,6 +339,13 @@ export async function watchUntilReply(
       }
       bubbles.set(messageId, { entry, bubble })
       receivedReply = true
+      args.onEntryObserved?.({
+        role: 'assistant',
+        entryId: entry.entryId,
+        ...(entry.requestId ? { requestId: entry.requestId } : {}),
+        ...(echoEntryId ? { echoEntryId } : {}),
+        isStreaming: entry.isStreaming
+      })
       args.onDelta?.({ messageId, text: bubble.text, done: !entry.isStreaming })
       if (!suppressBroadcast && (isRoomTurn || !streamsInBackground)) broadcastGrokEvent({
         type: 'stream', accountId, conversationId: args.conversationId, agentId,
@@ -713,6 +757,7 @@ async function runGrokRpcOnce(
         const ids = agents
           .map((a) => String(a['id'] ?? a['agent_id'] ?? a['agentId'] ?? ''))
           .filter(Boolean)
+        getGrokMainSessionCoordinator().recordAuthoritativeAgents(request.accountId, ids)
         if (ids.length > 0) {
           ensureGrokAccountWatch({
             accountId: request.accountId,
@@ -794,26 +839,14 @@ async function runGrokRpcOnce(
         }, signal)
         assertCurrent()
 
-        // Inspect 0.79.3 `SendGrokBotUserMessageResponse` refusal / delivery!
-        const delivery = data['delivery']
-        const refusal = data['refusal'] as
-          | { failure_code?: string; failureCode?: string; message?: string }
-          | undefined
-        const isRefused =
-          delivery === 3 ||
-          delivery === 'GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED' ||
-          Boolean(refusal?.message || refusal?.failure_code || refusal?.failureCode)
-        if (isRefused) {
-          const msg =
-            refusal?.message ||
-            refusal?.failure_code ||
-            refusal?.failureCode ||
-            'Message refused by Grok Bot server'
+        // Inspect 0.79.3 `SendGrokBotUserMessageResponse` refusal / delivery via shared checker (P1-12)!
+        const refusalCheck = inspectGrokSendRefusal(data)
+        if (refusalCheck.refused) {
           return {
             ok: false,
             status: 422,
-            code: refusal?.failure_code ?? refusal?.failureCode ?? 'message_refused',
-            message: msg
+            code: refusalCheck.code,
+            message: refusalCheck.message
           }
         }
         return { ok: true, data }
@@ -885,6 +918,13 @@ async function runGrokRpcOnce(
           }
           if (item.role !== 'user' && item.role !== 'assistant') continue
           const media = resolvedMediaByIndex.get(i)
+          const relayedViaHub =
+            sessionId === '' &&
+            getGrokMainSessionCoordinator().isDeliveredRelayTranscriptEntry(
+              request.accountId,
+              request.agentId,
+              item
+            )
           hydrated.push({
             id: item.role === 'assistant' ? `grok_${item.entryId}` : item.entryId,
             clientNonce: item.clientNonce,
@@ -897,7 +937,8 @@ async function runGrokRpcOnce(
             widgets: item.widgets,
             richWidgets: item.richWidgets,
             media,
-            tools: item.role === 'assistant' && pendingTools.length ? pendingTools : undefined
+            tools: item.role === 'assistant' && pendingTools.length ? pendingTools : undefined,
+            ...(relayedViaHub ? { relayedViaHub: true } : {})
           })
           if (item.role === 'assistant') pendingTools = []
         }
@@ -1141,14 +1182,146 @@ async function runGrokRpcOnce(
   }
 }
 
-/** Dispatch a typed Grok RPC; on 401 refresh sand token once and retry. */
-export async function runGrokRpc(request: Exclude<GrokRequest, { op: 'cancelRequest' }>, signal?: AbortSignal): Promise<GrokRpcResponse> {
+export interface RunGrokRpcOptions {
+  /** Renderer/IPC owner identifier used to release main-session locks on refresh/destroy (`P1-11`). */
+  readonly lockOwnerId?: string
+  readonly coordinator?: GrokMainSessionCoordinator
+  readonly waitTimeoutMs?: number
+  readonly lockTtlMs?: number
+  /** Optional lease renewal cadence during long main-session watch/send turns (`RHEA-940 P1-A`). */
+  readonly lockRenewIntervalMs?: number
+}
+
+/** Dispatch a typed Grok RPC; on 401 refresh sand token once and retry.
+ * Main-session (`sessionId === ''`) send/watch mutex acquisition happens OUTSIDE `runGrokRpcOnce`
+ * so a 401 token-refresh retry never deadlocks or re-acquires (`RHEA-919 P1-11`).
+ */
+export async function runGrokRpc(
+  request: Exclude<GrokRequest, { op: 'cancelRequest' }>,
+  signal?: AbortSignal,
+  options?: RunGrokRpcOptions
+): Promise<GrokRpcResponse> {
   const context: { revision: number; accessToken?: string } = { revision: grokCredentialRevision(request.accountId) }
   const credentialSignal = activeGrokCredentialSignal(request.accountId)
   const scopedSignal = signal ? AbortSignal.any([signal, credentialSignal]) : credentialSignal
-  const first = await runGrokRpcOnce(request, context, scopedSignal)
-  if (first.ok || first.status !== 401 || scopedSignal.aborted || !context.accessToken) return first
-  const refreshed = await forceRefreshSandAccessToken(request.accountId, undefined, context.accessToken, context.revision).catch(() => undefined)
-  if (!refreshed || scopedSignal.aborted || context.revision !== grokCredentialRevision(request.accountId)) return first
-  return runGrokRpcOnce(request, context, scopedSignal)
+
+  const coordinator = options?.coordinator ?? getGrokMainSessionCoordinator()
+
+  // P1-B (`RHEA-940`): Unified main-process guard for main-session `InterruptGrokBotAgentRun`.
+  // Local "Stop" MUST hold the main-session turn lock for `(accountId, agentId, '')`;
+  // otherwise a queued/idle renderer click could kill an in-flight Web relay or Official App turn.
+  if (request.op === 'call' && request.method === 'InterruptGrokBotAgentRun') {
+    const params = asObj(request.params) ?? {}
+    const interruptSessionId = String(params['session_id'] ?? params['sessionId'] ?? '').trim()
+    const interruptAgentId = String(params['agent_id'] ?? params['agentId'] ?? '').trim()
+    if (interruptSessionId === '' && interruptAgentId) {
+      const holderOk =
+        Boolean(options?.lockOwnerId) &&
+        coordinator.isTurnMutexHeldBy(request.accountId, interruptAgentId, options!.lockOwnerId!)
+      if (!holderOk) {
+        return {
+          ok: false,
+          status: 409,
+          code: 'grok_interrupt_not_lock_holder',
+          message: 'Cannot interrupt Grok main-session turn without holding the active turn lock'
+        }
+      }
+    }
+  }
+
+  const isMainSessionSend =
+    request.op === 'sendUserMessage' && (request.sessionId ?? '') === '' && Boolean(request.agentId?.trim())
+  const isMainSessionWatch =
+    request.op === 'watchUntilReply' && (request.sessionId ?? '') === '' && Boolean(request.agentId?.trim())
+  const lockTtlMs = options?.lockTtlMs ?? 120_000
+
+  let heldLease: GrokTurnLockLease | undefined
+  let handoffToWatch = false
+
+  if (isMainSessionSend && request.op === 'sendUserMessage') {
+    const ownerId = options?.lockOwnerId ?? `local-send:${request.messageId}`
+    const acquired = await coordinator.acquireTurnMutex(request.accountId, request.agentId, {
+      owner: 'local',
+      ownerId,
+      messageId: request.messageId,
+      ttlMs: lockTtlMs,
+      waitTimeoutMs: options?.waitTimeoutMs ?? 15_000,
+      signal: scopedSignal
+    })
+    if (!acquired.ok) {
+      return {
+        ok: false,
+        status: acquired.reason === 'busy' ? 409 : 0,
+        code: acquired.reason === 'busy' ? 'grok_main_session_busy' : 'aborted',
+        message:
+          acquired.reason === 'busy'
+            ? '该 Grok Bot 主会话正在处理另一条消息，请稍后再试'
+            : 'Grok request aborted while waiting for main-session turn lock'
+      }
+    }
+    heldLease = acquired.lease
+    handoffToWatch = Boolean(options?.lockOwnerId)
+  } else if (isMainSessionWatch && request.op === 'watchUntilReply' && request.afterMessageId && options?.lockOwnerId) {
+    heldLease = coordinator.adoptLocalTurnMutex(
+      request.accountId,
+      request.agentId,
+      options.lockOwnerId,
+      request.afterMessageId,
+      lockTtlMs
+    )
+  }
+
+  // P1-A (`RHEA-940`): Renew the main-session turn lock periodically while `sendUserMessage`
+  // or a long (>120s, up to 600s) local `watchUntilReply` is still active; always stop the
+  // timer on completion, error, abort, renderer destroy, or credential rotation.
+  let renewTimer: ReturnType<typeof setInterval> | undefined
+  const stopRenewal = (): void => {
+    if (renewTimer !== undefined) {
+      clearInterval(renewTimer)
+      renewTimer = undefined
+    }
+  }
+  if (heldLease && !scopedSignal.aborted) {
+    const renewIntervalMs = Math.max(
+      100,
+      options?.lockRenewIntervalMs ?? Math.floor(lockTtlMs / 3)
+    )
+    const activeLease = heldLease
+    renewTimer = setInterval(() => {
+      if (scopedSignal.aborted) {
+        stopRenewal()
+        return
+      }
+      activeLease.refreshTtl(lockTtlMs)
+    }, renewIntervalMs)
+    renewTimer.unref?.()
+    scopedSignal.addEventListener('abort', stopRenewal, { once: true })
+  }
+
+  try {
+    const first = await runGrokRpcOnce(request, context, scopedSignal)
+    let finalRes = first
+    if (!first.ok && first.status === 401 && !scopedSignal.aborted && context.accessToken) {
+      const refreshed = await forceRefreshSandAccessToken(
+        request.accountId,
+        undefined,
+        context.accessToken,
+        context.revision
+      ).catch(() => undefined)
+      if (refreshed && !scopedSignal.aborted && context.revision === grokCredentialRevision(request.accountId)) {
+        finalRes = await runGrokRpcOnce(request, context, scopedSignal)
+      }
+    }
+    // Keep the lock handed off to the paired renderer `watchUntilReply` ONLY if `sendUserMessage`
+    // actually succeeded; on refusal/error/abort or non-paired call, release immediately.
+    if (isMainSessionSend && finalRes.ok && handoffToWatch && !scopedSignal.aborted) {
+      heldLease?.refreshTtl(lockTtlMs)
+      heldLease = undefined
+    }
+    return finalRes
+  } finally {
+    stopRenewal()
+    scopedSignal.removeEventListener('abort', stopRenewal)
+    heldLease?.release()
+  }
 }

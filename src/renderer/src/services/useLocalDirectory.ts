@@ -70,12 +70,17 @@ export function useLocalDirectory() {
   const conversationPrefsVersion = useHubConversationPrefsVersion()
   const groupsRead = useHubConnectionStore(s => s.botGroupsReadFor !== null && s.botGroupsReadFor === s.getActiveScopeKey())
 
-  // The socket can stay up while the server is marked offline because one read failed.
+  // The socket can stay up while the server is marked offline because one read failed, or while
+  // the post-reconnect fresh-directory barrier (`directoryRefreshPendingFor`) is still pending.
   const needsRead = useHubConnectionStore(s => {
     const profile = s.getActiveProfile()
-    return s.wsStatus === 'connected' && (profile?.connectionState === 'offline' ||
-      (crossDeviceSyncEnabled && s.botGroupsReadFor !== s.getActiveScopeKey() &&
-        Boolean(profile?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY))))
+    const activeScopeKey = s.getActiveScopeKey()
+    return s.wsStatus === 'connected' && (
+      profile?.connectionState === 'offline' ||
+      (s.directoryRefreshPendingFor !== null && s.directoryRefreshPendingFor === activeScopeKey) ||
+      (crossDeviceSyncEnabled && s.botGroupsReadFor !== activeScopeKey &&
+        Boolean(profile?.capabilities?.includes(BOT_GROUP_SYNC_CAPABILITY)))
+    )
   })
 
   // Syncing waits for a successful read. Connecting starts one, but if it fails or is overtaken by
@@ -99,10 +104,15 @@ export function useLocalDirectory() {
 
   // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
   // a placeholder and every local Bot would look unpublished.
+  // RHEA-941 P1-E: Also wait for a fresh authoritative directory read after WS reconnect so
+  // reconciliation never consumes a stale pre-disconnect snapshot.
   const directoryLoaded = Boolean(scope?.policy || scope?.lastSyncedAtMs)
+  const directoryRefreshPending = useHubConnectionStore(
+    s => s.directoryRefreshPendingFor !== null && s.directoryRefreshPendingFor === s.getActiveScopeKey()
+  )
 
   useEffect(() => {
-    if (!connected || !scope || !directoryLoaded || !session?.deviceId || !window.botark?.executionNode) return
+    if (!connected || !scope || !directoryLoaded || directoryRefreshPending || !session?.deviceId || !window.botark?.executionNode) return
     const scopeKey = `${scope.hubId}::${scope.accountId}`
     const reconcile = async () => {
       const hub = useHubConnectionStore.getState()
@@ -160,7 +170,7 @@ export function useLocalDirectory() {
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [botsSignature, groupsSignature, policySignature, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
+  }, [botsSignature, groupsSignature, policySignature, directoryLoaded, directoryRefreshPending, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
 
   // Bot pins. Also repeated, since a write that failed leaves nothing that would start another pass.
   const chatPins = JSON.stringify(scope?.previews.filter(p => p.kind === 'dm').map(p => [p.conversationId, p.pinned]))

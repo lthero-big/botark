@@ -12,6 +12,8 @@ import { LocalExecutionNodeManager, LocalRelayWorker } from '../../src/main/desk
 import { DesktopServerProfileStore } from '../../src/main/desktopServer/serverProfileStore'
 import { DesktopHubTransportError, postCollabJob } from '../../src/main/desktopServer/hubTransport'
 import { RelaySessionStore } from '../../src/main/desktopServer/relaySessionStore'
+import { RelayMainSessionGrantStore } from '../../src/main/desktopServer/relayMainSessionGrantStore'
+import { GrokMainSessionCoordinator } from '../../src/main/grok/grokMainSessionCoordinator'
 import { grokRelay } from '../../src/main/desktopServer/grokRelay'
 import { museRelay } from '../../src/main/desktopServer/museRelay'
 import { geminiRelay } from '../../src/main/desktopServer/geminiRelay'
@@ -47,6 +49,8 @@ const nodeId = 'mac-wire-ci'
 const providers = ['grok', 'meta-muse', 'gemini-web']
 const interruptions = []
 const sends = []
+const grokMainSends = []
+const grokStartFreshCalls = []
 const histories = new Map([['desktop-primary', ['private history sentinel']]])
 function submit(session = 'desktop-primary', text) {
   const history = histories.get(session) ?? []
@@ -64,27 +68,45 @@ async function answer(session, signal) {
   return { text: reply, messages: [{ text: reply }] }
 }
 
-function adapters(store) {
+function adapters(store, grantStore, coordinator) {
   const request = async (action) => {
     if (action === 'session.start') return { session_id: 'iso-meta-muse' }
-    if (action === 'StartFreshGrokBotConversation') return { sessionId: 'iso-grok' }
+    if (action === 'StartFreshGrokBotConversation') {
+      grokStartFreshCalls.push(action)
+      return { sessionId: 'iso-grok' }
+    }
     interruptions.push(action)
     return { interrupted: true }
   }
   return new Map([
     [
       'grok',
-      grokRelay(store, store, {
-        getClient: async () => ({
+      grokRelay(store, grantStore, {
+        coordinator,
+        getClient: async (accountId) => ({
           unary: request,
-          sendUserMessage: async ({ sessionId, text }) => {
-            submit(sessionId, text)
-            return { ok: true }
+          sendUserMessage: async ({ agentId, sessionId, messageId, text }) => {
+            grokMainSends.push({
+              provider: 'grok',
+              account: accountId,
+              agentId,
+              sessionId: sessionId ?? '',
+              messageId,
+              text,
+            })
+            return { ok: true, accepted: true, entryId: 'echo_' + messageId }
           },
+          getSendStatus: async () => ({ status: 'STATUS_ACCEPTED' }),
+          listTranscriptEntries: async () => ({ currentUpdatedSeq: '0', entries: [] }),
         }),
         watchReply: async (_, p) => {
+          p.onEntryObserved?.({
+            entryId: 'assist_0_' + grokMainSends.length,
+            role: 'assistant',
+            requestId: p.requestId,
+          })
           p.onDelta({ text: preview, done: false })
-          return answer(p.sessionId, p.signal)
+          return { text: reply, messages: [{ text: reply }] }
         },
       }),
     ],
@@ -292,12 +314,16 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     }))
     const keys = bots.map((b) => [hubId, b.providerId, accountId, b.botId].join('::'))
     const sessions = new RelaySessionStore({ userDataDir: dir })
+    const grantStore = new RelayMainSessionGrantStore({ userDataDir: dir })
+    const grokCoordinator = new GrokMainSessionCoordinator({ userDataDir: dir })
     sessions.setBindings(
       keys
         .slice(0, 3)
         .map((routeKey) => ({ routeKey, localAccountId: 'local-synth', selectedAgentId: 'agent_synth_42' })),
     )
-    const { worker, leases, beats, finals, failures } = trackedWorker(adapters(sessions))
+    const { worker, leases, beats, finals, failures } = trackedWorker(
+      adapters(sessions, grantStore, grokCoordinator),
+    )
     manager = new LocalExecutionNodeManager({ store, relay: worker, platform: 'mac', nodeId })
     const config = {
       hubId,
@@ -305,6 +331,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       nodeId,
       catalogBotKeys: keys,
       directDmBotKeys: keys.slice(0, 3),
+      mainSessionDirectDmBotKeys: [],
       exposedBotKeys: [keys[2]],
     }
     const online = async () => {
@@ -435,9 +462,8 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       if (response.url.endsWith('/conversations/direct')) statuses.push(response.status)
       return response
     })
-    // Scheme B (RHEA-923): Grok DM is Main-session-only (default-closed, no isolated fresh session);
-    // verify unauthorized Grok fails closed with MAIN_SESSION_NOT_AUTHORIZED while the legacy
-    // Electron worker remains online for co-hosted isolated providers (`meta-muse`, `gemini-web`).
+    // Scheme B (RHEA-923 / RHEA-937): Grok DM is Main-session-only (default-closed, no isolated fresh session).
+    // Step 2a: Unauthorized Grok fails closed with MAIN_SESSION_NOT_AUTHORIZED, zero upstream sends, zero StartFresh.
     const grokId = (await open(mac, 0)).conversation.conversationId
     ids.push(grokId)
     await wait(() =>
@@ -453,6 +479,183 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       errorCode: 'MAIN_SESSION_NOT_AUTHORIZED',
     })
     expect(grokBlocked.relayJobs).toBeUndefined()
+    expect(grokMainSends).toHaveLength(0)
+    expect(grokStartFreshCalls).toHaveLength(0)
+
+    // Step 2b: Desktop explicitly enables per-Bot Grok Main-session direct DM (begin -> PATCH true -> confirm),
+    // advertises mainSessionDirectDmBotKeys, then executes Mac -> Web -> Mac 2-turn direct DM hitting the
+    // exact same canonical DM and exact same (provider='grok', account='local-synth', agentId='agent_synth_42',
+    // sessionKind='main', sessionId='') identity with bidirectional WS sync and zero duplicates.
+    const beginGrant = grantStore.beginGrant({
+      hubId,
+      accountId,
+      routeKey: keys[0],
+      providerId: 'grok',
+      localAccountId: 'local-synth',
+      agentId: 'agent_synth_42',
+      authorizedByDeviceId: mac.device.deviceId,
+    })
+    expect(beginGrant.ok).toBe(true)
+    const grokPatchedOn = await web.patchLocalBot(mac, keys[0], { mainSessionDirectDmAuthorized: true })
+    expect(grokPatchedOn.bot.mainSessionDirectDmAuthorized).toBe(true)
+    const confirmGrant = grantStore.confirmGrant({
+      hubId,
+      accountId,
+      routeKey: keys[0],
+      authVersion: grokPatchedOn.bot.mainSessionAuthVersion ?? beginGrant.grant.authVersion,
+    })
+    expect(confirmGrant.ok).toBe(true)
+    const grokOnlineNode = (
+      await manager.configure({
+        ...config,
+        mainSessionDirectDmBotKeys: [keys[0]],
+      })
+    ).lastReportedNode
+    expect(grokOnlineNode.mainSessionDirectDmBotKeys).toEqual([keys[0]])
+
+    for (const round of [1, 2]) {
+      preview = 'grok-main-draft-' + round
+      reply = 'grok-main-answer-' + round
+      const options = { idempotencyKey: 'wire-grok-main-turn-' + round }
+      const auth = round === 1 ? mac : owner
+      const remoteObserver = round === 1 ? live : macLive
+      const posted = await send(0, 'grok main question ' + round, options, auth)
+      // Idempotency dedup: repeating same key returns same messageId and sends to mock Grok once
+      expect(await send(0, 'grok main question ' + round, options, auth)).toMatchObject({
+        deduplicated: true,
+        data: { messageId: posted.data.messageId },
+      })
+      await wait(() =>
+        expect(
+          remoteObserver.events.some(
+            (e) =>
+              e.type === 'message.created' &&
+              e.conversationId === grokId &&
+              e.payload.messageId === posted.data.messageId &&
+              e.payload.text === 'grok main question ' + round,
+          ),
+        ).toBe(true),
+      )
+      const l = await claimed(posted)
+      expect(l).toMatchObject({
+        conversationId: grokId,
+        jobPurpose: 'direct_dm',
+        sessionKind: 'main',
+        isolatedSessionMode: 'authorized_main_session',
+        includesFullHistory: false,
+        providerSessionId: null,
+      })
+      const result = await completed(l, 'completed')
+      expect(result.body.sessionKind).toBe('main')
+      expect(result.body.providerSessionId).toBeUndefined()
+      expect(result.res.providerSessionIdBound).toBeFalsy()
+      await wait(() =>
+        expect(
+          remoteObserver.events.some(
+            (e) =>
+              e.type === 'message.created' &&
+              e.conversationId === grokId &&
+              e.payload.text === reply,
+          ),
+        ).toBe(true),
+      )
+    }
+    // Assert Mac & Web hit exact same (provider, account, agentId, sessionId='') identity and ZERO StartFresh
+    expect(grokStartFreshCalls).toHaveLength(0)
+    expect(grokMainSends).toHaveLength(2)
+    expect(
+      grokMainSends.map(({ provider, account, agentId, sessionId, text }) => ({
+        provider,
+        account,
+        agentId,
+        sessionId,
+        text,
+      })),
+    ).toEqual([
+      {
+        provider: 'grok',
+        account: 'local-synth',
+        agentId: 'agent_synth_42',
+        sessionId: '',
+        text: 'grok main question 1',
+      },
+      {
+        provider: 'grok',
+        account: 'local-synth',
+        agentId: 'agent_synth_42',
+        sessionId: '',
+        text: 'grok main question 2',
+      },
+    ])
+    // Verify exact per-turn watch suppression (`P1-13` & `RHEA-940 P2-5`):
+    // 1. Late revision of the ALREADY-DELIVERED assistant entryId IS suppressed within TTL;
+    // 2. A brand-new follow-up bubble (different entryId, even with same requestId) is NOT suppressed;
+    // 3. An unrelated official App reply is NOT suppressed.
+    expect(
+      grokCoordinator.shouldSuppressWatchAssistantEntry('local-synth', 'agent_synth_42', {
+        entryId: 'assist_0_1',
+        role: 'assistant',
+        requestId: grokMainSends[0].messageId,
+      }),
+    ).toBe(true)
+    expect(
+      grokCoordinator.shouldSuppressWatchAssistantEntry('local-synth', 'agent_synth_42', {
+        entryId: 'assist_followup_bubble_new',
+        role: 'assistant',
+        requestId: grokMainSends[0].messageId,
+      }),
+    ).toBe(false)
+    expect(
+      grokCoordinator.shouldSuppressWatchAssistantEntry('local-synth', 'agent_synth_42', {
+        entryId: 'official-app-reply-visible',
+        role: 'assistant',
+        requestId: 'official-app-req-999',
+      }),
+    ).toBe(false)
+    // Verify Web store received exact 5 unique messages (1 blocked user msg + 2 rounds × [user + reply]) with zero duplicates
+    const grokSyncedMsgs =
+      useHubConnectionStore.getState().scopedData[makeHubScopeKey(hubId, accountId)]
+        ?.messagesByConversationId[grokId] ?? []
+    expect(grokSyncedMsgs.map((m) => m.text)).toEqual([
+      'grok before auth',
+      'grok main question 1',
+      'grok-main-answer-1',
+      'grok main question 2',
+      'grok-main-answer-2',
+    ])
+
+    // Step 2c: Web revokes Grok Main-session direct DM (PATCH false) -> Hub immediately rejects new sends
+    // and local reconcile revokes local grant without resurrecting it.
+    const grokPatchedOff = await web.patchLocalBot(owner, keys[0], { mainSessionDirectDmAuthorized: false })
+    expect(grokPatchedOff.bot.mainSessionDirectDmAuthorized).toBe(false)
+    const grokAfterRevoke = await send(0, 'grok after revoke', { idempotencyKey: 'wire-grok-revoked' }, owner)
+    expect(grokAfterRevoke.routingReceipts[0]).toMatchObject({
+      deliveryStatus: 'capability_restricted',
+      errorCode: 'MAIN_SESSION_NOT_AUTHORIZED',
+    })
+    expect(grokAfterRevoke.relayJobs).toBeUndefined()
+    expect(grokMainSends).toHaveLength(2)
+    const reconciled = grantStore.reconcileWithHubSnapshot({
+      hubId,
+      accountId,
+      hubBots: [grokPatchedOff.bot],
+      localBindingsByRouteKey: new Map([
+        [keys[0], { routeKey: keys[0], localAccountId: 'local-synth', selectedAgentId: 'agent_synth_42' }],
+      ]),
+    })
+    expect(reconciled.revokedRouteKeys).toContain(keys[0])
+    expect(
+      grantStore.hasAuthorizedMainSession({
+        hubId,
+        accountId,
+        routeKey: keys[0],
+        providerId: 'grok',
+        localAccountId: 'local-synth',
+        agentId: 'agent_synth_42',
+      }),
+    ).toBe(false)
+    await online()
+    console.log('1b Scheme B Grok main-session direct DM (Mac <-> Web, dedup, watch suppression, Web revoke) passed')
 
     const isolatedProviders = [
       [1, 'meta-muse'],
@@ -719,7 +922,12 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
     await completed(unsafe, 'failed')
     expect(JSON.stringify([beats, finals])).not.toContain(preview)
     expect(other.events.some((e) => e.type === 'bot.revoked')).toBe(false)
-    expect(leases.some((l) => l.targetRouteKey === keys[0] || l.targetRouteKey === keys[3])).toBe(false)
+    // Grok (`keys[0]`) only ever received the 2 authorized `sessionKind: 'main'` direct DM leases
+    // (never `named` / `fresh_session` / unauthorized / post-revoke), and `dot` (`keys[3]`) received 0 leases.
+    const grokLeases = leases.filter((l) => l.targetRouteKey === keys[0])
+    expect(grokLeases).toHaveLength(2)
+    expect(grokLeases.every((l) => l.sessionKind === 'main' && l.jobPurpose === 'direct_dm')).toBe(true)
+    expect(leases.some((l) => l.targetRouteKey === keys[3])).toBe(false)
     expect(failures).toEqual([])
     console.log('7 isolation, delegation and credential rejection passed')
   } finally {

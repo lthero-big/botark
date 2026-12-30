@@ -3,9 +3,13 @@ import {
   DESKTOP_EXECUTION_NODE_CHANNELS,
   DESKTOP_NETWORK_POLICY_CHANNELS,
   DESKTOP_SERVER_PROFILE_CHANNELS,
+  type DesktopBeginMainSessionGrantInput,
+  type DesktopConfirmMainSessionGrantInput,
   type DesktopExecutionNodeConfigInput,
   type DesktopHubProxyRequestInput,
   type DesktopHubRefreshSessionInput,
+  type DesktopReconcileMainSessionGrantsInput,
+  type DesktopRevokeMainSessionGrantInput,
   type DesktopServerAbortScopeInput,
   type DesktopServerNamespaceRef,
   type DesktopServerProfileUpsertInput,
@@ -14,6 +18,12 @@ import {
   type DesktopServerTestConnectionInput
 } from '@shared/desktopServerBridge'
 import { assertMainWindowMainFrameSender } from '../ipcSecurityGuard'
+import {
+  configureGrokMainSessionCoordinator,
+  getGrokMainSessionCoordinator,
+  GrokMainSessionCoordinator
+} from '../grok/grokMainSessionCoordinator'
+import { clientForGrokAccount } from '../grok/grokRpc'
 import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
 import { authFailure, validDesktopInvite } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
@@ -24,17 +34,21 @@ import { museRelay } from './museRelay'
 import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
+import { RelayMainSessionGrantStore } from './relayMainSessionGrantStore'
 import { RelaySessionStore } from './relaySessionStore'
 import { DesktopServerProfileStore } from './serverProfileStore'
 import {
   supportsLocalAutoCollabRelay,
-  supportsLocalDirectDmRelay
+  supportsLocalIsolatedFreshSession,
+  supportsLocalMainSessionDirectDm
 } from '@shared/hub/botAvailability'
 
 let storeSingleton: DesktopServerProfileStore | null = null
 let relaySessionStoreSingleton: RelaySessionStore | null = null
+let relayMainSessionGrantStoreSingleton: RelayMainSessionGrantStore | null = null
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
+let grokCoordinatorInitialized = false
 const nativeSocket = new NativeHubSocket()
 let registered = false
 let pendingOAuth: { hubId: string; controller: AbortController } | undefined
@@ -62,14 +76,37 @@ export function getRelaySessionStore(): RelaySessionStore {
   return relaySessionStoreSingleton
 }
 
+export function getRelayMainSessionGrantStore(): RelayMainSessionGrantStore {
+  if (!relayMainSessionGrantStoreSingleton) {
+    relayMainSessionGrantStoreSingleton = new RelayMainSessionGrantStore({
+      userDataDir: app.getPath('userData')
+    })
+  }
+  return relayMainSessionGrantStoreSingleton
+}
+
+function ensurePersistentGrokCoordinator(): GrokMainSessionCoordinator {
+  if (!grokCoordinatorInitialized) {
+    grokCoordinatorInitialized = true
+    return configureGrokMainSessionCoordinator(
+      new GrokMainSessionCoordinator({
+        userDataDir: app.getPath('userData')
+      })
+    )
+  }
+  return getGrokMainSessionCoordinator()
+}
+
 export function getLocalExecutionNodeManager(): LocalExecutionNodeManager {
   if (!nodeManagerSingleton) {
     const sessionStore = getRelaySessionStore()
+    const mainGrantStore = getRelayMainSessionGrantStore()
+    const coordinator = ensurePersistentGrokCoordinator()
     nodeManagerSingleton = new LocalExecutionNodeManager({
       relay: new LocalRelayWorker(
         new Map([
           ['gemini-web', geminiRelay(sessionStore, sessionStore)],
-          ['grok', grokRelay(sessionStore, sessionStore)],
+          ['grok', grokRelay(sessionStore, mainGrantStore, { coordinator })],
           ['meta-muse', museRelay(sessionStore, sessionStore)]
         ])
       ),
@@ -96,6 +133,7 @@ export async function stopDesktopExecutionNode(): Promise<void> {
   cancelOAuth()
   proxyServiceSingleton?.abortScope()
   nativeSocket.reset()
+  getGrokMainSessionCoordinator().releaseAll()
   if (nodeManagerSingleton) {
     await nodeManagerSingleton.stop().catch(() => undefined)
   }
@@ -284,6 +322,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     cancelOAuth(ref.hubId.trim())
     proxyService.abortScope({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
     nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
+    getRelayMainSessionGrantStore().revokeScope(ref.hubId.trim(), ref.accountId.trim())
     const activeNode = nodeManager.getStatus()
     if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
       getRelaySessionStore().setBindings([], new Set())
@@ -445,8 +484,15 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (input.hubId !== active.hubId || input.accountId !== active.accountId) throw new Error('Inactive Hub account')
     const exposedKeys = Array.from(new Set((input.exposedBotKeys ?? []).map((k) => k.trim()).filter(Boolean)))
     const directDmKeys = Array.from(new Set((input.directDmBotKeys ?? []).map((k) => k.trim()).filter(Boolean)))
+    const mainSessionKeys = Array.from(
+      new Set((input.mainSessionDirectDmBotKeys ?? []).map((k) => k.trim()).filter(Boolean))
+    )
     const catalog = Array.from(
-      new Set([...(input.catalogBotKeys ?? []), ...exposedKeys, ...directDmKeys].map((k) => k.trim()).filter(Boolean))
+      new Set(
+        [...(input.catalogBotKeys ?? []), ...exposedKeys, ...directDmKeys, ...mainSessionKeys]
+          .map((k) => k.trim())
+          .filter(Boolean)
+      )
     )
     const parseRouteParts = (key: string): [string, string, string, string] | null => {
       const parts = key.split('::')
@@ -455,16 +501,18 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     }
     if (catalog.some((key) => !parseRouteParts(key))) throw new Error('Invalid catalog scope')
 
-    // Orthogonal capability policy table (`RHEA-768 P1-2 / P1-4`, `RHEA-789`):
-    // - `exposedBotKeys` (auto-collab/group relay): strictly verified isolated-session providers (`gemini-web`, `grok`, `meta-muse`) with explicit per-bot authorization
-    // - `directDmBotKeys` (human direct DM relay): strictly `gemini-web`, `grok`, `meta-muse`
+    // Orthogonal capability policy table (`RHEA-768 P1-2 / P1-4`, `RHEA-789`, `RHEA-919` / `RHEA-937`):
+    // - `exposedBotKeys` (auto-collab/group relay): strictly verified isolated-session providers (`gemini-web`, `meta-muse`)
+    // - `directDmBotKeys` (named isolated direct DM relay): strictly `gemini-web`, `meta-muse`
+    // - `mainSessionDirectDmBotKeys` (per-bot authorized official main session): strictly `grok` with confirmed local grant + fixed non-empty `agentId`
     // - `dot` (Calpico) and all other local providers stay strictly `catalog_only_manual_bridge`
-    const allRelayKeys = Array.from(new Set([...exposedKeys, ...directDmKeys]))
+    const allRelayKeys = Array.from(new Set([...exposedKeys, ...directDmKeys, ...mainSessionKeys]))
     const relayStore = getRelaySessionStore()
+    const grantStore = getRelayMainSessionGrantStore()
     const bindings = input.localBindings ?? (input.localBinding ? [input.localBinding] : [])
     const candidateBindings = new Map(relayStore.listBindings().map((b) => [b.routeKey, b]))
     for (const binding of bindings) {
-      if (!allRelayKeys.includes(binding.routeKey) || !binding.localAccountId?.trim()) {
+      if (!catalog.includes(binding.routeKey) || !binding.localAccountId?.trim()) {
         throw new Error('Invalid binding')
       }
       candidateBindings.set(binding.routeKey, {
@@ -482,22 +530,234 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     }
     for (const key of directDmKeys) {
       const parts = parseRouteParts(key)
-      if (!parts || !catalog.includes(key) || !candidateBindings.has(key) || !supportsLocalDirectDmRelay(parts[1])) {
+      if (
+        !parts ||
+        !catalog.includes(key) ||
+        !candidateBindings.has(key) ||
+        !supportsLocalIsolatedFreshSession(parts[1])
+      ) {
         throw new Error('Missing local direct DM grant')
       }
     }
+    const verifiedMainSessionKeys: string[] = []
+    for (const key of mainSessionKeys) {
+      const parts = parseRouteParts(key)
+      const binding = candidateBindings.get(key)
+      const agentId = binding?.selectedAgentId?.trim() || ''
+      if (
+        !parts ||
+        !catalog.includes(key) ||
+        !binding ||
+        !agentId ||
+        !supportsLocalMainSessionDirectDm(parts[1]) ||
+        !grantStore.hasAuthorizedMainSession({
+          hubId: active.hubId!,
+          accountId: active.accountId!,
+          routeKey: key,
+          localAccountId: binding.localAccountId,
+          agentId
+        })
+      ) {
+        throw new Error('Missing local main-session direct DM grant')
+      }
+      verifiedMainSessionKeys.push(key)
+    }
 
-    const retainSet = new Set(allRelayKeys)
+    const retainKeys = Array.from(
+      new Set([
+        ...allRelayKeys,
+        ...catalog.filter((k) => {
+          const parts = parseRouteParts(k)
+          return Boolean(parts && supportsLocalMainSessionDirectDm(parts[1]) && candidateBindings.has(k))
+        })
+      ])
+    )
+    const retainSet = new Set(retainKeys)
     relayStore.setBindings(
-      allRelayKeys.map((k) => candidateBindings.get(k)!).filter(Boolean),
+      retainKeys.map((k) => candidateBindings.get(k)!).filter(Boolean),
       retainSet
     )
     return nodeManager.configure({
       ...input,
       catalogBotKeys: catalog,
       exposedBotKeys: exposedKeys,
-      directDmBotKeys: directDmKeys
+      directDmBotKeys: directDmKeys,
+      mainSessionDirectDmBotKeys: verifiedMainSessionKeys
     })
+  })
+
+  ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.listMainSessionGrants, (event, rawRef: unknown) => {
+    assertMainWindowSender(event)
+    if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) {
+      throw new TypeError('Invalid namespace reference.')
+    }
+    const ref = rawRef as DesktopServerNamespaceRef
+    return getRelayMainSessionGrantStore().listGrantsForScope(ref.hubId, ref.accountId)
+  })
+
+  ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.beginMainSessionGrant, async (event, rawInput: unknown) => {
+    assertMainWindowSender(event)
+    if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+      throw new TypeError('Invalid beginMainSessionGrant payload.')
+    }
+    const input = rawInput as DesktopBeginMainSessionGrantInput
+    const active = store.getActiveSelection()
+    if (input.hubId !== active.hubId || input.accountId !== active.accountId) {
+      return {
+        ok: false,
+        errorCode: 'INACTIVE_SCOPE',
+        errorMessage: 'Cannot authorize main-session direct DM outside the active Hub account.'
+      }
+    }
+    const session = await store.getSessionStatus({ hubId: input.hubId, accountId: input.accountId })
+    if (!session.hasSession || !session.deviceId) {
+      return {
+        ok: false,
+        errorCode: 'SESSION_UNAVAILABLE',
+        errorMessage: 'No authenticated desktop device session for this Hub account.'
+      }
+    }
+    const relayStore = getRelaySessionStore()
+    const mainBinding = relayStore.getBinding(input.routeKey)
+    // Risk ③: Prefer authoritative main-process binding; if first enable before configure,
+    // allow binding only when non-empty and immediately persist it into RelaySessionStore.
+    const localAccountId = mainBinding?.localAccountId?.trim() || input.localAccountId?.trim() || ''
+    const agentId = mainBinding?.selectedAgentId?.trim() || input.selectedAgentId?.trim() || ''
+    if (!localAccountId) {
+      return {
+        ok: false,
+        errorCode: 'LOCAL_BINDING_MISSING',
+        errorMessage: 'Missing local Grok account binding in main process.'
+      }
+    }
+    if (!agentId) {
+      return {
+        ok: false,
+        errorCode: 'MAIN_SESSION_AGENT_MISMATCH',
+        errorMessage: 'Grok agentId is empty; bind a concrete Grok Agent before enabling.'
+      }
+    }
+    // P2-9 (`RHEA-940`): Main process MUST validate `agentId` against the authoritative Grok
+    // agent list for `localAccountId` (never blindly trust renderer-supplied `selectedAgentId`).
+    const coordinator = getGrokMainSessionCoordinator()
+    if (!coordinator.hasAuthoritativeAgentSnapshot(localAccountId)) {
+      try {
+        const client = await clientForGrokAccount(localAccountId)
+        const raw = (await client.listAgents({ includeTeamAgents: true })) as Record<string, unknown> | null
+        const agents = Array.isArray(raw?.['agents']) ? (raw!['agents'] as Array<Record<string, unknown>>) : []
+        const ids = agents
+          .map((a) => String(a['id'] ?? a['agent_id'] ?? a['agentId'] ?? '').trim())
+          .filter(Boolean)
+        coordinator.recordAuthoritativeAgents(localAccountId, ids)
+      } catch {
+        return {
+          ok: false,
+          errorCode: 'MAIN_SESSION_AGENT_MISMATCH',
+          errorMessage: 'Unable to verify Grok agentId against main-process authoritative agent list.'
+        }
+      }
+    }
+    if (!coordinator.hasAuthoritativeAgent(localAccountId, agentId)) {
+      return {
+        ok: false,
+        errorCode: 'MAIN_SESSION_AGENT_MISMATCH',
+        errorMessage: 'Selected Grok agentId does not exist in main-process authoritative agent list.'
+      }
+    }
+    if (!mainBinding || mainBinding.localAccountId !== localAccountId || mainBinding.selectedAgentId !== agentId) {
+      relayStore.setBindings([
+        { routeKey: input.routeKey, localAccountId, selectedAgentId: agentId }
+      ])
+    }
+    return getRelayMainSessionGrantStore().beginGrant({
+      hubId: input.hubId,
+      accountId: input.accountId,
+      routeKey: input.routeKey,
+      localAccountId,
+      agentId,
+      expectedBaseVersion: input.expectedBaseVersion,
+      authorizedByDeviceId: session.deviceId
+    })
+  })
+
+  ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.confirmMainSessionGrant, (event, rawInput: unknown) => {
+    assertMainWindowSender(event)
+    if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+      throw new TypeError('Invalid confirmMainSessionGrant payload.')
+    }
+    const input = rawInput as DesktopConfirmMainSessionGrantInput
+    return getRelayMainSessionGrantStore().confirmGrant({
+      hubId: input.hubId,
+      accountId: input.accountId,
+      routeKey: input.routeKey,
+      authVersion: input.authVersion
+    })
+  })
+
+  ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.revokeMainSessionGrant, (event, rawInput: unknown) => {
+    assertMainWindowSender(event)
+    if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+      throw new TypeError('Invalid revokeMainSessionGrant payload.')
+    }
+    const input = rawInput as DesktopRevokeMainSessionGrantInput
+    const res = getRelayMainSessionGrantStore().revokeGrant(
+      input.hubId,
+      input.accountId,
+      input.routeKey,
+      {
+        ...(input.markPendingHubRevoke ? { markPendingHubRevoke: true } : {}),
+        ...(typeof input.baseAuthVersion === 'number' ? { baseAuthVersion: input.baseAuthVersion } : {}),
+        ...(input.clearPendingHubRevoke ? { clearPendingHubRevoke: true } : {})
+      }
+    )
+    // P1-10: Abort ONLY the revoked bot's in-flight jobs without stopping unrelated bots.
+    nodeManager.revokeMainSessionBotRoute(input.routeKey, 'main_session_revoked')
+    return res
+  })
+
+  ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.reconcileMainSessionGrants, (event, rawInput: unknown) => {
+    assertMainWindowSender(event)
+    if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+      throw new TypeError('Invalid reconcileMainSessionGrants payload.')
+    }
+    const input = rawInput as DesktopReconcileMainSessionGrantsInput
+    const relayStore = getRelaySessionStore()
+    const coordinator = getGrokMainSessionCoordinator()
+    const bindingMap = new Map(relayStore.listBindings().map((b) => [b.routeKey, b]))
+    if (Array.isArray(input.localBindings)) {
+      for (const b of input.localBindings) {
+        const cleanRoute = b.routeKey?.trim()
+        const cleanLocalAccount = b.localAccountId?.trim()
+        if (!cleanRoute || !cleanLocalAccount) continue
+        let cleanAgentId = b.selectedAgentId?.trim() || ''
+        // P2-9 (`RHEA-940`): Validate against main-process authoritative agent list when populated;
+        // if the agent is no longer in the authoritative roster, clear `selectedAgentId` so
+        // reconciliation revokes the stale grant locally and queues Hub revocation.
+        if (
+          cleanAgentId &&
+          coordinator.hasAuthoritativeAgentSnapshot(cleanLocalAccount) &&
+          !coordinator.hasAuthoritativeAgent(cleanLocalAccount, cleanAgentId)
+        ) {
+          cleanAgentId = ''
+        }
+        bindingMap.set(cleanRoute, {
+          routeKey: cleanRoute,
+          localAccountId: cleanLocalAccount,
+          ...(cleanAgentId ? { selectedAgentId: cleanAgentId } : {})
+        })
+      }
+    }
+    const res = getRelayMainSessionGrantStore().reconcileWithHubSnapshot({
+      hubId: input.hubId,
+      accountId: input.accountId,
+      hubBots: input.hubBots,
+      localBindingsByRouteKey: bindingMap,
+      ...(input.clearedHubRevokeRouteKeys ? { clearedHubRevokeRouteKeys: input.clearedHubRevokeRouteKeys } : {})
+    })
+    for (const revokedKey of res.revokedRouteKeys) {
+      nodeManager.revokeMainSessionBotRoute(revokedKey, 'main_session_revoked')
+    }
+    return res
   })
 
   ipcMain.handle(DESKTOP_EXECUTION_NODE_CHANNELS.heartbeatNow, (event) => {

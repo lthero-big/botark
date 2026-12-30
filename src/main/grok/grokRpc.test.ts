@@ -448,3 +448,41 @@ it('settles a visible completed room reply even when agent_state keeps reporting
     vi.useRealTimers()
   }
 })
+
+it('RHEA-942 P2 #2: reports isFollowingUserTurn when anchor recovery from transcript history finds a subsequent user prompt', async () => {
+  const followingUser = {
+    entry_id: 'following_user_1',
+    seq: '10',
+    client_nonce: 'next-nonce',
+    request_id: 'next-turn',
+    kind: 'message',
+    content: 'Follow-up from official app'
+  }
+  const listTranscriptEntries = vi.fn(async () => ({
+    entries: [user, reply('answer', '9'), followingUser]
+  }))
+  const getSendStatus = vi.fn(async () => ({ echo_entry_id: 'echo' }))
+  const watchTranscripts = vi.fn(async function* () {
+    // Replay omits the user anchor so `readTurnHistory` recovers `anchor` + `following` from history!
+    yield rows([reply('answer', '9')])
+  })
+  const observed: Array<{ role: string; entryId: string; isFollowingUserTurn?: boolean }> = []
+  const result = await watchUntilReply(
+    { listTranscriptEntries, getSendStatus, watchTranscripts } as unknown as GrokConnectClient,
+    {
+      ...scope,
+      afterUpdatedSeq: '0',
+      afterMessageId: 'nonce',
+      timeoutMs: 80,
+      onEntryObserved: (info) => observed.push(info)
+    }
+  )
+  expect(result.messages.map((entry) => entry.messageId)).toEqual(['grok_answer'])
+  expect(observed).toContainEqual(
+    expect.objectContaining({
+      role: 'user',
+      entryId: 'following_user_1',
+      isFollowingUserTurn: true
+    })
+  )
+})

@@ -29,7 +29,7 @@
 
 1. **Grok-Only 硬编码**：`src/shared/dispatchMcp.ts` 中 `DispatchAgentTarget` 仅有 `{ accountId, agentId }`，缺少 `platformId`、稳定 `botId`、模型版本、能力标签与在线状态；`dispatchServer.ts:819` 硬编码 `platformId: 'grok'`；`dispatchGrok.ts:56-135` 仅支持 Grok RPC，无法从 Dot 委派到 Muse、Gemini 等其他 Bot。
 2. **缺少 `request_id` 幂等去重**：`dispatchServer.ts:799` 每次调用 `delegate_task` 都用 `randomUUID()` 新建任务记录；调用方网络重传会直接重复触发下游对话与重复扣费。
-3. **不支持隔离会话续聊（Follow-Up）**：`runDelegatedGrokTask`（`dispatchGrok.ts:74-83`）每次强制 `StartFreshGrokBotConversation` 并在返回后丢弃 `sessionId`，`DispatchTaskRecord` 未持久化 `delegationConversationId` 与 `targetSessionId`。
+3. **不支持隔离会话与续聊（RHEA-914/919 更正）**：上游 Grok `StartFreshGrokBotConversation` 实证返回 `400 failed_precondition`，因此 `runDelegatedGrokTask`（`dispatchGrok.ts`）已在调用前 fail-closed 拒绝，防止后台/MCP 委派污染官方主对话；跨端直聊改由方案 B 逐 Bot 显式授权主会话承接。
 4. **缺少原线程路由与来源归属信封**：`DispatchTaskRecord` 不记录 `originConversationId` / `originThreadId` / `originMessageId` / `callerBotId` 及结构化来源卡，无法可靠把结果与可展开原始回复路由回原私聊线程，也无法在协议层保证“不伪装目标 Bot 直接发言”。
 5. **缺少并行多 Bot 比较与部分成功收敛**：`delegate_task` 仅接受单个 `agent_id`，无 `batchId` 并发聚合、无部分成功状态、无仅针对失败目标的选择性重试（`retryFailedInParallel`）。
 6. **缺少跨 Bot 调用链防循环护栏**：`dispatchServer.ts` 没有 `rootCorrelationId`、`visitedBotIds`、`depth`、`totalHops`、`spentChars` 与重复 prompt 签名检测，一旦多 Bot 互持 MCP/工具权限，存在 A→B→A 或 A→B→C→A 死循环风险。

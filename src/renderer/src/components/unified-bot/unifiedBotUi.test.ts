@@ -107,13 +107,13 @@ describe('RHEA-770 deterministic identity mapping, sync defaults & unslop-ui pri
       providerId: 'dot', directDmCapability: 'catalog_only_manual_bridge'
     }
 
-    // Scheme B (RHEA-923): Unauthorized Grok is default-closed (`main_session_auth_required`)
+    // Scheme B (RHEA-923 / RHEA-937): Unauthorized Grok is default-closed (`main_session_auth_required`)
     // and never falls back to legacy `directDmBotKeys`.
     const grokDmUnauthorized = summarizeHubBotAvailability(grokBot, [node], true, 'direct_dm', now)
     expect(grokDmUnauthorized.selectable).toBe(false)
     expect(grokDmUnauthorized.isHealthyNormal).toBe(false)
     expect(grokDmUnauthorized.canDirectDm).toBe(false)
-    expect(grokDmUnauthorized.shortReason).toBe('未授权')
+    expect(grokDmUnauthorized.shortReason).toBe('未开启主会话跨端直聊')
 
     // Once explicitly authorized for owner_only main-session Direct DM AND published via
     // `mainSessionDirectDmBotKeys`, direct_dm is selectable while group_or_collab remains closed.

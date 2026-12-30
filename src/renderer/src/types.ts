@@ -272,6 +272,8 @@ export interface ChatMessage {
   media?: ChatMediaPart[]
   /** Local schedule ID when this user message was sent by a scheduled automation. */
   scheduleId?: string
+  /** True when this Grok transcript entry matches an already Hub-relayed main-session turn (`RHEA-940 P2-7`). */
+  relayedViaHub?: boolean
 }
 
 export interface BotActivity {

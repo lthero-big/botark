@@ -12,10 +12,9 @@ vi.mock('electron', async () => {
 
 let releaseDelegated: (() => void) | undefined
 let delegatedSignal: AbortSignal | undefined
-let lastSentTaskText = ''
 
 vi.mock('@main/grok/grokRpc', () => ({
-  runGrokRpc: vi.fn(async (req: { op: string; method?: string; text?: string }, signal?: AbortSignal) => {
+  runGrokRpc: vi.fn(async (req: { op: string }) => {
     if (req.op === 'listAgents') {
       return {
         ok: true,
@@ -27,24 +26,26 @@ vi.mock('@main/grok/grokRpc', () => ({
         }
       }
     }
-    if (req.method === 'StartFreshGrokBotConversation') return { ok: true, data: { sessionId: 'sess_e2e' } }
-    if (req.op === 'sendUserMessage') {
-      lastSentTaskText = req.text ?? ''
-      return { ok: true }
-    }
-    if (req.op === 'watchUntilReply') {
-      if (lastSentTaskText === 'runaway') {
+    return { ok: true, data: {} }
+  })
+}))
+
+vi.mock('@main/mcp/dispatchGrok', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@main/mcp/dispatchGrok')>()
+  return {
+    ...actual,
+    runDelegatedGrokTask: vi.fn(async (_target: unknown, task: string, signal?: AbortSignal) => {
+      if (task === 'runaway') {
         delegatedSignal = signal
-        return new Promise((_resolve, reject) => {
+        return new Promise<string>((_resolve, reject) => {
           releaseDelegated = () => reject(new DOMException('Aborted', 'AbortError'))
           signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
         })
       }
-      return { ok: true, data: { messages: [{ text: 'reply:ok' }] } }
-    }
-    return { ok: true, data: {} }
-  })
-}))
+      return 'reply:ok'
+    })
+  }
+})
 
 vi.mock('@main/grok/grokSandAuth', () => ({
   listGrokAccountIds: () => ['acc-1'],
@@ -166,7 +167,6 @@ describe('E2E: Dispatch MCP Phase 3 rooms, live runs & stop_run (#219)', () => {
     resetDispatchRuntimeForTests()
     releaseDelegated = undefined
     delegatedSignal = undefined
-    lastSentTaskText = ''
     rooms = buildRooms()
     runningRooms = new Set(['room-solo', 'room-mixed'])
     stoppedRuns = []

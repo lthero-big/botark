@@ -1716,7 +1716,7 @@
       },
       {
         "id": "L5",
-        "title": "Grok 桌面节点 StartFreshGrokBotConversation 实号隔离与真中断实测",
+        "title": "Grok 桌面节点方案 B 主会话跨端直聊实号授权与取消验证（StartFresh 已证不可用）",
         "providerIds": [
           "grok"
         ],
@@ -1724,13 +1724,13 @@
         "automatedSuiteMustSkip": true,
         "neverFabricateLiveResult": true,
         "defaultVerificationStatusBeforeLive": "pending_live_authorization",
-        "requiredUserAuthorization": "用户桌面端已登录 Grok PKCE 会话并开启 Local Execution Node",
+        "requiredUserAuthorization": "用户桌面端已登录 Grok PKCE 会话、开启 Local Execution Node，并逐 Bot 显式开启主会话跨端直聊授权",
         "acceptanceCriteria": [
-          "StartFreshGrokBotConversation 独立会话零污染主对话",
-          "InterruptGrokBotAgentRun 真中断返回 remote_interrupted",
-          "多轮续接 receiptSessionId 稳定复用"
+          "零 StartFreshGrokBotConversation 调用（上游实证返回 400 failed_precondition），不污染其他未授权 Bot 且不上传本机历史",
+          "仅在持锁且确认在途时尝试 InterruptGrokBotAgentRun，失败诚实降级 local_wait_aborted",
+          "Mac 与网页命中同一 canonical DM 与官方主会话，无双气泡且撤权立拒"
         ],
-        "honestDegradationPolicy": "离线返 503 EXECUTION_NODE_OFFLINE + https://x.ai/bot；未获官方服务端 OAuth 前严禁入 Hub Vault"
+        "honestDegradationPolicy": "未逐 Bot 显式授权时默认关闭且零调用；离线返 503 EXECUTION_NODE_OFFLINE + https://x.ai/bot；未获官方服务端 OAuth 前严禁入 Hub Vault"
       },
       {
         "id": "L6",

@@ -311,6 +311,70 @@ export interface DesktopServerProfilesBridge {
   onChanged(listener: (event: DesktopServerProfilesChangedEvent) => void): () => void
 }
 
+export interface DesktopMainSessionGrantView {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly providerId: 'grok'
+  readonly localAccountId: string
+  readonly agentId: string
+  readonly authVersion: number
+  readonly status: 'pending' | 'confirmed'
+  readonly authorizedAtMs: number
+  readonly authorizedByDeviceId: string
+}
+
+export interface DesktopBeginMainSessionGrantInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly localAccountId?: string
+  readonly selectedAgentId?: string
+  readonly expectedBaseVersion?: number
+}
+
+export interface DesktopConfirmMainSessionGrantInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly authVersion: number
+}
+
+export interface DesktopRevokeMainSessionGrantInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  /** Persist a pending Hub revoke marker so reconnect/reconcile retries if Hub PATCH fails (`RHEA-940 P1-E`). */
+  readonly markPendingHubRevoke?: boolean
+  /** Hub `mainSessionAuthVersion` observed when revocation started; prevents stale snapshots from clearing pending revokes (`RHEA-941 P1-E`). */
+  readonly baseAuthVersion?: number
+  /** Clear a previously persisted pending Hub revoke marker after Hub confirms `PATCH false`. */
+  readonly clearPendingHubRevoke?: boolean
+}
+
+export interface DesktopReconcileMainSessionGrantsInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly hubBots: readonly import('../hub/types').HubBotDirectoryItem[]
+  readonly localBindings?: readonly LocalExecutionBinding[]
+  /** Optional routeKeys whose Hub revocation just succeeded during reconciliation (`RHEA-940 P2-3`). */
+  readonly clearedHubRevokeRouteKeys?: readonly string[]
+}
+
+export interface DesktopMainSessionGrantMutationResult {
+  readonly ok: boolean
+  readonly grant?: DesktopMainSessionGrantView
+  readonly errorCode?: string
+  readonly errorMessage?: string
+}
+
+export interface DesktopReconcileMainSessionGrantsResult {
+  readonly confirmedRouteKeys: readonly string[]
+  readonly revokedRouteKeys: readonly string[]
+  readonly needsHubRevokeRouteKeys: readonly string[]
+  readonly persistError?: string
+}
+
 export interface DesktopExecutionNodeBridge {
   getStatus(): Promise<DesktopExecutionNodeStatusView>
   configure(input: DesktopExecutionNodeConfigInput): Promise<DesktopExecutionNodeStatusView>
@@ -318,6 +382,13 @@ export interface DesktopExecutionNodeBridge {
   wakeRelayNow?(): Promise<{ ok: boolean }>
   setOffline(reason?: string): Promise<DesktopExecutionNodeStatusView>
   onStatusChanged(listener: (status: DesktopExecutionNodeStatusView) => void): () => void
+  listMainSessionGrants?(ref: DesktopServerNamespaceRef): Promise<readonly DesktopMainSessionGrantView[]>
+  beginMainSessionGrant?(input: DesktopBeginMainSessionGrantInput): Promise<DesktopMainSessionGrantMutationResult>
+  confirmMainSessionGrant?(input: DesktopConfirmMainSessionGrantInput): Promise<DesktopMainSessionGrantMutationResult>
+  revokeMainSessionGrant?(input: DesktopRevokeMainSessionGrantInput): Promise<DesktopMainSessionGrantMutationResult>
+  reconcileMainSessionGrants?(
+    input: DesktopReconcileMainSessionGrantsInput
+  ): Promise<DesktopReconcileMainSessionGrantsResult>
 }
 
 export interface DesktopNetworkBridge {

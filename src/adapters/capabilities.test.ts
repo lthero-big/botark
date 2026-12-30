@@ -88,9 +88,8 @@ describe('AdapterCapabilities registry', () => {
     expect(ephemeralTargets).toEqual([...ISOLATED_PLATFORMS].sort())
   })
 
-  it('accurately classifies cross-Bot delegation targets and native MCP clients for Dot -> Grok/Muse/Gemini', () => {
+  it('accurately classifies cross-Bot delegation targets and native MCP clients for Dot -> Muse/Gemini (Grok isolated delegation disabled)', () => {
     // Delegation targets capable of isolated or fresh-session runs
-    expect(supportsDelegationTarget('grok')).toBe(true)
     expect(supportsDelegationTarget('meta-muse')).toBe(true)
     expect(supportsDelegationTarget('gemini')).toBe(true)
     expect(supportsDelegationTarget('gemini-web')).toBe(true)
@@ -101,6 +100,10 @@ describe('AdapterCapabilities registry', () => {
     expect(supportsDelegationTarget('hermes')).toBe(true)
 
     // Platforms whose primary/sticky conversation would be polluted by delegation
+    // (RHEA-914 / RHEA-919 Gap 2: Grok StartFresh returns 400 failed_precondition -> isolatedDelegation='none')
+    expect(supportsDelegationTarget('grok')).toBe(false)
+    expect(getAdapterCapabilities('grok').canRotateSession).toBe(false)
+    expect(getAdapterCapabilities('grok').isolatedDelegation).toBe('none')
     expect(supportsDelegationTarget('orca')).toBe(false)
     expect(supportsDelegationTarget('today')).toBe(false)
     expect(supportsDelegationTarget('dot')).toBe(false)
@@ -113,11 +116,11 @@ describe('AdapterCapabilities registry', () => {
       .sort()
     expect(nativeMcpClients).toEqual(['dot', 'grok', 'hermes'])
 
-    // Only Grok is currently wired in dispatchServer.ts
+    // Grok isolated dispatch is fail-closed disabled (RHEA-919 Gap 1 & Gap 2)
     const dispatchWired = PLATFORMS.map((p) => p.id).filter(
       (id) => getAdapterCapabilities(id).wiredInDispatchMcp
     )
-    expect(dispatchWired).toEqual(['grok'])
+    expect(dispatchWired).toEqual([])
   })
 
   it('captures verified protocol nuances (replyQuote, attachments, streaming, local-abort cancellation)', () => {
