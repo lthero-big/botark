@@ -1368,13 +1368,11 @@ const recordLocalConversationOpened = (scopeKey: string, conversationId: string)
 }
 let snapshotRequestSeq = 0
 const latestSnapshotReqSeqByConv = new Map<string, number>()
-const beginSnapshotRequest = (scopeKey: string, conversationId: string): number => {
-  const seq = ++snapshotRequestSeq
-  latestSnapshotReqSeqByConv.set(`${scopeKey}::${conversationId}`, seq)
-  return seq
+const beginSnapshotRequest = (_scopeKey: string, _conversationId: string): number => {
+  return ++snapshotRequestSeq
 }
 const isLatestSnapshotRequest = (scopeKey: string, conversationId: string, seq: number): boolean =>
-  latestSnapshotReqSeqByConv.get(`${scopeKey}::${conversationId}`) === seq
+  seq > (latestSnapshotReqSeqByConv.get(`${scopeKey}::${conversationId}`) ?? 0)
 function teardownActiveWs(manual = true): void {
   wsGeneration++
   wsManualClosed = manual
@@ -1948,7 +1946,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     const key = makeHubScopeKey(hubId, accountId)
     if (!state.scopedData[key]) return false
     const prof = state.profiles.find((p) => p.hubId === hubId)
-    if (!prof || prof.connectionState === 'revoked') return false
+    if (!prof) return false
     return prof.accounts.some((a) => a.accountId === accountId)
   }
 
@@ -2014,48 +2012,52 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     const snapReqSeq = beginSnapshotRequest(scopeKey, conversationId)
     try {
       const loaded = await runAuthed((auth) => fetchConversationSnapshot(auth, conversationId))
-      if (!isLatestSnapshotRequest(scopeKey, conversationId, snapReqSeq) || !isScopeAccountActive(hubId, accountId)) {
+      if (!isScopeAccountActive(hubId, accountId)) {
         return false
       }
       snapshot = loaded
-      updateScopeData(hubId, accountId, (prev) => {
-        let nextSnapshotErrors = prev.snapshotErrorByConversationId
-        if (nextSnapshotErrors?.[conversationId]) {
-          const copy = { ...nextSnapshotErrors }
-          delete copy[conversationId]
-          nextSnapshotErrors = copy
-        }
-        return {
-          ...prev,
-          conversationsById: {
-            ...prev.conversationsById,
-            [conversationId]: loaded.conversation
-          },
-          messagesByConversationId: {
-            ...prev.messagesByConversationId,
-            [conversationId]: mergeSnapshotMessages(
-              loaded.messages,
-              prev.messagesByConversationId[conversationId] ?? [],
-              { conversationId, tenantId: session.tenantId }
-            )
-          },
-          cursorsByConversationId: {
-            ...prev.cursorsByConversationId,
-            [conversationId]: loaded.resumeCursor
-          },
-          ...(nextSnapshotErrors !== prev.snapshotErrorByConversationId
-            ? { snapshotErrorByConversationId: nextSnapshotErrors }
-            : {}),
-          ...(loaded.relayState
-            ? {
-                relayStateByConversationId: {
-                  ...(prev.relayStateByConversationId ?? {}),
-                  [conversationId]: loaded.relayState
+      const fresh = isLatestSnapshotRequest(scopeKey, conversationId, snapReqSeq)
+      if (fresh) {
+        latestSnapshotReqSeqByConv.set(`${scopeKey}::${conversationId}`, snapReqSeq)
+        updateScopeData(hubId, accountId, (prev) => {
+          let nextSnapshotErrors = prev.snapshotErrorByConversationId
+          if (nextSnapshotErrors?.[conversationId]) {
+            const copy = { ...nextSnapshotErrors }
+            delete copy[conversationId]
+            nextSnapshotErrors = copy
+          }
+          return {
+            ...prev,
+            conversationsById: {
+              ...prev.conversationsById,
+              [conversationId]: loaded.conversation
+            },
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: mergeSnapshotMessages(
+                loaded.messages,
+                prev.messagesByConversationId[conversationId] ?? [],
+                { conversationId, tenantId: session.tenantId }
+              )
+            },
+            cursorsByConversationId: {
+              ...prev.cursorsByConversationId,
+              [conversationId]: loaded.resumeCursor
+            },
+            ...(nextSnapshotErrors !== prev.snapshotErrorByConversationId
+              ? { snapshotErrorByConversationId: nextSnapshotErrors }
+              : {}),
+            ...(loaded.relayState
+              ? {
+                  relayStateByConversationId: {
+                    ...(prev.relayStateByConversationId ?? {}),
+                    [conversationId]: loaded.relayState
+                  }
                 }
-              }
-            : {})
-        }
-      })
+              : {})
+          }
+        })
+      }
     } catch (err) {
       const isRevoked = err instanceof HubClientError && isRevokedAuthError(err)
       if (
@@ -2095,13 +2097,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
       )
     }))
-    if (conversation.latestSeq > 0) {
+    const ackSeq = Math.max(
+      conversation.latestSeq,
+      get().scopedData[scopeKey]?.conversationsById[conversationId]?.latestSeq ?? 0
+    )
+    if (ackSeq > 0) {
       void runAuthed((auth) =>
-        ackHubCursor(auth, conversationId, conversation.latestSeq, conversation.latestSeq)
+        ackHubCursor(auth, conversationId, ackSeq, ackSeq)
       ).catch(() => undefined)
     }
     if (activeWs && activeWsScope === scopeKey) {
-      activeWs.subscribe(conversationId, resumeCursor)
+      const effectiveCursor =
+        get().scopedData[scopeKey]?.cursorsByConversationId[conversationId] ?? resumeCursor
+      activeWs.subscribe(conversationId, effectiveCursor)
     }
     return true
   }
@@ -6667,59 +6675,60 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             const snapshot = await runAuthed((auth) =>
               fetchConversationSnapshot(auth, effectiveActiveConvId)
             )
-            if (
-              !isLatestSnapshotRequest(activeScopeKeyForSync, effectiveActiveConvId, snapReqSeq) ||
-              !isScopeAccountActive(hubId, accountId)
-            ) {
+            if (!isScopeAccountActive(hubId, accountId)) {
               return
             }
-            const inContextWindow = Boolean(
-              get().contextWindowsByScope[activeScopeKeyForSync]?.[effectiveActiveConvId]
-            )
-            updateScopeData(hubId, accountId, (prev) => {
-              let nextSnapshotErrors = prev.snapshotErrorByConversationId
-              if (nextSnapshotErrors?.[effectiveActiveConvId]) {
-                const copy = { ...nextSnapshotErrors }
-                delete copy[effectiveActiveConvId]
-                nextSnapshotErrors = copy
-              }
-              return {
-                ...prev,
-                conversationsById: {
-                  ...prev.conversationsById,
-                  [effectiveActiveConvId]: snapshot.conversation
-                },
-                ...(inContextWindow
-                  ? {}
-                  : {
-                      messagesByConversationId: {
-                        ...prev.messagesByConversationId,
-                        [effectiveActiveConvId]: mergeSnapshotMessages(
-                          snapshot.messages,
-                          prev.messagesByConversationId[effectiveActiveConvId] ?? [],
-                          { conversationId: effectiveActiveConvId, tenantId: session.tenantId }
-                        )
+            const fresh = isLatestSnapshotRequest(activeScopeKeyForSync, effectiveActiveConvId, snapReqSeq)
+            if (fresh) {
+              latestSnapshotReqSeqByConv.set(`${activeScopeKeyForSync}::${effectiveActiveConvId}`, snapReqSeq)
+              const inContextWindow = Boolean(
+                get().contextWindowsByScope[activeScopeKeyForSync]?.[effectiveActiveConvId]
+              )
+              updateScopeData(hubId, accountId, (prev) => {
+                let nextSnapshotErrors = prev.snapshotErrorByConversationId
+                if (nextSnapshotErrors?.[effectiveActiveConvId]) {
+                  const copy = { ...nextSnapshotErrors }
+                  delete copy[effectiveActiveConvId]
+                  nextSnapshotErrors = copy
+                }
+                return {
+                  ...prev,
+                  conversationsById: {
+                    ...prev.conversationsById,
+                    [effectiveActiveConvId]: snapshot.conversation
+                  },
+                  ...(inContextWindow
+                    ? {}
+                    : {
+                        messagesByConversationId: {
+                          ...prev.messagesByConversationId,
+                          [effectiveActiveConvId]: mergeSnapshotMessages(
+                            snapshot.messages,
+                            prev.messagesByConversationId[effectiveActiveConvId] ?? [],
+                            { conversationId: effectiveActiveConvId, tenantId: session.tenantId }
+                          )
+                        }
+                      }),
+                  cursorsByConversationId: {
+                    ...prev.cursorsByConversationId,
+                    [effectiveActiveConvId]: snapshot.resumeCursor
+                  },
+                  ...(nextSnapshotErrors !== prev.snapshotErrorByConversationId
+                    ? { snapshotErrorByConversationId: nextSnapshotErrors }
+                    : {}),
+                  ...(snapshot.relayState
+                    ? {
+                        relayStateByConversationId: {
+                          ...(prev.relayStateByConversationId ?? {}),
+                          [effectiveActiveConvId]: snapshot.relayState
+                        }
                       }
-                    }),
-                cursorsByConversationId: {
-                  ...prev.cursorsByConversationId,
-                  [effectiveActiveConvId]: snapshot.resumeCursor
-                },
-                ...(nextSnapshotErrors !== prev.snapshotErrorByConversationId
-                  ? { snapshotErrorByConversationId: nextSnapshotErrors }
-                  : {}),
-                ...(snapshot.relayState
-                  ? {
-                      relayStateByConversationId: {
-                        ...(prev.relayStateByConversationId ?? {}),
-                        [effectiveActiveConvId]: snapshot.relayState
-                      }
-                    }
-                  : {})
+                    : {})
+                }
+              })
+              if (activeWs && activeWsScope === activeScopeKeyForSync) {
+                activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
               }
-            })
-            if (activeWs && activeWsScope === activeScopeKeyForSync) {
-              activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
             }
           } catch (err) {
             const isRevoked = err instanceof HubClientError && isRevokedAuthError(err)

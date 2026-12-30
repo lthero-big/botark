@@ -712,4 +712,243 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
     expect(findByTestId(container, 'retry-refresh-snapshot-btn')).toBeTruthy()
     expect(container.textContent).toContain('Fresh synced message')
   })
+
+  describe('RHEA-906: multi-account revocation, concurrent sync/open snapshot sequencing & sync-path revocation', () => {
+    const jsonRes = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
+
+    const flushTicks = async (count = 30) => {
+      for (let i = 0; i < count; i++) {
+        await new Promise((r) => setTimeout(r, 1))
+      }
+    }
+
+    const buildSnapPayload = (
+      s: ReturnType<typeof seedHubDmState>,
+      accountId: string,
+      text = 'history'
+    ) => ({
+      conversation: {
+        tenantId: 't-r899',
+        accountId,
+        conversationId: s.convId,
+        kind: 'dm',
+        title: 'Grok',
+        primaryBotRoute: s.route,
+        createdBy: 'u-owner',
+        createdAtMs: 1,
+        updatedAtMs: 1,
+        latestSeq: 1,
+        participants: []
+      },
+      resumeCursor: 'cur-r906-1',
+      messages: [
+        {
+          tenantId: 't-r899',
+          messageId: 'm-r906-1',
+          conversationId: s.convId,
+          seq: 1,
+          authorId: 'u-owner',
+          authorKind: 'human',
+          authorDeviceId: 'dev-1',
+          text,
+          version: 1,
+          status: 'active',
+          createdAtMs: 1,
+          updatedAtMs: 1
+        }
+      ],
+      watermark: {
+        conversationId: s.convId,
+        principalId: 'u-owner',
+        lastReadSeq: 1,
+        lastDeliveredSeq: 1,
+        unreadCount: 0,
+        unreadMentionCount: 0,
+        updatedAtMs: 1
+      }
+    })
+
+    const stubHubFetch = (
+      s: ReturnType<typeof seedHubDmState>,
+      onSnapshot: (callNum: number, url: string) => Promise<Response>
+    ) => {
+      let snapCount = 0
+      const now = Date.now()
+      const calls: string[] = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input)
+          calls.push(`${init?.method ?? 'GET'} ${url}`)
+          if (url.includes('/snapshot')) return await onSnapshot(++snapCount, url)
+          if (url.includes('/conversations/previews')) {
+            return jsonRes({
+              previews: [
+                {
+                  conversationId: s.convId,
+                  kind: 'dm',
+                  title: 'Grok',
+                  pinned: false,
+                  lastVisibleSeq: 1,
+                  unreadCount: 3,
+                  lastActivityAtMs: now
+                }
+              ]
+            })
+          }
+          if (url.includes('/directory/bots')) return jsonRes({ bots: [] })
+          if (url.includes('/nodes/status')) return jsonRes({ nodes: [] })
+          if (url.includes('/collaboration/policy')) return jsonRes({ policy: { mode: 'manual' } })
+          return jsonRes({
+            ok: true,
+            items: [],
+            data: [],
+            bots: [],
+            nodes: [],
+            contacts: [],
+            delegations: [],
+            connectors: [],
+            runs: [],
+            threads: [],
+            workspaces: [],
+            groups: [],
+            templates: []
+          })
+        })
+      )
+      return calls
+    }
+
+    it('RHEA-906 P1: account B on the same Hub loads history and restores connected state after account A is revoked', async () => {
+      const s = seedHubDmState({ messages: [] })
+      useHubConnectionStore.setState((st) => ({
+        profiles: st.profiles.map((p) => ({
+          ...p,
+          accounts: [
+            ...p.accounts,
+            {
+              ...p.accounts[0]!,
+              accountId: 'acct-b',
+              sessionId: 'sess-b',
+              deviceId: 'dev-b'
+            }
+          ]
+        }))
+      }))
+      stubHubFetch(s, async () => jsonRes(buildSnapPayload(s, 'acct-b', 'account-b-history')))
+
+      useHubConnectionStore.getState().handleSessionRevoked(s.hubId, s.accountId, 'device_revoked')
+      useHubConnectionStore.getState().requestSwitchTarget('prof-r899', 'acct-b')
+      await flushTicks(60)
+      await useHubConnectionStore.getState().syncActiveHub()
+      await useHubConnectionStore.getState().selectConversation(s.convId)
+
+      const state = useHubConnectionStore.getState()
+      const scopedB = state.scopedData[makeHubScopeKey(s.hubId, 'acct-b')]
+      expect(scopedB?.messagesByConversationId[s.convId]?.map((m) => m.text)).toEqual(['account-b-history'])
+      expect(state.profiles[0]?.connectionState).toBe('connected')
+      expect(state.scopedData[s.scopeKey]).toBeUndefined()
+    })
+
+    it('RHEA-906 P2-1: opening the active conversation mid-sync does not abort syncActiveHub tail (restores offline -> connected)', async () => {
+      const s = seedHubDmState({ messages: [] })
+      useHubConnectionStore.setState((st) => ({
+        profiles: st.profiles.map((p) => ({ ...p, connectionState: 'offline' as const }))
+      }))
+      let releaseSyncSnap!: (res: Response) => void
+      stubHubFetch(s, async (n) =>
+        n === 1
+          ? await new Promise<Response>((resolve) => { releaseSyncSnap = resolve })
+          : jsonRes(buildSnapPayload(s, s.accountId, 'clicked-newer-history'))
+      )
+
+      const syncPromise = useHubConnectionStore.getState().syncActiveHub()
+      await flushTicks(20)
+      await useHubConnectionStore.getState().selectConversation(s.convId)
+      releaseSyncSnap(jsonRes(buildSnapPayload(s, s.accountId, 'older-sync-history')))
+      await syncPromise
+      await flushTicks(10)
+
+      expect(useHubConnectionStore.getState().profiles[0]?.connectionState).toBe('connected')
+    })
+
+    it('RHEA-906 P2-2: syncActiveHub completing while selectConversation is in flight still clears unreadCount and sends read ack', async () => {
+      const s = seedHubDmState({ messages: [] })
+      let releaseOpenSnap!: (res: Response) => void
+      const calls = stubHubFetch(s, async (n) =>
+        n === 1
+          ? await new Promise<Response>((resolve) => { releaseOpenSnap = resolve })
+          : jsonRes(buildSnapPayload(s, s.accountId, 'sync-history'))
+      )
+
+      const selectPromise = useHubConnectionStore.getState().selectConversation(s.convId)
+      await flushTicks(5)
+      await useHubConnectionStore.getState().syncActiveHub()
+      releaseOpenSnap(jsonRes(buildSnapPayload(s, s.accountId, 'open-history')))
+      await selectPromise
+      await flushTicks(10)
+
+      const preview = useHubConnectionStore.getState().scopedData[s.scopeKey]?.previews[0]
+      expect(preview?.unreadCount).toBe(0)
+      expect(calls.some((c) => c.startsWith('POST ') && c.includes('/cursor'))).toBe(true)
+    })
+
+    it('RHEA-906 P2-3: when a newer snapshot request fails, an earlier request that succeeds afterwards still populates history and clears error', async () => {
+      const s = seedHubDmState({ messages: [] })
+      let releaseEarlier!: (res: Response) => void
+      stubHubFetch(s, async (n) =>
+        n === 1
+          ? await new Promise<Response>((resolve) => { releaseEarlier = resolve })
+          : jsonRes({ code: 'INTERNAL_ERROR', message: 'newer failed' }, 500)
+      )
+
+      const earlierPromise = useHubConnectionStore.getState().selectConversation(s.convId)
+      await flushTicks(5)
+      await useHubConnectionStore.getState().selectConversation(s.convId)
+      releaseEarlier(jsonRes(buildSnapPayload(s, s.accountId, 'recovered-earlier-history')))
+      await earlierPromise
+
+      const scoped = useHubConnectionStore.getState().scopedData[s.scopeKey]!
+      expect(scoped.messagesByConversationId[s.convId]?.map((m) => m.text)).toEqual(['recovered-earlier-history'])
+      expect(scoped.snapshotErrorByConversationId?.[s.convId]).toBeUndefined()
+    })
+
+    it('RHEA-906 sync-path revocation: syncActiveHub snapshot DEVICE_REVOKED or late 500 after revocation never recreates scope or writes localStorage', async () => {
+      const storageMap = new Map<string, string>()
+      const fakeStorage = {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => { storageMap.set(k, v) },
+        removeItem: (k: string) => { storageMap.delete(k) },
+        clear: () => { storageMap.clear() },
+        key: (i: number) => Array.from(storageMap.keys())[i] ?? null,
+        get length() { return storageMap.size }
+      }
+      Object.defineProperty(window, 'localStorage', { value: fakeStorage, configurable: true })
+
+      for (const late of [false, true]) {
+        storageMap.clear()
+        const s = seedHubDmState({ messages: [] })
+        let releaseLate!: (res: Response) => void
+        stubHubFetch(s, async () =>
+          late
+            ? await new Promise<Response>((resolve) => { releaseLate = resolve })
+            : jsonRes({ code: 'DEVICE_REVOKED', errorCode: 'DEVICE_REVOKED', message: 'Device revoked' }, 401)
+        )
+
+        const syncPromise = useHubConnectionStore.getState().syncActiveHub()
+        await flushTicks(20)
+        if (late) {
+          useHubConnectionStore.getState().handleSessionRevoked(s.hubId, s.accountId, 'device_revoked')
+          releaseLate(jsonRes({ code: 'INTERNAL_ERROR', message: 'late 500' }, 500))
+        }
+        await syncPromise
+
+        expect(useHubConnectionStore.getState().scopedData[s.scopeKey]).toBeUndefined()
+        for (const val of storageMap.values()) {
+          expect(val).not.toContain(s.scopeKey)
+        }
+      }
+    })
+  })
 })
