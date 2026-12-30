@@ -1516,19 +1516,32 @@ class MainSessionDirectDmTest {
 
     @Test fun r1GroupAndNonCanonicalDm422SecretRejectedIsolatesSingleMessageWithoutBlockingOtherRooms() {
         val cloud = route("gem-r1", provider = "gemini")
-        bots += buildJsonObject {
-            put("route", Json.encodeToJsonElement(cloud))
-            put("displayName", "Gemini")
-            put("enabled", true)
-            put("onlineStatus", "online")
-            put("locality", "cloud_bot")
-            put("groupId", "g1")
-        }
-        availabilityOverrides[cloud.key] = buildJsonObject {
-            put("directDmAvailable", true)
-            put("directDmExecutionCapability", "cloud_direct")
-            put("directDmState", "cloud_ready")
-            put("isAvailable", true)
+        val otherCloud = route("gem-r1-other", provider = "gemini")
+        bots += listOf(
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            },
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(otherCloud))
+                put("displayName", "Gemini Legacy")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        for (r in listOf(cloud, otherCloud)) {
+            availabilityOverrides[r.key] = buildJsonObject {
+                put("directDmAvailable", true)
+                put("directDmExecutionCapability", "cloud_direct")
+                put("directDmState", "cloud_ready")
+                put("isAvailable", true)
+            }
         }
         chats += listOf(
             buildJsonObject {
@@ -1547,7 +1560,7 @@ class MainSessionDirectDmTest {
                 put("title", "Legacy Cloud DM")
                 put("unreadCount", 0)
                 put("kind", "dm")
-                put("primaryBotRoute", Json.encodeToJsonElement(cloud))
+                put("primaryBotRoute", Json.encodeToJsonElement(otherCloud))
                 put("lastActivityAtMs", 1000L)
             }
         )
@@ -1555,6 +1568,7 @@ class MainSessionDirectDmTest {
         val c = client()
         c.refreshBots()
         val cloudDm = c.openDirectDm(cloud)
+        assertNotEquals("dm_legacy_non_canon_r1", cloudDm.conversationId)
 
         // 1. Group chat & non-canonical DM return HTTP 422 SECRET_REJECTED (matching Hub `security.rs:642-660` / `hub_state.rs:7228-7235`).
         //    Each offending message MUST be isolated individually so subsequent unrelated rooms still deliver.
