@@ -3702,12 +3702,17 @@ impl DelegationEngine {
                 .get(&key)
                 .map(String::as_str)
                 .unwrap_or(&r.bot_id);
-            let distilled = distill_friend_consultation_prompt(
-                trimmed,
-                caller_label,
-                target_display,
-                Some(r),
-            );
+            // The user approved this exact question, so it is not reworded.
+            let distilled = if input.pinned_target_keys.is_some() {
+                DistilledFriendConsultationPrompt {
+                    core_question: trimmed.to_string(),
+                    prompt_for_friend: format!(
+                        "[BotArk Hub 代用户咨询]\n用户通过 BotArk Hub 向你提出下面的问题。请直接回答，不要转发，也不要联系其他 Bot。\n\n{trimmed}"
+                    ),
+                }
+            } else {
+                distill_friend_consultation_prompt(trimmed, caller_label, target_display, Some(r))
+            };
             target_specs.push((
                 r.clone(),
                 format!("fdm_{}_{}", r.provider_id, r.bot_id),
@@ -4895,19 +4900,30 @@ fn name_positions<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = (usi
         })
 }
 
-/// True when the text mentions this bot by name.
-pub fn mentions_bot_name(text: &str, name: &str) -> bool {
-    let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
-    let found = name_positions(&text, &name).next().is_some();
-    found
-}
-
 /// The names a user may call these friends by.
 pub fn friend_names(friends: &[Value]) -> impl Iterator<Item = &str> {
     friends
         .iter()
         .flat_map(|f| ["displayName", "providerId"].map(|k| f[k].as_str()))
         .flatten()
+}
+
+/// The friends with exactly this display name, botId or routeKey. Case and spaces do not matter,
+/// but part of a name or a platform is not enough.
+pub(crate) fn exact_friend_matches<'a>(name: &str, friends: &'a [Value]) -> Vec<&'a Value> {
+    let clean = name.trim().trim_start_matches('@').trim();
+    // A routeKey names one bot for certain. A botId may also be another bot's name; then both match.
+    let by_key: Vec<&Value> = friends.iter().filter(|f| f["routeKey"].as_str() == Some(clean)).collect();
+    if !by_key.is_empty() {
+        return by_key;
+    }
+    let plain = |s: &str| s.to_lowercase().split_whitespace().collect::<String>();
+    let wanted = plain(clean);
+    let named = |f: &Value| f["displayName"].as_str().is_some_and(|n| plain(n) == wanted);
+    friends
+        .iter()
+        .filter(|f| !wanted.is_empty() && (f["route"]["botId"].as_str() == Some(clean) || named(f)))
+        .collect()
 }
 
 fn trim_group_target_clause(raw: &str) -> String {
@@ -5724,10 +5740,10 @@ pub fn build_controlled_friend_directory_prompt_for_kind(
         lines.push("[[/BOTARK_FRIEND_DM]]".to_string());
         lines.push("3. 群聊防误触发硬约束：如果用户只是普通群聊讨论、单纯提及某位好友或角色、同时 @ 多位成员要求各自作答，或引用某位成员已有发言让你复核，严禁输出该指令块，请直接以你本人身份正常作答。".to_string());
     } else {
-        lines.push("1. 当用户明确或隐含希望你向【可自动协作】分组中的某位/多位好友求证、咨询、对比或协作，且当前消息尚未附带他们的回传结果时，严禁回答“我没有私信工具权限”或假装他们已回复。若用户点名的目标位于【可见但当前不可自动协作】分组，请直接如实说明其不可自动协作的原因，不要输出指令块，也不要虚构其回复。".to_string());
-        lines.push("2. 需要向【可自动协作】好友发起真实隔离私信时，请直接输出且仅输出以下结构化好友私信指令块，Hub 会拦截该块、真实执行独立好友私信并将归属结果回传给你做最终汇总：".to_string());
+        lines.push("1. 自己能可靠回答时直接回答。确实需要向【可自动协作】分组中的一位好友求证或咨询时，可以提出建议；你不能自己联系好友，Hub 会先让用户确认对象和问题，用户确认后才发送。严禁假装已经问过或好友已回复。若用户点名的目标位于【可见但当前不可自动协作】分组，请直接如实说明其不可自动协作的原因，不要输出指令块，也不要虚构其回复。".to_string());
+        lines.push("2. 要提出建议时，请直接输出且仅输出以下结构化指令块。targets 只写 1 位好友；question 写成对方单独看也能回答的完整问题，只含必要内容，因为用户看到什么就发送什么：".to_string());
         lines.push("[[BOTARK_FRIEND_DM]]".to_string());
-        lines.push(r#"{"targets":["<好友botId或名称>"],"question":"<提炼后的独立核心问题，不含自指外壳>"}"#.to_string());
+        lines.push(r#"{"targets":["<好友botId或名称>"],"question":"<独立完整的问题>"}"#.to_string());
         lines.push("[[/BOTARK_FRIEND_DM]]".to_string());
         lines.push("3. 如果用户的普通对话不需要联系好友（包括仅询问好友列表与状态），正常直接回答即可，不要输出该指令块。".to_string());
     }
@@ -6244,8 +6260,8 @@ fn words_end(text: &str, at: usize, words: &[String]) -> Option<usize> {
     Some(end)
 }
 
-/// Which bots one private message allows to be consulted. The user's own words only ever narrow
-/// this down; they never send anything by themselves.
+/// Which bots a cloud bot may suggest to consult after one private message. The user's own words only
+/// ever narrow this down. Nothing is sent before the user confirms (`hub_state::consult`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConsultScope {
     Refused,
@@ -6253,27 +6269,16 @@ pub enum ConsultScope {
     OwnChoice,
     /// Exactly one bot is mentioned, so no other may be asked.
     One(BotRouteTuple),
-    /// `/compare A, B: question`, the only way to ask several.
-    Several(Vec<BotRouteTuple>),
     /// Several bots are mentioned, or a name fits several. Nobody is asked.
     Unclear(Vec<String>),
 }
 
 impl ConsultScope {
-    pub fn max_targets(&self) -> usize {
-        match self {
-            Self::Refused | Self::Unclear(_) => 0,
-            Self::OwnChoice | Self::One(_) => 1,
-            Self::Several(routes) => routes.len(),
-        }
-    }
-
     pub fn allows(&self, route: &BotRouteTuple) -> bool {
         match self {
             Self::Refused | Self::Unclear(_) => false,
             Self::OwnChoice => true,
             Self::One(one) => one == route,
-            Self::Several(routes) => routes.contains(route),
         }
     }
 
@@ -6287,7 +6292,7 @@ impl ConsultScope {
             Self::Unclear(names) => {
                 let names: Vec<String> = names.iter().take(8).map(|n| n.chars().take(40).collect()).collect();
                 Some(format!(
-                    "[好友协作提示] 不能确定用户要咨询哪一个 Bot（{}），Hub 没有向任何 Bot 发送。请不要输出咨询指令，也不要编造回复。可以告诉用户：问一个 Bot 时只写它的名字，例如“问一下 小青：问题”，同名时写它的 id；要同时问多个（最多 {HARD_MAX_PARALLEL_CONCURRENCY} 个），发送“/compare 名称1, 名称2：问题”，冒号后要写明问题。",
+                    "[好友协作提示] 不能确定用户要咨询哪一个 Bot（{}），Hub 没有向任何 Bot 发送。请不要输出咨询指令，也不要编造回复。可以告诉用户：发送“/ask 名称：问题”咨询一个 Bot，或“/compare 名称1, 名称2：问题”同时咨询几个（最多 {HARD_MAX_PARALLEL_CONCURRENCY} 个）。",
                     if names.is_empty() { "没有写明名称".to_string() } else { names.join("、") }
                 ))
             }
@@ -6297,7 +6302,7 @@ impl ConsultScope {
 }
 
 /// The first colon that ends a list of names, not one inside a routeKey or a botId.
-fn name_list_end(text: &str, friends: &[Value]) -> Option<usize> {
+pub(crate) fn name_list_end(text: &str, friends: &[Value]) -> Option<usize> {
     let ids: Vec<(usize, usize)> = friends
         .iter()
         .flat_map(|f| [f["routeKey"].as_str(), f["route"]["botId"].as_str()])
@@ -6320,23 +6325,6 @@ pub fn consult_scope(prompt: &str, friends: &[Value], caller_names: &[&str]) -> 
         return ConsultScope::Refused;
     }
     let colon = name_list_end(prompt, friends);
-    const COMMAND: &str = "/compare";
-    let list = prompt.get(..COMMAND.len()).filter(|c| c.eq_ignore_ascii_case(COMMAND)).map(|c| &prompt[c.len()..]);
-    if let Some(rest) = list.filter(|l| !l.starts_with(|c: char| c.is_alphanumeric())) {
-        let (list, question) = rest.split_at(colon.map_or(0, |i| i - COMMAND.len()));
-        let names: Vec<String> = list.split([',', '，', '、']).map(|n| n.trim().to_string()).collect();
-        let (routes, unclear, unknown) = resolve_authorized_directive_targets(&names, friends);
-        // An empty name is an unknown one, and only the user's own question may go to several.
-        let complete = unclear.is_empty()
-            && unknown.is_empty()
-            && routes.len() == names.len()
-            && question.contains(char::is_alphanumeric);
-        return if complete && (2..=HARD_MAX_PARALLEL_CONCURRENCY).contains(&routes.len()) {
-            ConsultScope::Several(routes)
-        } else {
-            ConsultScope::Unclear(names.into_iter().filter(|n| !n.is_empty()).collect())
-        };
-    }
     let caller: HashSet<String> = caller_names.iter().flat_map(|n| name_words(n)).collect();
     let book = NameBook::new(friends, &caller);
     let mentioned = |text: &str| {
@@ -6442,7 +6430,6 @@ mod scope_tests {
             list.reverse();
             match consult_scope(text, &list, &["Grok", "grok-main"]) {
                 ConsultScope::One(r) => r.route_key(),
-                ConsultScope::Several(rs) => rs.iter().map(|r| r.route_key()).collect::<Vec<_>>().join("+"),
                 ConsultScope::Unclear(_) => "unclear".into(),
                 ConsultScope::Refused => "refused".into(),
                 ConsultScope::OwnChoice => "own choice".into(),
@@ -6472,7 +6459,6 @@ mod scope_tests {
     #[test]
     fn privacy_as_a_topic_is_not_a_refusal() {
         all(&["私下问一下 Gemini Main：1+1", "私下咨询 Gemini Main：1+1"], "h::gemini::a::g1");
-        all(&["/compare Gemini Main, 术语库：浏览器私密模式是什么"], "h::gemini::a::g1+h::qwen::a::q1");
         all(&["浏览器隐私模式怎么开", "隱私政策是什麼", "What is incognito?", "private mode vs a new window"], "own choice");
         all(&["不要私下问 Gemini Main", "私密模式的记录不要外传", "請勿外傳，請摘要", "仅供你阅读，请总结", "僅供你閱讀，請摘要"], "refused");
     }
@@ -6587,23 +6573,12 @@ mod scope_tests {
         assert_eq!(directive("Atlas", &mixed), (vec![], 1, 0));
     }
 
+    /// The commands are read elsewhere (`hub_state::consult`). As ordinary text they pick nobody.
     #[test]
-    fn only_the_command_asks_several() {
-        let both = "h::gemini::a::g1+h::qwen::a::q1";
-        all(&[
-            "/compare Gemini Main, 术语库：1+1", "/compare Gemini Main、术语库: 小青和 Dot 哪个好", "/COMPARE h::gemini::a::g1，q1：1+1", "  /compare @Gemini, @术语库: x",
-        ], both);
-        all(&[
-            "/compare Gemini Main：1+1", "/compare Gemini Main 术语库", "/compare Gemini Main, 术语库", "/compare Gemini Main, 没有的：1+1", "/compare Gemini, Gemini Main：1+1",
-            "/compare", "/compare：1+1", "/compare Gemini Main 或 术语库, Dot：1+1",
-        ], "unclear");
-        assert_ne!(scope("请 /compare Gemini Main, 术语库：1+1", &friends()), both);
-        let five: Vec<Value> = (1..=5).map(|i| bot(&format!("助理{i}号"), "gemini", "a", &format!("b{i}"))).collect();
-        assert_eq!(scope("/compare b1, b2, b3, b4：x", &five).matches('+').count(), 3);
-        assert_eq!(scope("/compare b1, b2, b3, b4, b5：x", &five), "unclear");
+    fn several_names_are_nobody() {
+        all(&["/compare Gemini Main, 术语库：1+1", "问一下 Gemini Main 和 术语库：1+1"], "unclear");
         // An id may contain a colon.
         let odd = [bot("甲", "grok", "a", "grok-default:7"), bot("乙", "gemini", "a", "g")];
-        assert_eq!(scope("/compare h::grok::a::grok-default:7, 乙: x", &odd), "h::grok::a::grok-default:7+h::gemini::a::g");
         assert_eq!(scope("问一下 h::grok::a::grok-default:7：乙是谁", &odd), "h::grok::a::grok-default:7");
     }
 

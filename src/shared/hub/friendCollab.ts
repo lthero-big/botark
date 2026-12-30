@@ -313,9 +313,14 @@ export function isCollabRunResultUnknown(run: RunOutcomeFields): boolean {
   return Boolean(run.outboundMessageId) && !isCollabRunRefused(run)
 }
 
-export function canRetryCollabRun(run: RunOutcomeFields): boolean {
+/** Topic of the runs behind a consultation card (RHEA-885). The card already tells their story. */
+export const HUB_CONSULT_TOPIC = 'hub-consult'
+
+export function canRetryCollabRun(run: RunOutcomeFields & { readonly topicKey?: string }): boolean {
   return (
     run.retryable &&
+    // The Hub asks a consultation again only on a new message of the user.
+    run.topicKey !== HUB_CONSULT_TOPIC &&
     !run.deliveryUnverified &&
     !isFriendCollabRunActive(run.state) &&
     !isCollabRunResultUnknown(run)

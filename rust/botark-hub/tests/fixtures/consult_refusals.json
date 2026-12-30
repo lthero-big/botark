@@ -1,5 +1,5 @@
 {
-  "comment": "Messages after which no bot may be asked, whatever the main bot answers. Used for Grok DMs (rhea_861) and cloud bot DMs (rhea_675), with the friends Gemini Main and QA 术语库.",
+  "comment": "Messages after which no bot may be asked, whatever the main bot answers. Used inside commands (rhea_861) and in cloud bot DMs (rhea_675), with the friends Gemini Main and QA 术语库.",
   "refused": [
     "不要为了图省事，直接问一下 Gemini Main：1+1",
     "/compare Gemini Main, QA 术语库：1+1，不要问其他模型",

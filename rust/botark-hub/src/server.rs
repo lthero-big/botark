@@ -18,6 +18,7 @@ use crate::delegation::{
     AutonomousFriendDmInput, ConsultScope, ControlledDelegationInput, DelegateParallelInput, DelegationEngine,
 };
 use crate::error::{HubError, HubResult};
+use crate::hub_state::consult;
 use crate::hub_state::connector_dedup::{
     AcquireConnectorRunSlotOutcome, ConnectorRunDedupMode, ConnectorRunLeaderTicket,
     ConnectorRunSlotKey, LeaderFlightGuard, SingleflightOutcome, ABORT_REASON_NONE,
@@ -3484,11 +3485,29 @@ async fn handle_post_message(
     let offline_queue_policy =
         OfflineQueuePolicy::parse(obj.get("offlineQueuePolicy").and_then(|v| v.as_str()))?;
     let offline_queue_ttl_ms = obj.get("offlineQueueTtlMs").and_then(|v| v.as_i64());
+    let text = obj.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let picked: Vec<String> = match obj.get("consultTargets") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|_| HubError::invalid_input("consultTargets must be an array of routeKeys"))?,
+    };
+    // A consultation is for the Hub. An empty mention list keeps it away from the chat's own bot.
+    let consult_chat = if picked.is_empty() && !consult::is_command(text) {
+        None
+    } else {
+        state.hub.consult_chat_bot(&ctx, &conversation_id)
+    };
+    if consult_chat.is_none() && !picked.is_empty() {
+        return Err(HubError::invalid_input(
+            "consultTargets only works in your own private chat with a bot",
+        ));
+    }
+    let mentions = if consult_chat.is_some() { Some(Vec::new()) } else { mentions };
     let (msg, dup, receipts) = state.hub.post_message_with_relay_options(
         &ctx,
         &conversation_id,
         obj.get("messageId").and_then(|v| v.as_str()),
-        obj.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+        text,
         obj.get("threadId").and_then(|v| v.as_str()).map(String::from),
         obj.get("parentMessageId")
             .and_then(|v| v.as_str())
@@ -3506,6 +3525,25 @@ async fn handle_post_message(
         offline_queue_ttl_ms,
     )?;
     let mut resp = json!({ "ok": true, "data": msg, "deduplicated": dup });
+    if let Some(chat_route) = consult_chat {
+        let friends = state.hub.consult_friends(&state.delegation, &ctx, &chat_route)?;
+        let (card, run) = state.hub.begin_consult(
+            &ctx,
+            &conversation_id,
+            consult::NewConsult {
+                origin: consult::Origin::Explicit,
+                proposed_by: None,
+                chat_route,
+                source_message_id: Some(msg.message_id.clone()),
+                request: consult::read_request(text, &picked, &friends),
+                attachments: consult::attachments_of(&msg),
+            },
+        )?;
+        if let Some(run) = run {
+            state.hub.spawn_consult(&state.delegation, &ctx, &conversation_id, run);
+        }
+        resp["hubConsult"] = json!(card);
+    }
     if let Some(r) = receipts {
         let relay_jobs: Vec<Value> = r
             .iter()
@@ -4890,7 +4928,6 @@ async fn handle_relay(
             state
                 .hub
                 .update_job(&ctx, node, lease, &body, uri.path().ends_with("/complete"))?;
-        state.hub.spawn_pending_relay_consults(&state.delegation);
         return Ok(json_ok(StatusCode::OK, result));
     }
     let wait = body["waitMs"].as_i64().unwrap_or(20_000).clamp(0, 25_000);
@@ -4900,7 +4937,7 @@ async fn handle_relay(
     let ticket = state.hub.relay_claim_ticket();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
     let claim = |ctx: &RequestContext, woken: bool| {
-        state.hub.relay_claim_step(&state.delegation, ctx, node, &body, ticket, woken)
+        state.hub.relay_claim_step(ctx, node, &body, ticket, woken)
     };
     let (mut leases, _) = claim(&ctx, false)?;
     let mut waiting = leases.is_empty() && wait > 0;
@@ -5560,6 +5597,30 @@ async fn handle_connector_run(
     let conv_snap = state
         .hub
         .get_conversation_snapshot(&ctx, conversation_id)?;
+    if conv_snap.conversation.kind == "dm" {
+        // Clients that do not know consultations also ask the chat's bot to answer the command.
+        let card = trigger_msg_for_att
+            .and_then(|id| state.hub.explicit_card(&ctx, conversation_id, id));
+        if let Some(card) = card {
+            return Ok(json_ok(
+                StatusCode::ACCEPTED,
+                json!({
+                    "ok": true,
+                    "handledBy": "hub_consult",
+                    "requestId": obj.get("requestId"),
+                    "state": "completed",
+                    "deduplicated": true,
+                    "messageId": card.message_id,
+                    "finalText": card.text
+                }),
+            ));
+        }
+        if consult::is_command(prompt) {
+            return Err(HubError::invalid_input(
+                "Consultation commands have to be posted as a message in the private chat",
+            ));
+        }
+    }
 
     let run_attachments = state.hub.resolve_attachments_for_connector_run(
         &ctx,
@@ -6193,9 +6254,6 @@ async fn handle_connector_run(
                             if let Some(note) = scope.note() {
                                 effective_prompt = format!("{effective_prompt}\n\n{note}");
                             }
-                            if let ConsultScope::Several(_) = scope {
-                                effective_prompt.push_str("\n\n[好友协作提示] 用户用 /compare 指定了要同时咨询的好友。请输出一个指令块，targets 写全这些好友，question 写它们都要回答的问题。");
-                            }
                             let refused = scope == ConsultScope::Refused;
                             dm_scope = Some(scope);
                             !refused
@@ -6300,10 +6358,55 @@ async fn handle_connector_run(
                 &task_view.connector_id,
             )?;
 
-            // Single-hop structured friend-DM loopback, within what the user's message allows
-            // and Bot A explicitly emitted a `[[BOTARK_FRIEND_DM]]` directive for authorized friends
-            if loopback_directive_enabled {
-                if let Some(directive) = parse_structured_friend_dm_directive(&outcome.text) {
+            let directive = loopback_directive_enabled
+                .then(|| parse_structured_friend_dm_directive(&outcome.text))
+                .flatten();
+            // In a private chat the directive is only a suggestion. It becomes a card, and nothing
+            // is sent before the user confirms that card.
+            let mut suggestion: Option<consult::NewConsult> = None;
+            if let (Some(scope), Some(d)) = (&dm_scope, &directive) {
+                let (routes, _, _) = resolve_authorized_directive_targets(
+                    &d.targets,
+                    &visible_friends_for_loopback,
+                );
+                let target = routes.iter().filter(|r| scope.allows(r)).find_map(|r| {
+                    let key = r.route_key();
+                    visible_friends_for_loopback
+                        .iter()
+                        .find(|f| f["routeKey"] == key.as_str() && f["autoCollabCapable"] == true)
+                        .and_then(consult::target_of)
+                });
+                if let Some(target) = target {
+                    let wanted = d.attachment_ids.as_ref().unwrap_or(&run_attachment_ids);
+                    if wanted.iter().any(|id| !run_attachment_ids.contains(id)) {
+                        return Err(HubError::new(
+                            "ATTACHMENT_UNAUTHORIZED",
+                            "The suggestion names an attachment outside this turn",
+                            StatusCode::FORBIDDEN,
+                        ));
+                    }
+                    suggestion = Some(consult::NewConsult {
+                        origin: consult::Origin::Proposal,
+                        proposed_by: Some(task_view.alias.clone()),
+                        chat_route: task_bot_route.clone(),
+                        source_message_id: task_trigger_msg_id.clone(),
+                        request: Ok((vec![target], d.question.clone())),
+                        attachments: run_attachments
+                            .iter()
+                            .filter(|a| wanted.contains(&a.attachment_id))
+                            .map(|a| consult::Attachment {
+                                attachment_id: a.attachment_id.clone(),
+                                name: a.name.clone(),
+                            })
+                            .collect(),
+                    });
+                }
+            }
+
+            // Single-hop structured friend-DM loopback for groups. In a private chat it only
+            // answers a directive that cannot become a suggestion.
+            if suggestion.is_none() {
+                if let Some(directive) = directive {
                     // Fail-closed privilege escalation check (`RHEA-731` §1.2 / neg_20):
                     // Any attachmentIds named in Bot A's directive MUST be a strict subset of this turn's `run_attachment_ids`.
                     let loopback_attachment_ids: Option<Vec<String>> =
@@ -6331,9 +6434,6 @@ async fn handle_connector_run(
                             &visible_friends_for_loopback,
                         );
                     if let Some(scope) = &dm_scope {
-                        if let ConsultScope::Several(routes) = scope {
-                            matched_routes = routes.clone();
-                        }
                         matched_routes.retain(|r| scope.allows(r));
                     }
                     // Fail-closed orthogonal guard (`RHEA-789`): partition resolved visible targets
@@ -6372,9 +6472,8 @@ async fn handle_connector_run(
                         }
                     }
 
-                    // Counted after the check above, so a bot that cannot be asked takes nobody's place.
-                    if let Some(scope) = &dm_scope {
-                        delegatable_routes.truncate(scope.max_targets());
+                    if dm_scope.is_some() {
+                        delegatable_routes.clear();
                     }
                     let had_delegatable = !delegatable_routes.is_empty();
                     let mut loopback_output_artifacts: Vec<CollabMediaRefSummary> = Vec::new();
@@ -6565,7 +6664,10 @@ async fn handle_connector_run(
                 }
             }
 
-            let final_text = outcome.text;
+            let mut final_text = match &suggestion {
+                Some(s) => s.request.as_ref().map(|(_, q)| q.clone()).unwrap_or_default(),
+                None => outcome.text,
+            };
             if sensitive.iter().any(|s| !s.is_empty() && final_text.contains(s)) {
                 return Err(HubError::new(
                     "SECRET_LEAK_BLOCKED",
@@ -6576,6 +6678,21 @@ async fn handle_connector_run(
             let safe_thought = outcome.thought.filter(|t| {
                 !sensitive.iter().any(|s| !s.is_empty() && t.contains(s))
             });
+
+            // The card is this turn's answer, so it is written at the point where the reply would be.
+            let suggestion_card = match suggestion {
+                Some(new) => {
+                    task_state.hub.verify_run_writeback_authorized(
+                        &task_ctx,
+                        &task_conv_id,
+                        &task_view.connector_id,
+                    )?;
+                    let (card, _) = task_state.hub.begin_consult(&task_ctx, &task_conv_id, new)?;
+                    final_text = card.text.clone();
+                    Some(card)
+                }
+                None => None,
+            };
 
             let chunk_id = format!("chk_1_{}", random_hex(3));
             {
@@ -6623,16 +6740,24 @@ async fn handle_connector_run(
                 &task_view.connector_id,
             )?;
 
-            let (msg, _, _) = task_state.hub.post_bot_message_with_attachments(
-                &task_ctx,
-                &task_conv_id,
-                &final_text,
-                (!collab_output_artifact_att_ids.is_empty())
-                    .then_some(collab_output_artifact_att_ids.clone()),
-                Some(&completion_meta),
-                None,
-                &task_bot_author,
-            )?;
+            let msg = match suggestion_card {
+                Some(card) => card,
+                None => {
+                    task_state
+                        .hub
+                        .post_bot_message_with_attachments(
+                            &task_ctx,
+                            &task_conv_id,
+                            &final_text,
+                            (!collab_output_artifact_att_ids.is_empty())
+                                .then_some(collab_output_artifact_att_ids.clone()),
+                            Some(&completion_meta),
+                            None,
+                            &task_bot_author,
+                        )?
+                        .0
+                }
+            };
             if let Some(ref mut guard) = relay_guard {
                 guard.disarmed = true;
                 let _ = task_state.hub.complete_group_relay_turn(
@@ -7301,6 +7426,18 @@ async fn handle_decide_approval(
     )?;
     let obj = parse_json_object(body)?;
     let decision = obj.get("decision").and_then(|v| v.as_str()).unwrap_or("");
+    let shown = obj.get("binding").and_then(|v| v.as_str());
+    if let Some((approval, card, run)) =
+        state.hub.decide_consult(&ctx, &approval_id, decision, shown)?
+    {
+        if let Some(run) = run {
+            state.hub.spawn_consult(&state.delegation, &ctx, &approval.source_conversation_id, run);
+        }
+        return Ok(json_ok(
+            StatusCode::OK,
+            json!({ "ok": true, "approval": approval, "message": card }),
+        ));
+    }
     let approval = state
         .hub
         .decide_delegation_approval_ticket(&ctx, &approval_id, decision)?;

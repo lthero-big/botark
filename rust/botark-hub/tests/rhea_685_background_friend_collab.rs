@@ -2417,6 +2417,22 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
     assert_eq!(st_clean_ok, 201);
 
     // ----- (3) `POST /api/hub/v1/connector-runs` forwards topicKey/topicLabel on BOTH paths -----
+    // In a group, because a bot in a private chat only suggests a consultation (`RHEA-885`).
+    let (st_grp, grp) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations", base),
+        &tok_a,
+        json!({
+            "kind": "group",
+            "title": "Topics",
+            "participants": [
+                { "participantId": format!("{}::qwen::acct_a::bot-a", hub_id), "kind": "bot", "role": "bot", "displayName": "AlphaBot", "route": route_a }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_grp, 201, "{grp}");
+    let group_id = grp["data"]["conversationId"].as_str().unwrap().to_string();
     // Path 3a: a mentioned friend (@Beta1) with default topic vs explicit topicKey/topicLabel
     let (st_cr_def, cr_def) = post_json(
         &client,
@@ -2426,7 +2442,7 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
             "providerId": "qwen",
             "accountId": "acct_a",
             "botId": "bot-a",
-            "conversationId": dm_id,
+            "conversationId": group_id,
             "prompt": "问一下 @Beta1 默认主题的看法"
         }),
     )
@@ -2446,7 +2462,7 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
             "providerId": "qwen",
             "accountId": "acct_a",
             "botId": "bot-a",
-            "conversationId": dm_id,
+            "conversationId": group_id,
             "prompt": "问一下 @Beta1 新主题方案怎么样",
             "topicKey": "topic_stage4_arch",
             "topicLabel": "Stage 4 架构评审"
@@ -2481,7 +2497,7 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
             "providerId": "qwen",
             "accountId": "acct_a",
             "botId": "bot-a",
-            "conversationId": dm_id,
+            "conversationId": group_id,
             "prompt": "TRIGGER_LOOPBACK_TOPIC 请结合同事意见给出建议",
             "collabTopicKey": "topic_loopback_v2",
             "collabTopicLabel": "Loopback 专项主题"

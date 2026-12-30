@@ -57,6 +57,7 @@ import {
   resolveHubBotAvailability
 } from '@shared/hub/botAvailability'
 import {
+  HUB_CONSULT_TOPIC,
   isFriendCollabRunActive,
   type FriendCollabRun,
   type FriendCollabThread
@@ -176,6 +177,14 @@ import {
   FriendCollabRunCard
 } from './FriendCollabUI'
 import { HubConsultationSource } from './HubConsultationSource'
+import { HubConsultCard } from './HubConsultCard'
+import { HubConsultChips, HubConsultPicker } from './HubConsultPicker'
+import {
+  HUB_CONSULT_CAPABILITY,
+  hubConsultCandidates,
+  isHubConsultCommand,
+  parseHubConsultCard
+} from '@/lib/hubConsult'
 import { FriendDelegationBar } from './FriendDelegationBar'
 import {
   buildGroupMentionCandidates,
@@ -368,6 +377,7 @@ export function LunaChatPane({
   const pendingPermalinkJump = useHubConnectionStore((s) => s.pendingPermalinkJump)
 
   const sendMessage = useHubConnectionStore((s) => s.sendMessage)
+  const decideHubConsult = useHubConnectionStore((s) => s.decideHubConsult)
   const uploadAttachment = useHubConnectionStore((s) => s.uploadAttachment)
   const cancelConversationRuns = useHubConnectionStore((s) => s.cancelConversationRuns)
   const editMessage = useHubConnectionStore((s) => s.editMessage)
@@ -419,6 +429,7 @@ export function LunaChatPane({
   const [composerExpanded, setComposerExpanded] = useState(false)
   const [sending, setSending] = useState(false)
   const [selectedMentions, setSelectedMentions] = useState<BotRouteTuple[]>([])
+  const [consultTargets, setConsultTargets] = useState<readonly string[]>([])
   const [draftReferences, setDraftReferences] = useState<readonly HubMessageReference[]>([])
   const [replyTarget, setReplyTarget] = useState<{ messageId: string; preview: string; selection?: MessageTextQuoteSelector } | null>(null)
   const [editingMsg, setEditingMsg] = useState<{ messageId: string; version: number } | null>(null)
@@ -602,6 +613,7 @@ export function LunaChatPane({
     setEditingMsg(null)
     setWideLongMessageIds(new Set())
     setSelectedMentions([])
+    setConsultTargets([])
     setActiveMentionSpan(null)
     setMentionCursor(0)
     setCanvasDoc(null)
@@ -921,6 +933,9 @@ export function LunaChatPane({
     const coveredRunIds = new Set<string>()
     for (const { items } of consultationByMessageId.values()) {
       for (const item of items) if (item.collabRunId) coveredRunIds.add(item.collabRunId)
+    }
+    for (const run of conversationCollabRuns) {
+      if (run.topicKey === HUB_CONSULT_TOPIC) coveredRunIds.add(run.runId)
     }
     const coveredEvents = new Set<string>()
     const byMsg = new Map<string, FriendCollabRun>()
@@ -1872,11 +1887,22 @@ export function LunaChatPane({
     convKind === 'dm' ? primaryPlatformId : undefined
   )
   const hasBlockingAttachments = draftAttachments.some((a) => a.status !== 'ready')
+  const consultAvailable =
+    convKind === 'dm' && profile.capabilities?.includes(HUB_CONSULT_CAPABILITY) === true
+  const consultCandidates = consultAvailable
+    ? hubConsultCandidates(
+        scoped.bots,
+        scoped.nodes,
+        session.accountId,
+        primaryRoute ? buildBotRouteKey(primaryRoute) : undefined
+      )
+    : []
   const canSubmitCurrentDraft =
     canWriteMessages &&
     !sending &&
     !hasBlockingAttachments &&
-    (draft.trim().length > 0 || (!editingMsg && readyDraftAttachments.length > 0))
+    (draft.trim().length > 0 ||
+      (!editingMsg && consultTargets.length === 0 && readyDraftAttachments.length > 0))
 
   const uploadSingleDraftItem = async (
     scopeKey: string,
@@ -2146,8 +2172,9 @@ export function LunaChatPane({
         const isMainSessionGrokTurn = Boolean(
           convKind === 'dm' && primaryDirBot && requiresMainSessionForDirectDm(primaryDirBot.providerId)
         )
+        const consulting = consultTargets.length > 0 || (consultAvailable && isHubConsultCommand(clean))
         const hadMainSessionQuote = Boolean(
-          isMainSessionGrokTurn && (replyTarget || outgoingReferences.length > 0)
+          isMainSessionGrokTurn && !consulting && (replyTarget || outgoingReferences.length > 0)
         )
         const res = await sendMessage({
           conversationId: activeConvId,
@@ -2156,6 +2183,7 @@ export function LunaChatPane({
           mentions: selectedMentions.length > 0 ? selectedMentions : undefined,
           attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
           references: outgoingReferences.length > 0 ? outgoingReferences : undefined,
+          ...(consultTargets.length > 0 ? { consultTargets } : {}),
           ...(hasExplicitCollabSubset
             ? { authorizedAttachmentIds: effectiveCollabAuthorizedIds }
             : {})
@@ -2173,6 +2201,7 @@ export function LunaChatPane({
           setReplyTarget(null)
           setDraftReferences([])
           setSelectedMentions([])
+          setConsultTargets([])
           setComposerExpanded(false)
           if (textareaRef.current) {
             textareaRef.current.style.height = `${DEFAULT_MIN_TEXTAREA_PX}px`
@@ -3462,6 +3491,47 @@ export function LunaChatPane({
                   : renderCollaborationEventCard(msg, parsed.event)
               }
 
+              const consultCard = parseHubConsultCard(msg)
+              if (consultCard) {
+                return (
+                  <div
+                    key={msg.messageId}
+                    data-testid={`msg-${msg.messageId}`}
+                    data-permalink-highlighted={highlightedMsgId === msg.messageId ? 'true' : undefined}
+                    onContextMenu={(e) => handleBubbleContextMenu(e, contextPayload)}
+                    onPointerDown={(e) => handleBubblePointerDown(e, contextPayload)}
+                    onPointerMove={handleBubblePointerMove}
+                    onPointerUp={clearLongPressTimer}
+                    onPointerCancel={clearLongPressTimer}
+                    className={cn(
+                      'group rounded-2xl',
+                      (highlightedMsgId === msg.messageId || searchMatchSet.has(msg.messageId)) &&
+                        'bg-accent-500/12 p-1 ring-2 ring-accent-500/60'
+                    )}
+                  >
+                    <HubConsultCard
+                      messageId={msg.messageId}
+                      card={consultCard}
+                      fallbackText={msg.text}
+                      consultation={consultationByMessageId.get(msg.messageId)}
+                      runsById={collabRunsById}
+                      canDecide={canWriteMessages && profile.connectionState === 'connected'}
+                      onDecide={(decision) =>
+                        consultCard.approvalId
+                          ? decideHubConsult({
+                              conversationId: activeConvId,
+                              approvalId: consultCard.approvalId,
+                              decision,
+                              binding: consultCard.binding
+                            })
+                          : Promise.resolve(false)
+                      }
+                      onFetchMediaBlob={handleFetchCollabMediaBlob}
+                    />
+                  </div>
+                )
+              }
+
               // 1. Rich Interactive Card
               if (parsed?.kind === 'rich_card') {
                 const receipt = receiptsByEnvelopeId.get(parsed.envelope.envelopeId)
@@ -4421,8 +4491,17 @@ export function LunaChatPane({
             </div>
           )}
 
+          {!editingMsg && (
+            <HubConsultChips
+              candidates={consultCandidates}
+              selected={consultTargets}
+              onChange={setConsultTargets}
+              chatBotName={primaryBotParticipant?.displayName ?? '当前 Bot'}
+            />
+          )}
+
           {/* RHEA-734 Explicit Current-Turn Collaboration Attachment Authorization Control */}
-          {!editingMsg && collabAttachmentCandidates.length > 0 && (
+          {!editingMsg && consultTargets.length === 0 && collabAttachmentCandidates.length > 0 && (
             <div
               data-testid="composer-collab-att-control"
               className="mb-2 space-y-2"
@@ -4593,6 +4672,14 @@ export function LunaChatPane({
                   <Paperclip className="size-4" aria-hidden />
                 </button>
                 {promptSlash.button}
+                {consultAvailable && (
+                  <HubConsultPicker
+                    candidates={consultCandidates}
+                    selected={consultTargets}
+                    onChange={setConsultTargets}
+                    disabled={!canWriteMessages || Boolean(editingMsg)}
+                  />
+                )}
                 <HubWorkspacePopover conversationId={activeConvId} />
               </div>
 

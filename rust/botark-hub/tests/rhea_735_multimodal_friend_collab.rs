@@ -405,6 +405,24 @@ async fn upload_attachment(
     .await
 }
 
+/// Metadata of the newest card that the Hub wrote for a consultation.
+fn last_consult_card(hub: &Arc<HubEngine>) -> Value {
+    let inner = hub.inner.read().unwrap();
+    let cards = inner.event_log.messages_by_conversation.values().flatten().filter(|m| m.author_id == "hub:consult");
+    cards.max_by_key(|m| m.created_at_ms).unwrap().metadata.clone().unwrap()
+}
+
+async fn finished_consult_card(hub: &Arc<HubEngine>) -> Value {
+    for _ in 0..400 {
+        let card = last_consult_card(hub);
+        if card["hubConsult"]["stage"] != "running" {
+            return card;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the consultation did not finish");
+}
+
 fn extract_gemini_inline_data_parts(body: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(contents) = body.get("contents").and_then(|v| v.as_array()) {
@@ -636,6 +654,21 @@ async fn rhea_735_dm_pretrigger_single_image_zero_copy_and_consecutive_reuse() {
     .await;
     assert_eq!(st_run, StatusCode::ACCEPTED, "connector-run failed: {}", run_v);
 
+    // In a private chat this is only a suggestion. It names the file, and nothing has left the Hub.
+    assert_eq!(stub_b_reqs.lock().unwrap().len(), 0);
+    let card = last_consult_card(&hub);
+    assert_eq!(card["hubConsult"]["attachments"][0]["attachmentId"], json!(att_id), "{card}");
+    let (st_ok, v) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/approvals/{}/decide", base_url, card["hubConsult"]["approvalId"].as_str().unwrap()),
+        Some(&token),
+        &replay_headers(),
+        json!({ "decision": "approved", "binding": card["hubConsult"]["binding"] }),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "{v}");
+    let card = finished_consult_card(&hub).await;
+
     // Verify Gemini B received exact raw PNG bytes via inlineData (NOT text paraphrase!)
     {
         let reqs_b = stub_b_reqs.lock().unwrap();
@@ -645,15 +678,10 @@ async fn rhea_735_dm_pretrigger_single_image_zero_copy_and_consecutive_reuse() {
         assert_eq!(inline_parts[0].0, "image/png");
         assert_eq!(inline_parts[0].1, bicolor_b64);
     }
-    assert_eq!(stub_a_reqs.lock().unwrap().len(), 2);
-    assert_eq!(
-        run_v["autonomousFriendCollaboration"]["forwardedAttachmentCount"].as_u64(),
-        Some(1)
-    );
-    assert_eq!(
-        run_v["autonomousFriendCollaboration"]["mediaDeliveryStatus"].as_str(),
-        Some("forwarded")
-    );
+    assert_eq!(stub_a_reqs.lock().unwrap().len(), 1);
+    let exchange = &card["autonomousFriendCollaboration"]["friendDmExchanges"][0];
+    assert_eq!(exchange["forwardedAttachmentCount"].as_u64(), Some(1));
+    assert_eq!(exchange["mediaDeliveryStatus"].as_str(), Some("forwarded"));
 
     // pos_08: Consecutive 3 collab runs referencing the SAME attachmentId -> ZERO new blob copies!
     for i in 1..=3 {
@@ -777,7 +805,9 @@ async fn rhea_735_loopback_synthesis_output_artifact_and_escalation_block() {
         &format!("{}/api/hub/v1/conversations", base_url),
         Some(&token),
         &replay_headers(),
-        json!({ "kind": "dm", "title": "Loopback DM", "participantIds": ["usr_a", route_a.route_key()] }),
+        json!({ "kind": "group", "title": "Loopback group", "participants": [
+            { "participantId": route_a.route_key(), "kind": "bot", "role": "bot", "displayName": "GeminiA", "route": route_a }
+        ] }),
     )
     .await;
     let conv_id = conv_v["data"]["conversationId"].as_str().unwrap().to_string();
@@ -871,6 +901,41 @@ async fn rhea_735_loopback_synthesis_output_artifact_and_escalation_block() {
     let dl_bytes = dl_resp.bytes().await.unwrap();
     assert_eq!(dl_bytes.as_ref(), geom_bytes.as_slice());
 
+    // The same artifact of a consultation in a private chat belongs to the Hub's card.
+    let (_, dm_v) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations/direct", base_url),
+        Some(&token),
+        &replay_headers(),
+        json!({ "targetRouteKey": route_a.route_key() }),
+    )
+    .await;
+    let dm_id = dm_v["conversation"]["conversationId"].as_str().unwrap().to_string();
+    let (st_ask, v) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations/{}/messages", base_url, dm_id),
+        Some(&token),
+        &replay_headers(),
+        json!({ "text": "/ask GeminiB：画一张几何图" }),
+    )
+    .await;
+    assert_eq!(st_ask, StatusCode::CREATED, "{v}");
+    let card = finished_consult_card(&hub).await;
+    assert_eq!(card["hubConsult"]["stage"], "completed", "{card}");
+    let (_, msgs) = get_json(&client, &format!("{}/api/hub/v1/conversations/{}/messages", base_url, dm_id), &token).await;
+    let msg = msgs["messages"].as_array().unwrap().last().unwrap().clone();
+    let file = msg["attachments"][0]["attachmentId"].as_str().unwrap_or_else(|| panic!("{msg}"));
+    let bytes = client
+        .get(format!("{}/api/hub/v1/conversations/{}/attachments/{}?download=1", base_url, dm_id, file))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), geom_bytes.as_slice());
+
     // neg_20: Bot A loopback directive attempting to escalate to an unauthorized attachment ID -> 403 ATTACHMENT_UNAUTHORIZED!
     let (stub_esc_url, _, _, _he) = start_gemini_stub(
         |_body, _idx| GeminiStubReply {
@@ -882,7 +947,18 @@ async fn rhea_735_loopback_synthesis_output_artifact_and_escalation_block() {
         None,
     )
     .await;
-    let (cid_esc, _route_esc) = enroll_gemini(&client, &base_url, &token, "bot_esc", "GeminiEsc", &stub_esc_url).await;
+    let (cid_esc, route_esc) = enroll_gemini(&client, &base_url, &token, "bot_esc", "GeminiEsc", &stub_esc_url).await;
+    let (_, dm_v) = post_json(
+        &client,
+        &format!("{}/api/hub/v1/conversations/direct", base_url),
+        Some(&token),
+        &replay_headers(),
+        json!({ "targetRouteKey": route_esc.route_key() }),
+    )
+    .await;
+    let esc_dm = dm_v["conversation"]["conversationId"].as_str().unwrap().to_string();
+    let (_, up) = upload_attachment(&client, &base_url, &token, &esc_dm, "bicolor.png", "image/png", &bicolor_bytes).await;
+    let esc_att = up["attachment"]["attachmentId"].as_str().unwrap().to_string();
     let b_calls_before = stub_b_reqs.lock().unwrap().len();
     let (st_esc, esc_v) = post_json(
         &client,
@@ -891,11 +967,11 @@ async fn rhea_735_loopback_synthesis_output_artifact_and_escalation_block() {
         &replay_headers(),
         json!({
             "action": "execute",
-            "conversationId": conv_id,
+            "conversationId": esc_dm,
             "providerId": "gemini",
             "botId": "bot_esc",
             "connectorId": cid_esc,
-            "attachmentIds": [att1],
+            "attachmentIds": [esc_att],
             "prompt": "分析这张图"
         }),
     )

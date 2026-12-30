@@ -2108,9 +2108,13 @@ export async function postHubMessage(
     readonly offlineQueuePolicy?: 'fail_closed' | 'queue_cancellable'
     readonly offlineQueueTtlMs?: number
     readonly idempotencyKey?: string
+    /** routeKeys that the Hub asks instead of the chat's own bot (`hub-consult-v1`). */
+    readonly consultTargets?: readonly string[]
   }
 ): Promise<{
   data: HubMessageView
+  /** The Hub's card, when the message was a consultation. */
+  hubConsult?: HubMessageView
   deduplicated: boolean
   routingReceipts?: readonly HubBotRouteReceipt[]
   relayJobs?: readonly HubRelayJobReceipt[]
@@ -2146,6 +2150,7 @@ export async function postHubMessage(
           : {}),
         ...(input.offlineQueuePolicy ? { offlineQueuePolicy: input.offlineQueuePolicy } : {}),
         ...(typeof input.offlineQueueTtlMs === 'number' ? { offlineQueueTtlMs: input.offlineQueueTtlMs } : {}),
+        ...(input.consultTargets?.length ? { consultTargets: input.consultTargets } : {}),
         idempotencyKey: idem
       })
     }
@@ -2710,8 +2715,11 @@ export async function createHubDelegation(
 export async function decideHubApproval(
   auth: HubAuthParams,
   approvalId: string,
-  decision: 'approved' | 'rejected'
+  decision: 'approved' | 'rejected',
+  /** Consultation cards only: the signature of the content that was on screen. */
+  binding?: string
 ): Promise<{
+  message?: HubMessageView
   approval: {
     approvalId: string
     status: 'pending' | 'approved' | 'rejected' | 'consumed'
@@ -2726,7 +2734,7 @@ export async function decideHubApproval(
       Authorization: `Bearer ${auth.accessToken}`,
       ...buildReplayHeaders(auth.clockOffsetMs)
     },
-    body: JSON.stringify({ decision })
+    body: JSON.stringify({ decision, ...(binding ? { binding } : {}) })
   })
 }
 

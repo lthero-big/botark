@@ -1,3 +1,4 @@
+import { HUB_CONSULT_CAPABILITY, isHubConsultCommand } from '@/lib/hubConsult'
 import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
@@ -115,6 +116,7 @@ import {
   patchHubConversation,
   pinHubConversation,
   postHubMessage,
+  decideHubApproval,
   probeHubHealth,
   refreshHubSession,
   reopenCollabThread,
@@ -1625,7 +1627,16 @@ export interface HubConnectionStoreState {
     /** Explicit offline queue policy (`fail_closed` default; `queue_cancellable` only on manual user click). */
     readonly offlineQueuePolicy?: 'fail_closed' | 'queue_cancellable'
     readonly offlineQueueTtlMs?: number
+    /** routeKeys that the Hub asks instead of this chat's bot. */
+    readonly consultTargets?: readonly string[]
   }) => Promise<{ ok: true; queued?: boolean; queuedOfflineJobId?: string } | { ok: false; error: string; code?: string }>
+  /** Answers a consultation card. `binding` belongs to the content that was on screen. */
+  readonly decideHubConsult: (input: {
+    readonly conversationId: string
+    readonly approvalId: string
+    readonly decision: 'approved' | 'rejected'
+    readonly binding?: string
+  }) => Promise<boolean>
   readonly uploadAttachment: (
     conversationId: string,
     input: {
@@ -1986,6 +1997,30 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     })
   }
+
+  /** Adds a message, or replaces an older version of it. The same change may also arrive over WS. */
+  const upsertMessage = (hubId: string, accountId: string, conversationId: string, msg: HubMessageView) =>
+    updateScopeData(hubId, accountId, (prev) => {
+      const list = prev.messagesByConversationId[conversationId] ?? []
+      const known = list.find((m) => m.messageId === msg.messageId)
+      if (known && (known.status === 'deleted' || known.version >= msg.version)) return prev
+      const next = [...list.filter((m) => m !== known), msg].sort((a, b) => a.seq - b.seq)
+      return {
+        ...prev,
+        messagesByConversationId: { ...prev.messagesByConversationId, [conversationId]: next },
+        previews: prev.previews.map((p) =>
+          p.conversationId === conversationId && msg.seq >= p.lastVisibleSeq
+            ? {
+                ...p,
+                lastVisibleSeq: msg.seq,
+                lastMessagePreview: msg.text.slice(0, 120),
+                lastMessageAuthor: msg.authorId,
+                lastActivityAtMs: msg.createdAtMs
+              }
+            : p
+        )
+      }
+    })
 
   /**
    * Loads a conversation and makes it the active one: at once by default, or with `shouldActivate`
@@ -3733,6 +3768,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
             ? (ev.payload['metadata'] as Record<string, unknown>)
             : undefined
+        const attachments = Array.isArray(ev.payload['attachments'])
+          ? (ev.payload['attachments'] as HubMessageView['attachments'])
+          : undefined
         nextMsgs = existingMsgs.map((m) => {
           if (m.messageId !== messageId) return m
           // Terminal deletion is irreversible; never resurrect deleted content or downgrade version.
@@ -3742,6 +3780,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             text,
             version,
             ...(metadata ? { metadata } : {}),
+            ...(attachments ? { attachments } : {}),
             updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
           }
         })
@@ -7421,7 +7460,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       references,
       authorizedAttachmentIds,
       offlineQueuePolicy,
-      offlineQueueTtlMs
+      offlineQueueTtlMs,
+      consultTargets
     }) => {
       const cleanText = text.trim()
       const cleanAttachmentIds = (attachmentIds ?? []).filter(
@@ -7461,6 +7501,55 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         return {
           ok: false,
           error: '当前会话需要重新验证身份，已锁定只读以保护草稿与离线待发队列；请先重新验证后再发送。'
+        }
+      }
+
+      const consulting =
+        scoped.conversationsById[conversationId]?.kind === 'dm' &&
+        (Boolean(consultTargets?.length) ||
+          (profile.capabilities?.includes(HUB_CONSULT_CAPABILITY) === true && isHubConsultCommand(cleanText)))
+      if (consulting) {
+        const refuse = (error: string, code?: string) => {
+          pushNotice('warning', error)
+          return { ok: false as const, error, ...(code ? { code } : {}) }
+        }
+        if (profile.connectionState === 'offline') return refuse('咨询其他 Bot 需要在线发送，请连接后再试')
+        if (!cleanText) return refuse('请写明要问的问题')
+        if (
+          explicitAuthorizedAttachmentIds !== undefined &&
+          explicitAuthorizedAttachmentIds.length !== cleanAttachmentIds.length
+        ) {
+          return refuse('咨询会附上这条消息的全部附件，请先移除不想发送的附件')
+        }
+        const request = {
+          text: cleanText,
+          replyToMessageId,
+          ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
+          ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
+          ...(consultTargets?.length ? { consultTargets } : {}),
+          idempotencyKey: createIdempotencyKey('msg')
+        }
+        const post = () => runAuthed((auth) => postHubMessage(auth, conversationId, request))
+        try {
+          // The Hub may have the message although its answer got lost. The same key asks nobody twice.
+          const posted = await post().catch((err: unknown) => {
+            if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') return post()
+            throw err
+          })
+          for (const msg of [posted.data, posted.hubConsult]) {
+            if (msg) upsertMessage(hubId, accountId, conversationId, msg)
+          }
+          return { ok: true }
+        } catch (err) {
+          const lost = err instanceof HubClientError && err.code === 'NETWORK_ERROR'
+          return refuse(
+            lost
+              ? '网络中断，不能确定是否已发出咨询。请恢复连接后先查看聊天记录，再决定是否重发'
+              : err instanceof HubClientError
+                ? err.friendlyMessage
+                : '发送消息失败',
+            err instanceof HubClientError ? err.code : undefined
+          )
         }
       }
 
@@ -7999,6 +8088,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           error: msg,
           code: err instanceof HubClientError ? err.code : undefined
         }
+      }
+    },
+
+    decideHubConsult: async ({ conversationId, approvalId, decision, binding }) => {
+      const hubId = get().getActiveProfile()?.hubId
+      const accountId = get().activeAccountId
+      if (!hubId || !accountId) return false
+      try {
+        const res = await runAuthed((auth) => decideHubApproval(auth, approvalId, decision, binding))
+        if (res.message) upsertMessage(hubId, accountId, conversationId, res.message)
+        return true
+      } catch (err) {
+        pushNotice(
+          'warning',
+          err instanceof HubClientError && err.status === 409
+            ? '这条建议已经处理过或已改变，没有再次发送'
+            : err instanceof HubClientError
+              ? err.friendlyMessage
+              : '操作失败，请重试'
+        )
+        return false
       }
     },
 

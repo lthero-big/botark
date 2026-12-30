@@ -740,28 +740,55 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
         .await
         .unwrap();
     assert_eq!(run_nl_body["ok"], true);
-    assert_eq!(
-        run_nl_body["autonomousFriendCollaboration"]["triggerMode"],
-        "natural_language"
-    );
-    let beta_exchanges = run_nl_body["autonomousFriendCollaboration"]["friendDmExchanges"]
-        .as_array()
-        .unwrap();
+    // Alpha only suggests it. Beta is asked after the user confirmed what the card shows.
+    let confirm_last_card = async |question: &str| -> Value {
+        let card = |id: Option<&str>| {
+            let inner = hub.inner.read().unwrap();
+            let rec = inner.event_log.messages_by_conversation.values().flatten()
+                .filter(|m| m.author_id == "hub:consult" && id.is_none_or(|id| m.message_id == id)).last().unwrap();
+            (rec.message_id.clone(), rec.metadata.clone().unwrap())
+        };
+        let before = beta_reqs.lock().unwrap().len();
+        let (id, meta) = card(None);
+        assert_eq!((meta["hubConsult"]["stage"].as_str(), meta["hubConsult"]["question"].as_str()), (Some("awaiting_confirmation"), Some(question)), "{meta}");
+        let mut req = client
+            .post(format!("{base}/api/hub/v1/approvals/{}/decide", meta["hubConsult"]["approvalId"].as_str().unwrap()))
+            .bearer_auth(&tok_main);
+        for (k, v) in replay_headers() {
+            req = req.header(k, v);
+        }
+        let resp = req.json(&json!({"decision": "approved", "binding": meta["hubConsult"]["binding"]})).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        for _ in 0..200 {
+            let (_, meta) = card(Some(&id));
+            if meta["hubConsult"]["stage"] == "completed" {
+                assert_eq!(beta_reqs.lock().unwrap().len(), before + 1);
+                return meta["autonomousFriendCollaboration"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("not completed: {:?}", card(Some(&id)));
+    };
+    assert!(run_nl_body["finalText"].as_str().unwrap().contains("还没有发送"), "{run_nl_body}");
+    assert_eq!(beta_reqs.lock().unwrap().len(), beta_count_before);
+    let asked = run_nl_body["finalText"].as_str().unwrap().split("问题：").nth(1).unwrap().split("\n\n").next().unwrap().to_string();
+    let result = confirm_last_card(&asked).await;
+    assert_eq!(result["triggerMode"], "user_confirmed");
+    let beta_exchanges = result["friendDmExchanges"].as_array().unwrap();
     assert_eq!(beta_exchanges.len(), 1);
     let friend_dm_conv_id = beta_exchanges[0]["friendDmConversationId"]
         .as_str()
         .unwrap()
         .to_string();
 
-    // Verify Beta received distilled non-self-referential prompt (NOT raw wrapper)
+    // Verify Beta received exactly the confirmed question, not the user's raw message
     {
         let breqs = beta_reqs.lock().unwrap();
         assert!(breqs.len() > beta_count_before);
         let beta_prompt = breqs.last().unwrap().body["contents"][0]["parts"][0]["text"]
             .as_str()
             .unwrap();
-        assert!(beta_prompt.contains("[好友协作咨询]"));
-        assert!(beta_prompt.contains("37*24 等于多少"));
+        assert!(beta_prompt.contains("[BotArk Hub 代用户咨询]") && beta_prompt.ends_with(&asked), "{beta_prompt}");
         assert!(!beta_prompt.contains("请帮我私聊 Beta"));
         assert!(!beta_prompt.contains("然后汇总给我"));
     }
@@ -814,24 +841,20 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
         .await
         .unwrap();
     assert_eq!(run_loop_body["ok"], true);
-    assert_eq!(run_loop_body["finalText"], "已向 Beta 核验完成：true");
+    assert!(run_loop_body["finalText"].as_str().unwrap().contains("还没有发送"), "{run_loop_body}");
     assert!(!run_loop_body["finalText"]
         .as_str()
         .unwrap()
         .contains("[[BOTARK_FRIEND_DM]]"));
     {
         let areqs = alpha_reqs.lock().unwrap();
-        // Exactly 2 upstream calls to Alpha: pass 1 (with friend directory, zero isolated bot) + pass 2 (single-hop synthesis without friend directory)
-        assert_eq!(areqs.len() - alpha_count_before_loop, 2);
+        // One upstream call to Alpha, with the friend directory and no bot of an isolated account.
+        assert_eq!(areqs.len() - alpha_count_before_loop, 1);
         let pass1_sys = areqs[alpha_count_before_loop].body["systemInstruction"]["parts"][0]["text"]
-            .as_str()
-            .unwrap();
-        let pass2_sys = areqs[alpha_count_before_loop + 1].body["systemInstruction"]["parts"][0]["text"]
             .as_str()
             .unwrap();
         assert!(pass1_sys.contains("gemini-beta"));
         assert!(!pass1_sys.contains("iso-secret"));
-        assert!(!pass2_sys.contains("[已授权好友协作目录与私信能力]"));
     }
 
     // 2c. The same request with a refusal: Alpha is given no directory and Beta is not contacted.
@@ -1302,7 +1325,8 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
     beta_handle.abort();
 }
 
-/// The list that `rhea_861` uses for Grok DMs, here for a cloud bot that tries to ask every time.
+/// The list that `rhea_861` uses inside commands, here for a cloud bot that tries to ask every time.
+/// It never asks by itself: at most a card appears, and the user decides.
 #[tokio::test]
 async fn a_cloud_bot_dm_never_asks_against_the_users_message() {
     let directive = |targets: Value| format!("[[BOTARK_FRIEND_DM]]\n{}\n[[/BOTARK_FRIEND_DM]]", json!({"targets": targets, "question": "1+1=?"}));
@@ -1353,7 +1377,8 @@ async fn a_cloud_bot_dm_never_asks_against_the_users_message() {
     let list: Value = serde_json::from_str(include_str!("fixtures/consult_refusals.json")).unwrap();
     for (kind, names) in [("refused", json!(["Gemini Main", "QA 术语库"])), ("unclear", json!(["Gemini Main"]))] {
         *targets.lock().unwrap() = names;
-        for text in list[kind].as_array().unwrap() {
+        // A command never reaches the bot (`rhea_861`).
+        for text in list[kind].as_array().unwrap().iter().filter(|t| !t.as_str().unwrap().starts_with('/')) {
             let before = main_reqs.lock().unwrap().len();
             let v = run(text.as_str().unwrap()).await;
             assert_eq!(main_reqs.lock().unwrap().len() - before, 2, "the directive was not read: {text}");
@@ -1362,13 +1387,17 @@ async fn a_cloud_bot_dm_never_asks_against_the_users_message() {
             assert_eq!(v["finalText"], "没有咨询。", "{text}");
         }
     }
-    // The same bot with the same directive does reach them when the user asks for it.
-    let v = run("问一下 Gemini Main：1+1").await;
-    assert_eq!((v["finalText"].as_str(), counts()), (Some("没有咨询。"), (1, 1)), "{v}");
-    let v = run("/compare Gemini Main, QA 术语库：1+1").await;
-    assert_eq!(counts(), (3, 3), "{v}");
-    // Left to choose, it may pick one friend, not the two it wants.
-    *targets.lock().unwrap() = json!(["Gemini Main", "QA 术语库"]);
-    let v = run("帮忙核实 1+1").await;
-    assert_eq!(counts(), (4, 4), "{v}");
+    // The same bot with the same directive gets a card when the user allows it, and still sends nothing.
+    // Left to choose, it may suggest one friend, not the two it wants.
+    for (text, names) in [("问一下 Gemini Main：1+1", json!(["Gemini Main"])), ("帮忙核实 1+1", json!(["Gemini Main", "QA 术语库"]))] {
+        *targets.lock().unwrap() = names;
+        let v = run(text).await;
+        assert!(v["finalText"].as_str().unwrap().contains("建议咨询 Gemini Main，还没有发送"), "{v}");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(counts(), (0, 0), "{text}");
+        let inner = hub.inner.read().unwrap();
+        let card = inner.event_log.messages_by_conversation.values().flatten().filter(|m| m.author_id == "hub:consult").last().unwrap();
+        let card = &card.metadata.as_ref().unwrap()["hubConsult"];
+        assert_eq!((card["stage"].as_str(), card["targets"].as_array().map(Vec::len)), (Some("awaiting_confirmation"), Some(1)));
+    }
 }

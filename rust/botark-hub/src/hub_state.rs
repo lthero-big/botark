@@ -54,7 +54,7 @@ pub(crate) mod grok_collab;
 pub mod message_refs;
 mod quote;
 pub(crate) mod relay;
-pub(crate) mod relay_consult;
+pub(crate) mod consult;
 pub mod user_fields;
 pub(crate) mod workspaces;
 
@@ -651,12 +651,10 @@ pub struct HubEngine {
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
     pub(crate) relay_attachment_grants: std::sync::Mutex<HashMap<String, relay::RelayAttachmentGrant>>,
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
-    /// Consultations accepted under the state lock, started by the HTTP handler right after.
-    pending_relay_consults: std::sync::Mutex<Vec<relay_consult::PendingRelayConsult>>,
     relay_claim_tickets: std::sync::atomic::AtomicU64,
     /// Per tenant and node: the ticket of its newest valid claim request.
     relay_claim_slots: std::sync::Mutex<HashMap<(String, String), Arc<std::sync::Mutex<u64>>>>,
-    /// Per tenant: how many consultations may really run at once, whatever started them.
+    /// Per tenant: how many bots consultations may be asking at once.
     consult_slots: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
@@ -749,7 +747,11 @@ impl HubEngine {
         if reconciled > 0 {
             storage.save_event_log(&event_log)?;
         }
-        let content_slots = storage.load_content_slots()?.unwrap_or_default();
+        let mut content_slots = storage.load_content_slots()?.unwrap_or_default();
+        if consult::reconcile_on_startup(&mut event_log, &mut content_slots.slots, startup_now) > 0 {
+            storage.save_content_slots(&content_slots)?;
+            storage.save_event_log(&event_log)?;
+        }
         let mut security_state = storage
             .load_security_state()?
             .unwrap_or_else(|| SecurityStateSnapshot::new_with_secret(random_base64url(32)));
@@ -868,7 +870,6 @@ impl HubEngine {
             relay: Default::default(),
             relay_attachment_grants: Default::default(),
             relay_progress_throttle: Default::default(),
-            pending_relay_consults: Default::default(),
             relay_claim_tickets: Default::default(),
             relay_claim_slots: Default::default(),
             consult_slots: Default::default(),
@@ -1005,6 +1006,7 @@ impl HubEngine {
             "cross_conversation_references_v1".to_string(),
             user_fields::BOT_USER_FIELDS_CAPABILITY.to_string(),
             bot_groups::BOT_GROUP_SYNC_CAPABILITY.to_string(),
+            consult::CAPABILITY.to_string(),
         ];
         if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
             capabilities.push("auth-cookie-refresh-v1".to_string());
@@ -7240,6 +7242,9 @@ impl HubEngine {
         let (caller_kind, caller_display_name, caller_route) = {
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
             if bot_author.is_none() {
+                if metadata.is_some_and(|m| m.get(consult::META).is_some()) {
+                    return Err(HubError::forbidden("Only the Hub writes consultation cards"));
+                }
                 if let Some(meta_kind) = metadata
                     .and_then(|v| v.as_object())
                     .and_then(|m| m.get("kind"))
@@ -7728,7 +7733,6 @@ impl HubEngine {
                             offline_queue_policy,
                             effective_offline_ttl_ms,
                             now,
-                            None,
                             Some((message_id.as_str(), ctx.actor_id.as_str(), text)),
                         ) {
                             Ok((job, ev_opt)) => {
@@ -8142,6 +8146,11 @@ impl HubEngine {
                 return Err(HubError::forbidden(
                     "Only author or owner/admin may edit this message",
                 ));
+            }
+            if bot_author.is_none()
+                && (consult::is_card(rec) || metadata.is_some_and(|m| m.get(consult::META).is_some()))
+            {
+                return Err(HubError::forbidden("Only the Hub writes consultation cards"));
             }
             if rec.status == "deleted" {
                 return Err(HubError::with_details(
@@ -15876,6 +15885,16 @@ impl HubEngine {
                         HubError::not_found(format!("sourceMessageId not found: {}", src_mid))
                     })?;
                 let hydrated = Self::hydrate_message(&inner, msg_rec);
+                if conv_snap.kind == "dm"
+                    && (consult::is_command(&hydrated.text)
+                        || Self::explicit_card_locked(&inner, &ctx.tenant_id, conversation_id, src_mid)
+                            .is_some())
+                {
+                    return Err(HubError::conflict(
+                        "HUB_CONSULT_MESSAGE",
+                        "This message was a consultation for the Hub and is not sent to the chat's bot",
+                    ));
+                }
                 let p = prompt_opt
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -16005,7 +16024,6 @@ impl HubEngine {
                     offline_queue_policy,
                     effective_offline_ttl_ms,
                     now,
-                    None,
                     None,
                 )?;
                 if job.state == GroupRelayJobState::QueuedOffline {
@@ -21424,15 +21442,17 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
-        if Self::consult_parent_stopped_locked(
+        if !self.consult_may_send_locked(
             &inner,
-            &ctx.tenant_id,
+            ctx,
+            source_conversation_id,
             idempotency_key,
-            correlation_id,
+            &target_route.route_key(),
+            clean_q,
         ) {
             return Err(HubError::conflict(
-                "PARENT_TURN_STOPPED",
-                "The direct DM turn that asked for this consultation is no longer active",
+                "CONSULT_NOT_ACTIVE",
+                "This consultation was not approved for this target and question, or has ended",
             ));
         }
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
@@ -21852,6 +21872,13 @@ impl HubEngine {
             (run, internal)
         };
 
+        // A new key would step around the card and its confirmation.
+        if consult::is_consult_run(&orig_run) {
+            return Err(HubError::conflict(
+                "CONSULT_NOT_RETRYABLE",
+                "A consultation run by the Hub is asked again with a new message, not with a retry",
+            ));
+        }
         if orig_run.state == FriendCollabRunState::RevokedCancelled {
             return Err(HubError::new(
                 "COLLAB_PERMISSION_REVOKED",
@@ -22157,24 +22184,6 @@ impl HubEngine {
         if run_snap.state.is_terminal() {
             return Ok(None);
         }
-        if let Some(job_id) = Self::consult_parent_stopped_locked(
-            &inner,
-            &ctx.tenant_id,
-            &run_snap.idempotency_key,
-            &run_snap.correlation_id,
-        )
-        .then(|| relay_consult::parent_job_id(&run_snap))
-        .flatten()
-        {
-            let mut undo = relay::RelayUndo::begin(&inner);
-            let (events, stopped) =
-                Self::stop_consult_runs_locked(&mut inner, &mut undo, job_id, now);
-            self.commit_relay_locked(&mut inner, undo, &events)?;
-            drop(inner);
-            self.signal_consult_runs_stopped(&ctx.tenant_id, &stopped);
-            return Ok(None);
-        }
-
         let thread_snap = inner
             .event_log
             .collab_threads
@@ -22210,7 +22219,15 @@ impl HubEngine {
         let valid_boundary = perm_ok
             .as_ref()
             .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
-            && thread_snap.status == FriendCollabThreadStatus::Active;
+            && thread_snap.status == FriendCollabThreadStatus::Active
+            && self.consult_may_send_locked(
+                &inner,
+                ctx,
+                &run_snap.source_conversation_id,
+                &run_snap.idempotency_key,
+                &run_snap.target_route_key,
+                &run_snap.core_question,
+            );
 
         if !valid_boundary {
             let run = &mut inner.event_log.collab_runs[idx];

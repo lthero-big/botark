@@ -345,7 +345,9 @@ fn extract_room_memory_for_message(
 ) -> (Vec<TraceableSummaryEntry>, Vec<RoomMemoryArtifactRef>) {
     let mut entries = Vec::new();
     let mut artifacts = Vec::new();
-    if msg.status == "deleted" || msg.text.trim().is_empty() {
+    // A consultation card quotes other bots, whose words must not become rules or facts of this room.
+    let is_card = msg.metadata.as_ref().is_some_and(|m| m.get(crate::hub_state::consult::META).is_some());
+    if msg.status == "deleted" || msg.text.trim().is_empty() || is_card {
         return (entries, artifacts);
     }
 

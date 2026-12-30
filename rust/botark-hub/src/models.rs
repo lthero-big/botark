@@ -1949,11 +1949,10 @@ impl GroupRelayJobState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupRelayJobRecord {
-    /// Set only on the single synthesis turn the Hub derives from a human-initiated job.
+    /// Written only by older Hubs, which continued a direct DM turn by themselves. Such a job is
+    /// never executed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_of_job_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consultation: Option<RelayConsultation>,
     pub job_id: String,
     pub tenant_id: String,
     pub conversation_id: String,
@@ -2028,24 +2027,6 @@ impl GroupRelayJobRecord {
     pub fn is_main_session(&self) -> bool {
         self.session_kind == Some(RelaySessionKind::Main)
     }
-}
-
-/// Hub-orchestrated friend consultation state of a direct DM relay job (RHEA-853).
-/// `stage` is a plain string and every field is optional so older Hubs can still read the log.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RelayConsultation {
-    /// `directory` | `consulting` | `handed_off` | `synthesis`
-    pub stage: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trigger: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub continued_by_job_id: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<String>,
-    /// Attribution copied into the reply metadata, then dropped from the job.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
