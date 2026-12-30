@@ -1126,7 +1126,9 @@ class MainSessionDirectDmTest {
         assertEquals("MAIN_SESSION_AUTOMATION_FORBIDDEN", grpErr.errorCode)
         assertTrue("Cold-start guards must not emit network calls", paths.isEmpty())
 
-        // Cold-start sync() with a pre-seeded queued Grok DM refuses to send while botList == null.
+        // Cold-start sync() with a pre-seeded queued Grok DM refuses to send while botList == null:
+        // (1) If the forced directory refresh fails transiently, keep queued with "正在核验..." and 0 sends;
+        // (2) Once directory refresh succeeds (ownGrok absent/unauthorized), fail-closed isolate with 0 sends.
         val coldWithQueue = HubClient(
             initial = cold.state.copy(queue = listOf(Pending("dm_cold", "unverified cold msg"))),
             port = port,
@@ -1134,10 +1136,18 @@ class MainSessionDirectDmTest {
             now = { 1000L }
         ) { saved = it }
         sentMessages.clear()
+        botsReadOverride = { throw IOException("cold directory still unavailable") }
         coldWithQueue.sync("dm_cold")
+        botsReadOverride = null
         assertTrue("Cold-start sync must not transmit unverified Grok DM", sentMessages.isEmpty())
+        assertEquals(1, coldWithQueue.state.queue.size)
         assertEquals("正在核验 Bot 授权状态，暂未发送待发消息。", coldWithQueue.nodeNotice)
         assertTrue(UiText.tr(coldWithQueue.nodeNotice!!, AppLanguage.EN) != coldWithQueue.nodeNotice!!)
+
+        coldWithQueue.sync("dm_cold")
+        assertTrue("Cold-start sync must still fail closed after unauthorized botList loads", sentMessages.isEmpty())
+        assertTrue(coldWithQueue.state.queue.isEmpty())
+        assertEquals("该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。", coldWithQueue.nodeNotice)
 
         // UI-level cold-start composer & group mention guards (`RHEA-946` P2-1).
         assertTrue(isMainSessionDmComposerBlocked(dmPreview, ownGrok, dmBot = null))
