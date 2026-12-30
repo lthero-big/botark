@@ -1205,11 +1205,14 @@ describe('ChatArea Hub delegation conversation binding (RHEA-862)', () => {
       await act(async () => useHubConnectionStore.setState({ wsStatus: 'connected' }))
       expect(button()?.textContent).toBe('Set up sync')
 
-      // Another account's route is not a target; the exact route is.
+      // Another account's route is not a target; unauthorized Grok prompts enabling in Bot details;
+      // authorized owner_only Grok routes to Continue in synced chat.
       const synced = { route, routeKey, providerId: 'grok', displayName: 'Grok', enabled: true }
       await setBots([{ ...synced, route: { ...route, accountId: ACCOUNT_B } }])
       expect(button()?.textContent).toBe('Set up sync')
-      await setBots([synced])
+      await setBots([{ ...synced, visibilityScope: 'owner_only', mainSessionDirectDmAuthorized: false }])
+      expect(button()?.textContent).toBe('Enable in Bot details')
+      await setBots([{ ...synced, visibilityScope: 'owner_only', mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 }])
       expect(button()?.textContent).toBe('Continue in synced chat')
 
       await click()

@@ -1,0 +1,631 @@
+import { testDoc, clickNode, findAll, findByTestId } from '@/components/chat/_stage4aTestDom'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('@/components/ui/GrokBotMark', () => ({ GrokBotMark: () => null }))
+
+import type { HubBotDirectoryItem, HubExecutionNodeStatus } from '@shared/hub/types'
+import { resolveCanonicalLocalDmTarget, rememberLocalRouteMapping } from '@/lib/botRouteMapping'
+import { InspectorProtocolCard } from '@/components/info/SecurityVaultCard'
+import { syncLocalNode } from '@/services/localNodeAccess'
+import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { BotDetailDrawer } from './BotDetailDrawer'
+
+const HUB_ID = 'hub-synth'
+const ACCOUNT_ID = 'acct-owner'
+const GROK_ROUTE_KEY = `${HUB_ID}::grok::${ACCOUNT_ID}::desktop-grok-1`
+
+function makeGrokHubBot(overrides: Partial<HubBotDirectoryItem> = {}): HubBotDirectoryItem {
+  return {
+    route: {
+      hubId: HUB_ID,
+      providerId: 'grok',
+      accountId: ACCOUNT_ID,
+      botId: 'desktop-grok-1'
+    },
+    routeKey: GROK_ROUTE_KEY,
+    tenantId: 'tenant-1',
+    displayName: 'Grok 助手',
+    accountAlias: 'owner@example.com',
+    providerId: 'grok',
+    collaborationMode: 'isolated_account',
+    locality: 'desktop_local_node',
+    executionNodeId: 'node-mac-1',
+    onlineStatus: 'online',
+    connectorState: 'ready',
+    visibilityScope: 'owner_only',
+    mainSessionDirectDmAuthorized: false,
+    mainSessionAuthVersion: 0,
+    isolatedFreshSessionSupported: false,
+    capabilities: ['search'],
+    acceptsDelegation: false,
+    enabled: true,
+    disambiguationLabel: 'Grok 助手',
+    ...overrides
+  }
+}
+
+const ONLINE_NODE: HubExecutionNodeStatus = {
+  hubId: HUB_ID,
+  tenantId: 'tenant-1',
+  nodeId: 'node-mac-1',
+  accountId: ACCOUNT_ID,
+  ownerId: 'usr-1',
+  displayName: 'MacBook Pro',
+  platform: 'mac',
+  status: 'online',
+  exposedBotKeys: [],
+  directDmBotKeys: [],
+  mainSessionDirectDmBotKeys: [GROK_ROUTE_KEY],
+  lastHeartbeatAtMs: Date.now()
+}
+
+const mounted: Array<{ unmount(): void }> = []
+
+function mount(el: ReturnType<typeof createElement>) {
+  const host = testDoc.createElement('div')
+  testDoc.body.appendChild(host)
+  const root: Root = createRoot(host as unknown as Element)
+  act(() => {
+    root.render(el)
+  })
+  mounted.push({
+    unmount() {
+      act(() => root.unmount())
+      if (host.parentNode) host.parentNode.removeChild(host)
+    }
+  })
+  return host
+}
+
+function seedHubState(bot: HubBotDirectoryItem, nodes: HubExecutionNodeStatus[] = [ONLINE_NODE]) {
+  const scopeKey = `${HUB_ID}::${ACCOUNT_ID}`
+  const now = Date.now()
+  useHubConnectionStore.setState({
+    profiles: [
+      {
+        id: 'prof-main-ui',
+        displayName: 'Synth Hub',
+        endpointUrl: 'https://hub.synth.invalid',
+        wsUrl: 'wss://hub.synth.invalid/ws',
+        hubId: HUB_ID,
+        hubVersion: '1',
+        protocolVersion: '1',
+        minClientVersion: null,
+        compatibility: null,
+        latencyMs: 1,
+        serverTimeMs: now,
+        clockOffsetMs: 0,
+        tlsEnabled: true,
+        connectionState: 'connected',
+        lastError: null,
+        lastProbedAtMs: now,
+        accounts: [
+          {
+            accountId: ACCOUNT_ID,
+            tenantId: 'tenant-1',
+            ownerId: 'usr-1',
+            deviceId: 'dev-mac-1',
+            deviceName: 'MacBook Pro',
+            deviceKeyFingerprint: 'fp',
+            sessionId: 'sess-1',
+            accessToken: 'tok-1',
+            refreshToken: 'ref-1',
+            accessExpiresAtMs: now + 3_600_000,
+            refreshExpiresAtMs: now + 86_400_000,
+            scopes: ['sync:write'],
+            pairedAtMs: now
+          }
+        ]
+      }
+    ],
+    activeProfileId: 'prof-main-ui',
+    activeAccountId: ACCOUNT_ID,
+    wsStatus: 'connected',
+    scopedData: {
+      [scopeKey]: {
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        previews: [],
+        conversationsById: {},
+        messagesByConversationId: {},
+        cursorsByConversationId: {},
+        bots: [bot],
+        nodes,
+        policy: null,
+        workspaceContacts: [],
+        delegations: [],
+        offlineOutbox: [],
+        activeConversationId: null,
+        lastCollaborationImpact: null,
+        offlineNodeAlert: null,
+        lastSyncedAtMs: Date.now()
+      }
+    }
+  })
+}
+
+afterEach(() => {
+  while (mounted.length) mounted.pop()!.unmount()
+  delete (globalThis.window as { botark?: unknown } | undefined)?.botark
+})
+
+describe('Scheme B PR-2 UI, canonical convergence & native thread link regression (RHEA-937)', () => {
+  it('resolveCanonicalLocalDmTarget keeps unauthorized Grok local and converges authorized owner_only Grok on Mac & Web', () => {
+    const unauthorized = makeGrokHubBot({ mainSessionDirectDmAuthorized: false })
+    expect(
+      resolveCanonicalLocalDmTarget({
+        mappedRouteKey: GROK_ROUTE_KEY,
+        hubAccountId: ACCOUNT_ID,
+        hubBots: [unauthorized],
+        hubConnected: true
+      })
+    ).toBeNull()
+
+    const shared = makeGrokHubBot({
+      mainSessionDirectDmAuthorized: true,
+      visibilityScope: 'shared_workspace'
+    })
+    expect(
+      resolveCanonicalLocalDmTarget({
+        mappedRouteKey: GROK_ROUTE_KEY,
+        hubAccountId: ACCOUNT_ID,
+        hubBots: [shared],
+        hubConnected: true
+      })
+    ).toBeNull()
+
+    const authorized = makeGrokHubBot({
+      mainSessionDirectDmAuthorized: true,
+      visibilityScope: 'owner_only'
+    })
+    expect(
+      resolveCanonicalLocalDmTarget({
+        mappedRouteKey: GROK_ROUTE_KEY,
+        hubAccountId: ACCOUNT_ID,
+        hubBots: [authorized],
+        hubConnected: true
+      })?.routeKey
+    ).toBe(GROK_ROUTE_KEY)
+  })
+
+  it('Desktop BotDetailDrawer shows inline confirmation (all 3 disclosures), preserves native thread link, and supports revoke', () => {
+    const bot = makeGrokHubBot({ mainSessionDirectDmAuthorized: false })
+    seedHubState(bot)
+    ;(globalThis.window as { botark?: unknown }).botark = {
+      executionNode: {
+        beginMainSessionGrant: vi.fn(),
+        confirmMainSessionGrant: vi.fn(),
+        revokeMainSessionGrant: vi.fn()
+      }
+    }
+
+    const localBot = {
+      id: 'local-grok-1',
+      name: 'Grok 助手',
+      platformId: 'grok' as const,
+      activeAccountId: 'acc-local-1',
+      accountIds: ['acc-local-1'],
+      selectedAgentId: 'agent_synth_42'
+    }
+
+    const host = mount(
+      createElement(BotDetailDrawer, {
+        hubBot: bot,
+        localBot: localBot as never,
+        nodes: [ONLINE_NODE],
+        connected: true,
+        onClose: vi.fn()
+      })
+    )
+
+    // Peer check #1: Native official thread deep-link MUST stay present and intact!
+    const officialLinks = findAll(
+      host,
+      (n) => n.tagName === 'A' && n.getAttribute('href') === 'https://x.ai/bot'
+    )
+    expect(officialLinks).toHaveLength(1)
+    expect(officialLinks[0]?.textContent).toContain('打开官网')
+
+    // Orthogonal capability rows shown cleanly
+    const overview = findByTestId(host, 'bot-detail-overview')
+    expect(overview?.textContent).toContain('主会话跨端直聊')
+    expect(overview?.textContent).toContain('未开启')
+    expect(overview?.textContent).toContain('平台暂不支持（不用于群聊与自动协作）')
+
+    // Clicking enable opens inline confirmation ABOVE action bar (zero nested modal)
+    const enableBtn = findByTestId(host, 'main-session-auth-enable-btn')
+    expect(enableBtn).toBeDefined()
+    act(() => {
+      clickNode(enableBtn!)
+    })
+
+    const confirmBlock = findByTestId(host, 'main-session-auth-confirm')
+    expect(confirmBlock).toBeDefined()
+    expect(confirmBlock?.textContent).toContain('官方主会话')
+    expect(confirmBlock?.textContent).toContain('已有本机历史不会上传')
+    expect(confirmBlock?.textContent).toContain('仅限本人手动发送')
+    expect(findAll(host, (n) => n.getAttribute('role') === 'dialog')).toHaveLength(0)
+  })
+
+  it('Web BotDetailDrawer CANNOT enable main-session auth (hints Mac) but CAN revoke when enabled, keeping native thread link', () => {
+    // 1. Web + OFF -> no enable button, shows Mac hint
+    const offBot = makeGrokHubBot({ mainSessionDirectDmAuthorized: false })
+    seedHubState(offBot)
+    const webOffHost = mount(
+      createElement(BotDetailDrawer, {
+        hubBot: offBot,
+        nodes: [ONLINE_NODE],
+        connected: true,
+        onClose: vi.fn()
+      })
+    )
+    expect(findByTestId(webOffHost, 'main-session-auth-enable-btn')).toBeUndefined()
+    expect(findByTestId(webOffHost, 'main-session-auth-web-hint')?.textContent).toContain('Mac 桌面端')
+    expect(
+      findAll(webOffHost, (n) => n.tagName === 'A' && n.getAttribute('href') === 'https://x.ai/bot')
+    ).toHaveLength(1)
+
+    // 2. Web + ON -> revoke button available
+    const onBot = makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 2 })
+    seedHubState(onBot)
+    const webOnHost = mount(
+      createElement(BotDetailDrawer, {
+        hubBot: onBot,
+        nodes: [ONLINE_NODE],
+        connected: true,
+        onClose: vi.fn()
+      })
+    )
+    expect(findByTestId(webOnHost, 'main-session-auth-revoke-btn')).toBeDefined()
+    expect(findByTestId(webOnHost, 'bot-detail-overview')?.textContent).toContain('已开启（原主会话）')
+    expect(
+      findAll(webOnHost, (n) => n.tagName === 'A' && n.getAttribute('href') === 'https://x.ai/bot')
+    ).toHaveLength(1)
+  })
+
+  it('syncLocalNode never places Grok in exposedBotKeys/directDmBotKeys and advertises mainSessionDirectDmBotKeys ONLY when confirmed', async () => {
+    const configure = vi.fn(async (cfg) => ({
+      enabled: true,
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      namespaceKey: `${HUB_ID}::${ACCOUNT_ID}` as const,
+      nodeId: cfg.nodeId ?? 'node-1',
+      displayName: 'BotArk Desktop',
+      platform: 'mac' as const,
+      status: 'online' as const,
+      catalogBotKeys: cfg.catalogBotKeys ?? [],
+      exposedBotKeys: cfg.exposedBotKeys ?? [],
+      directDmBotKeys: cfg.directDmBotKeys ?? [],
+      mainSessionDirectDmBotKeys: cfg.mainSessionDirectDmBotKeys ?? [],
+      authorizedWorkspaceRoots: [],
+      relayActive: true,
+      lastHeartbeatAtMs: Date.now(),
+      legacyLanIndependent: true as const
+    }))
+
+    const bridge = {
+      getStatus: vi.fn(async () => ({
+        enabled: false,
+        hubId: null,
+        accountId: null,
+        namespaceKey: null,
+        nodeId: 'node-0',
+        displayName: 'BotArk Desktop',
+        platform: 'mac' as const,
+        status: 'offline' as const,
+        catalogBotKeys: [],
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [],
+        authorizedWorkspaceRoots: [],
+        relayActive: false,
+        lastHeartbeatAtMs: null,
+        legacyLanIndependent: true as const
+      })),
+      configure,
+      heartbeatNow: vi.fn(),
+      setOffline: vi.fn(),
+      onStatusChanged: () => () => {},
+      reconcileMainSessionGrants: vi.fn(async ({ hubBots }) => ({
+        confirmedRouteKeys: hubBots
+          .filter((b: HubBotDirectoryItem) => b.mainSessionDirectDmAuthorized)
+          .map((b: HubBotDirectoryItem) => b.routeKey),
+        revokedRouteKeys: [],
+        needsHubRevokeRouteKeys: []
+      }))
+    }
+
+    const { localRoutes } = await import('@/services/localNodeAccess')
+    const grants = [
+      {
+        localAccountId: 'loc-grok-1',
+        botId: 'b-grok-1',
+        displayName: 'Grok 助手',
+        providerId: 'grok' as const,
+        selectedAgentId: 'agent_synth_42',
+        connectorState: 'ready' as const
+      }
+    ]
+    const computed = await localRoutes(HUB_ID, ACCOUNT_ID, 'dev-mac-1', grants)
+    const computedRouteKey = computed.routes[0]!.routeKey
+
+    // Unauthorized Grok -> zero mainSessionDirectDmBotKeys, zero directDmBotKeys, zero exposedBotKeys
+    await syncLocalNode(
+      bridge as never,
+      { endpointUrl: 'http://127.0.0.1:8788', accessToken: 'tok' } as never,
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1',
+      grants,
+      () => true,
+      {
+        publish: false,
+        directory: [
+          makeGrokHubBot({
+            route: {
+              hubId: HUB_ID,
+              providerId: 'grok',
+              accountId: ACCOUNT_ID,
+              botId: computed.routes[0]!.botId
+            },
+            routeKey: computedRouteKey,
+            executionNodeId: computed.nodeId,
+            mainSessionDirectDmAuthorized: false
+          })
+        ]
+      }
+    )
+
+    expect(configure).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: []
+      })
+    )
+
+    // Authorized owner_only Grok -> appears ONLY in mainSessionDirectDmBotKeys (NEVER exposedBotKeys/directDmBotKeys!)
+    await syncLocalNode(
+      bridge as never,
+      { endpointUrl: 'http://127.0.0.1:8788', accessToken: 'tok' } as never,
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1',
+      grants,
+      () => true,
+      {
+        publish: false,
+        directory: [
+          makeGrokHubBot({
+            route: {
+              hubId: HUB_ID,
+              providerId: 'grok',
+              accountId: ACCOUNT_ID,
+              botId: computed.routes[0]!.botId
+            },
+            routeKey: computedRouteKey,
+            executionNodeId: computed.nodeId,
+            mainSessionDirectDmAuthorized: true,
+            mainSessionAuthVersion: 1
+          })
+        ]
+      }
+    )
+
+    expect(configure).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [computedRouteKey]
+      })
+    )
+  })
+
+  it('RHEA-926 P2-4: editMessage cancels stale queued_offline relay job so reconnecting never sends old text', async () => {
+    const scopeKey = `${HUB_ID}::${ACCOUNT_ID}`
+    const convId = 'conv-offline-edit'
+    const msgId = 'msg-queued-1'
+    const jobId = 'job-offline-1'
+    const now = Date.now()
+    const fetchCalls: Array<{ url: string; method: string }> = []
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      fetchCalls.push({ url, method })
+      if (url.includes(`/messages/${msgId}`) && method === 'PATCH') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            data: {
+              messageId: msgId,
+              conversationId: convId,
+              seq: 1,
+              version: 2,
+              authorId: 'usr-1',
+              authorKind: 'human',
+              text: 'Edited new text',
+              status: 'active',
+              createdAtMs: now,
+              updatedAtMs: now + 100
+            }
+          }),
+          { status: 200 }
+        )
+      }
+      if (url.includes(`/relay-jobs/${jobId}/cancel`) && method === 'POST') {
+        return new Response(
+          JSON.stringify({ ok: true, state: 'cancelled', cancellationOutcome: 'queued_cancelled' }),
+          { status: 200 }
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    useHubConnectionStore.setState({
+      profiles: [
+        {
+          id: 'p-edit',
+          displayName: 'Hub',
+          endpointUrl: 'https://hub.synth.invalid',
+          wsUrl: 'wss://hub.synth.invalid/ws',
+          hubId: HUB_ID,
+          hubVersion: '1',
+          protocolVersion: '1',
+          minClientVersion: null,
+          compatibility: null,
+          latencyMs: 1,
+          serverTimeMs: now,
+          clockOffsetMs: 0,
+          tlsEnabled: true,
+          connectionState: 'connected',
+          lastError: null,
+          lastProbedAtMs: now,
+          accounts: [
+            {
+              accountId: ACCOUNT_ID,
+              tenantId: 'tenant-1',
+              ownerId: 'usr-1',
+              deviceId: 'dev-1',
+              deviceName: 'Web',
+              deviceKeyFingerprint: 'fp',
+              sessionId: 'sess-1',
+              accessToken: 'tok-1',
+              refreshToken: 'ref-1',
+              accessExpiresAtMs: now + 3_600_000,
+              refreshExpiresAtMs: now + 86_400_000,
+              scopes: ['sync:write'],
+              pairedAtMs: now
+            }
+          ]
+        }
+      ],
+      activeProfileId: 'p-edit',
+      activeAccountId: ACCOUNT_ID,
+      wsStatus: 'connected',
+      scopedData: {
+        [scopeKey]: {
+          hubId: HUB_ID,
+          accountId: ACCOUNT_ID,
+          previews: [],
+          conversationsById: {},
+          messagesByConversationId: {
+            [convId]: [
+              {
+                messageId: msgId,
+                conversationId: convId,
+                seq: 1,
+                version: 1,
+                authorId: 'usr-1',
+                authorKind: 'human',
+                text: 'Old queued text',
+                status: 'active',
+                createdAtMs: now,
+                updatedAtMs: now
+              } as never
+            ]
+          },
+          directDmRelayJobsByConversationId: {
+            [convId]: [
+              {
+                jobId,
+                conversationId: convId,
+                sourceMessageId: msgId,
+                targetRouteKey: GROK_ROUTE_KEY,
+                state: 'queued_offline',
+                createdAtMs: now,
+                promptPreview: 'Old queued text'
+              }
+            ]
+          },
+          cursorsByConversationId: {},
+          bots: [makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 })],
+          nodes: [],
+          policy: null,
+          workspaceContacts: [],
+          delegations: [],
+          offlineOutbox: [],
+          activeConversationId: convId,
+          lastCollaborationImpact: null,
+          offlineNodeAlert: null,
+          lastSyncedAtMs: now
+        }
+      }
+    })
+
+    try {
+      const ok = await useHubConnectionStore.getState().editMessage(convId, msgId, 'Edited new text', 1)
+      expect(ok).toBe(true)
+      expect(fetchCalls.some((c) => c.url.includes(`/relay-jobs/${jobId}/cancel`) && c.method === 'POST')).toBe(true)
+      const jobs =
+        useHubConnectionStore.getState().scopedData[scopeKey]?.directDmRelayJobsByConversationId?.[convId] ?? []
+      expect(jobs[0]?.state).toBe('cancelled')
+      expect(jobs[0]?.cancellationOutcome).toBe('queued_cancelled')
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('Gap 3: SecurityVaultCard surfaces error on StartFresh ok:false and hides New conversation when main-session direct DM is authorized', async () => {
+    const scopeKey = `${HUB_ID}::${ACCOUNT_ID}`
+    const localBot = {
+      id: 'local-grok-sec',
+      name: 'Grok 助手',
+      emoji: '',
+      description: '',
+      platformId: 'grok' as const,
+      groupId: 'g1',
+      activeAccountId: 'acc-1',
+      accountIds: ['acc-1'],
+      selectedAgentId: 'agent_synth_42',
+      memory: [],
+      notes: '',
+      createdAt: 1,
+      unread: 0
+    }
+    rememberLocalRouteMapping(scopeKey, new Map([[localBot.id, GROK_ROUTE_KEY]]))
+    useBotStore.setState({ bots: [localBot], accounts: {} })
+
+    // 1. Unauthorized -> button shown, and clicking when RPC returns ok:false surfaces error without calling setSelectedAgent
+    seedHubState(makeGrokHubBot({ mainSessionDirectDmAuthorized: false }))
+    const setSelectedAgentSpy = vi.fn()
+    useBotStore.setState({ setSelectedAgent: setSelectedAgentSpy })
+    const rpcSpy = vi.fn(async () => ({ ok: false, status: 400, message: 'Reset is not available' }))
+    ;(globalThis.window as { electron?: unknown }).electron = { grok: { rpc: rpcSpy } }
+
+    const hostUnauth = mount(
+      createElement(InspectorProtocolCard, {
+        bot: localBot,
+        activeTab: 'overview',
+        onSelectTab: vi.fn()
+      })
+    )
+    const buttons = findAll(hostUnauth, (n) => n.tagName === 'BUTTON')
+    const newConvBtn = buttons.find((b) => b.textContent.includes('New conversation') || b.textContent.includes('新对话'))
+    expect(newConvBtn).toBeDefined()
+    await act(async () => {
+      clickNode(newConvBtn!)
+      await Promise.resolve()
+    })
+    expect(rpcSpy).toHaveBeenCalledTimes(1)
+    expect(setSelectedAgentSpy).not.toHaveBeenCalled()
+    expect(findByTestId(hostUnauth, 'grok-fresh-chat-error')?.textContent).toContain('Reset is not available')
+
+    // 2. Authorized main-session direct DM -> "New conversation" button hidden!
+    seedHubState(makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 }))
+    const hostAuth = mount(
+      createElement(InspectorProtocolCard, {
+        bot: localBot,
+        activeTab: 'overview',
+        onSelectTab: vi.fn()
+      })
+    )
+    const authButtons = findAll(hostAuth, (n) => n.tagName === 'BUTTON')
+    expect(
+      authButtons.find((b) => b.textContent.includes('New conversation') || b.textContent.includes('新对话'))
+    ).toBeUndefined()
+    delete (globalThis.window as { electron?: unknown }).electron
+  })
+})

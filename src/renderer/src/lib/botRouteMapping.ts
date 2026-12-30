@@ -4,8 +4,10 @@ import {
   freshNode,
   localDirectDmRelayReady,
   localRelayReady,
+  requiresMainSessionForDirectDm,
   supportsLocalAutoCollabRelay,
-  supportsLocalDirectDmRelay
+  supportsLocalDirectDmRelay,
+  supportsLocalIsolatedFreshSession
 } from '@shared/hub/botAvailability'
 import type { Bot, BotAccount } from '@/types'
 import { localGrant, localRoutes, type LocalGrant } from '@/services/localNodeAccess'
@@ -15,6 +17,40 @@ export interface LocalRouteMappingResult {
   readonly localBotIdToRouteKey: ReadonlyMap<string, string>
   readonly routeKeyToLocalBotId: ReadonlyMap<string, string>
   readonly routeKeyToGrant: ReadonlyMap<string, LocalGrant>
+}
+
+const cachedLocalRouteMappingsByScope = new Map<string, ReadonlyMap<string, string>>()
+
+export function rememberLocalRouteMapping(
+  scopeKey: string,
+  localBotIdToRouteKey: ReadonlyMap<string, string>
+): void {
+  if (!scopeKey) return
+  cachedLocalRouteMappingsByScope.set(scopeKey, new Map(localBotIdToRouteKey))
+}
+
+export function getCachedRouteKeyForLocalBot(scopeKey: string | null | undefined, localBotId: string): string | undefined {
+  if (!scopeKey) return undefined
+  return cachedLocalRouteMappingsByScope.get(scopeKey)?.get(localBotId)
+}
+
+export function isLocalBotMainSessionAuthorized(
+  localBotId: string,
+  scope?: { readonly hubId: string; readonly accountId: string; readonly bots: readonly HubBotDirectoryItem[] } | null,
+  explicitRouteKey?: string | null
+): boolean {
+  if (!scope) return false
+  const scopeKey = `${scope.hubId}::${scope.accountId}`
+  const routeKey = explicitRouteKey ?? getCachedRouteKeyForLocalBot(scopeKey, localBotId)
+  if (!routeKey) return false
+  const matched = scope.bots.find(
+    (b) =>
+      b.routeKey === routeKey &&
+      b.enabled &&
+      b.route.accountId === scope.accountId &&
+      b.locality === 'desktop_local_node'
+  )
+  return Boolean(matched?.mainSessionDirectDmAuthorized && matched.visibilityScope === 'owner_only')
 }
 
 /**
@@ -39,6 +75,7 @@ export async function buildLocalRouteMapping(
     routeKeyToLocalBotId.set(entry.routeKey, entry.grant.botId)
     routeKeyToGrant.set(entry.routeKey, entry.grant)
   }
+  rememberLocalRouteMapping(`${hubId}::${accountId}`, localBotIdToRouteKey)
   return { nodeId, localBotIdToRouteKey, routeKeyToLocalBotId, routeKeyToGrant }
 }
 
@@ -84,7 +121,13 @@ export function resolveCanonicalLocalDmTarget(input: {
       b.route.accountId === input.hubAccountId
   )
   if (!matched) return null
-  if (!supportsLocalDirectDmRelay(matched.providerId)) return null
+  if (requiresMainSessionForDirectDm(matched.providerId)) {
+    // Scheme B (`RHEA-918 §1.3`): Unauthorized Grok bots default to local chat (no forced failing Hub DM).
+    return matched.mainSessionDirectDmAuthorized === true && matched.visibilityScope === 'owner_only'
+      ? matched
+      : null
+  }
+  if (!supportsLocalIsolatedFreshSession(matched.providerId)) return null
   return matched
 }
 
@@ -339,6 +382,45 @@ export function summarizeHubBotAvailability(
   }
 
   // Direct DM / directory mode
+  if (requiresMainSessionForDirectDm(bot.providerId)) {
+    if (bot.mainSessionDirectDmAuthorized !== true || bot.visibilityScope !== 'owner_only') {
+      return {
+        selectable: purpose === 'directory',
+        isHealthyNormal: false,
+        shortReason: '未开启主会话跨端直聊',
+        exceptionTone: 'muted',
+        canDirectDm: false,
+        canAutoCollab: false
+      }
+    }
+    if (!nodeFresh) {
+      return {
+        selectable: true,
+        isHealthyNormal: false,
+        shortReason: '节点离线',
+        exceptionTone: 'warning',
+        canDirectDm: false,
+        canAutoCollab: false
+      }
+    }
+    if (!canDirectDm) {
+      return {
+        selectable: purpose === 'directory',
+        isHealthyNormal: false,
+        shortReason: '未授权',
+        exceptionTone: 'muted',
+        canDirectDm: false,
+        canAutoCollab: false
+      }
+    }
+    return {
+      selectable: true,
+      isHealthyNormal: true,
+      canDirectDm: true,
+      canAutoCollab: false
+    }
+  }
+
   const directSupported =
     supportsLocalDirectDmRelay(bot.providerId) &&
     (bot.directDmCapability === 'remote_isolated_relay' ||

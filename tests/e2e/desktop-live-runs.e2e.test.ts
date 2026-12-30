@@ -12,7 +12,7 @@ let releaseDelegated: (() => void) | undefined
 let delegatedSignal: AbortSignal | undefined
 
 vi.mock('@main/grok/grokRpc', () => ({
-  runGrokRpc: vi.fn(async (req: { op: string; method?: string }, signal?: AbortSignal) => {
+  runGrokRpc: vi.fn(async (req: { op: string }) => {
     if (req.op === 'listAgents') {
       return {
         ok: true,
@@ -24,18 +24,23 @@ vi.mock('@main/grok/grokRpc', () => ({
         }
       }
     }
-    if (req.method === 'StartFreshGrokBotConversation') return { ok: true, data: { sessionId: 'sess_e2e' } }
-    if (req.op === 'sendUserMessage') return { ok: true }
-    if (req.op === 'watchUntilReply') {
-      delegatedSignal = signal
-      return new Promise((_resolve, reject) => {
-        releaseDelegated = () => reject(new DOMException('Aborted', 'AbortError'))
-        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
-      })
-    }
     return { ok: true, data: {} }
   })
 }))
+
+vi.mock('@main/mcp/dispatchGrok', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@main/mcp/dispatchGrok')>()
+  return {
+    ...actual,
+    runDelegatedGrokTask: vi.fn(async (_target: unknown, _task: string, signal?: AbortSignal) => {
+      delegatedSignal = signal
+      return new Promise<string>((_resolve, reject) => {
+        releaseDelegated = () => reject(new DOMException('Aborted', 'AbortError'))
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true })
+      })
+    })
+  }
+})
 
 vi.mock('@main/grok/grokSandAuth', () => ({
   listGrokAccountIds: () => ['acc-1'],

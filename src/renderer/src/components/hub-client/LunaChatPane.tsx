@@ -51,7 +51,11 @@ import {
   X
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
-import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
+import {
+  requiresMainSessionForDirectDm,
+  resolveBotAvailability,
+  resolveHubBotAvailability
+} from '@shared/hub/botAvailability'
 import {
   isFriendCollabRunActive,
   type FriendCollabRun,
@@ -2139,6 +2143,12 @@ export function LunaChatPane({
         }
         outgoingReferences = outgoingReferences.slice(0, MAX_REFERENCES_PER_MESSAGE)
 
+        const isMainSessionGrokTurn = Boolean(
+          convKind === 'dm' && primaryDirBot && requiresMainSessionForDirectDm(primaryDirBot.providerId)
+        )
+        const hadMainSessionQuote = Boolean(
+          isMainSessionGrokTurn && (replyTarget || outgoingReferences.length > 0)
+        )
         const res = await sendMessage({
           conversationId: activeConvId,
           text: clean,
@@ -2151,6 +2161,9 @@ export function LunaChatPane({
             : {})
         })
         if (res.ok) {
+          if (hadMainSessionQuote) {
+            showNotice('info', '主会话直聊不会把引用摘录写入 Grok 官方对话，Grok 仅收到本次输入正文。')
+          }
           updateDraft('')
           if (draftKey) {
             updateDraftAttachmentsForScope(draftKey, () => [])
@@ -2335,26 +2348,34 @@ export function LunaChatPane({
             n.catalogBotKeys?.includes(primaryRouteKey)
         ))
   )
+  const isMainSessionGrokDm = Boolean(
+    convKind === 'dm' && primaryDirBot && requiresMainSessionForDirectDm(primaryDirBot.providerId)
+  )
   const hasSyncedBotReply = visibleTimeline.some(({ msg }) => isLegacyOrAuthorBotMessage(msg))
   const snapshotLoadError = scoped.snapshotErrorByConversationId?.[activeConvId]
   const showRemoteLocalHistoryNotice =
     isDesktopLocalNodeDm &&
-    legacyLocalMessages.length === 0 &&
     !searchQuery &&
     !snapshotLoadError &&
-    (visibleTimeline.length === 0 || !hasSyncedBotReply)
+    (visibleTimeline.length === 0 || (legacyLocalMessages.length === 0 && !hasSyncedBotReply))
   const formatCancellationLabel = (outcome?: string): string => {
     switch (outcome) {
       case 'queued_cancelled':
         return '已从离线队列取消（未发送）'
       case 'remote_interrupted':
-        return '已请求远端中断'
+        return isMainSessionGrokDm
+          ? '已请求中断（Grok 可能仍会完成并保留这条消息）'
+          : '已请求远端中断'
       case 'local_wait_aborted':
-        return '已停止等待（远端可能仍在收尾）'
+        return isMainSessionGrokDm
+          ? '已停止等待（Grok 可能仍会完成并保留这条消息）'
+          : '已停止等待（远端可能仍在收尾）'
       case 'revoked_cancelled':
         return '已因撤权终止'
       default:
-        return '已取消'
+        return isMainSessionGrokDm
+          ? '已取消（Grok 可能仍会完成并保留这条消息）'
+          : '已取消'
     }
   }
 
@@ -3956,7 +3977,13 @@ export function LunaChatPane({
                         size="sm"
                         variant="secondary"
                         data-testid={`cancel-relay-job-${job.jobId}`}
-                        onClick={() => void cancelDirectDmRelayJob(activeConvId, job.jobId)}
+                        onClick={() => {
+                          void cancelDirectDmRelayJob(activeConvId, job.jobId).then((res) => {
+                            if (res.ok && !isQueuedOffline && isMainSessionGrokDm) {
+                              showNotice('info', '已请求取消；Grok 可能仍会完成并保留这条消息。')
+                            }
+                          })
+                        }}
                       >
                         {isQueuedOffline ? '取消排队' : '停止生成'}
                       </Button>
@@ -4267,11 +4294,21 @@ export function LunaChatPane({
           )}
 
           {replyTarget && !editingMsg && (
-            <QuoteDraft
-              text={replyTarget.preview}
-              cancel={() => setReplyTarget(null)}
-              scopeRef={composerFormRef}
-            />
+            <>
+              <QuoteDraft
+                text={replyTarget.preview}
+                cancel={() => setReplyTarget(null)}
+                scopeRef={composerFormRef}
+              />
+              {isMainSessionGrokDm && (
+                <p
+                  data-testid="main-session-quote-drop-notice"
+                  className="mb-1.5 px-1 text-[11.5px] text-ink-muted"
+                >
+                  主会话直聊不会把引用摘录写入 Grok 官方对话，Grok 仅会收到本次输入正文。
+                </p>
+              )}
+            </>
           )}
           {editingMsg && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-xl border border-line bg-main px-3 py-1.5 text-[11.5px] text-ink-secondary">

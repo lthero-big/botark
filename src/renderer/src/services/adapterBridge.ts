@@ -4,6 +4,8 @@ import type { AdapterEvent, IncomingMessage, PlatformId } from "@adapters/types"
 import { resolveLocalAccountStatus } from "@shared/hub/localAccountStatus"
 import { useBotStore } from "@/store/botStore"
 import { useDsBotSecretsStore } from "@/store/dsBotSecretsStore"
+import { useHubConnectionStore } from "@/store/hubConnectionStore"
+import { getCachedRouteKeyForLocalBot } from "@/lib/botRouteMapping"
 import { usePeerSelection } from "@/services/peerSelection"
 import { HISTORY_POLL_INTERVAL_MS, historyRefreshCoordinator, type HistoryRefreshReason } from "@/store/historyRefresh"
 import { replyWatchdog as watchdog } from "@/store/replyWatchdog"
@@ -236,6 +238,26 @@ export function startAdapterBridge(): () => void {
         }
         if (event.type === "roster_changed") {
           if (store.accounts[event.accountId]) {
+            // Risk ③: When a Grok Agent is deleted, revoke any main-session direct DM grant
+            // bound to that agent on both Hub and Desktop so stale grants cannot survive.
+            if (event.kind.includes("DELETED") && event.agentId) {
+              const hub = useHubConnectionStore.getState()
+              const scopeKey = hub.getActiveScopeKey()
+              const affectedBots = store.bots.filter(
+                (b) =>
+                  b.platformId === "grok" &&
+                  b.activeAccountId === event.accountId &&
+                  b.selectedAgentId === event.agentId
+              )
+              for (const bot of affectedBots) {
+                const routeKey = getCachedRouteKeyForLocalBot(scopeKey, bot.id)
+                if (routeKey) {
+                  void hub
+                    .setMainSessionDirectDmAuth?.(routeKey, false)
+                    .catch(() => undefined)
+                }
+              }
+            }
             const grok = adapterRegistry.get("grok") as {
               applyRosterChanged?: (
                 accountId: string,

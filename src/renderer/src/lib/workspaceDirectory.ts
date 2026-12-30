@@ -1,4 +1,12 @@
-import { directoryNode, freshNode, localDirectDmRelayReady, localRelayReady, supportsLocalAutoCollabRelay, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import {
+  directoryNode,
+  freshNode,
+  localDirectDmRelayReady,
+  localRelayReady,
+  requiresMainSessionForDirectDm,
+  supportsLocalAutoCollabRelay,
+  supportsLocalDirectDmRelay
+} from '@shared/hub/botAvailability'
 import type { HubBotDirectoryItem, HubAccountCollaborationPolicy, HubExecutionNodeStatus } from '@shared/hub/types'
 import { formatBotRouteKey } from '@shared/hub/types'
 
@@ -63,8 +71,14 @@ export function directoryStatus(bot: HubBotDirectoryItem, nodes: readonly HubExe
   const health = !connected || !node ? '节点待确认' : freshNode(node) ? '节点在线 · 心跳正常' :
     node.status === 'online' ? '心跳超时' : '节点离线'
   const login = { ready: '已登录就绪', login_required: '请在桌面登录', auth_expired: '登录过期', error: '连接异常', unknown: '登录未知' }
+  const mainSessionPlatform = local && requiresMainSessionForDirectDm(bot.providerId)
   const manualCollab = local ? !supportsLocalAutoCollabRelay(bot.providerId) || bot.executionCapability !== 'remote_isolated_relay' : lacksIsolation(bot)
-  const manualDirect = local ? !supportsLocalDirectDmRelay(bot.providerId) || (bot.directDmCapability !== 'remote_isolated_relay' && bot.executionCapability !== 'remote_isolated_relay') : false
+  const manualDirect = local
+    ? !supportsLocalDirectDmRelay(bot.providerId) ||
+      (!mainSessionPlatform &&
+        bot.directDmCapability !== 'remote_isolated_relay' &&
+        bot.executionCapability !== 'remote_isolated_relay')
+    : false
   const shared = bot.visibilityScope === 'shared_workspace' || (bot.locality === 'cloud_bot' &&
     bot.visibilityScope !== 'owner_only' && bot.collaborationMode === 'shared_workspace' && !!bot.workspaceId)
   return {
@@ -73,9 +87,15 @@ export function directoryStatus(bot: HubBotDirectoryItem, nodes: readonly HubExe
     node: local ? [node?.displayName ?? '桌面', bot.executionNodeId?.slice(-6), health].filter(Boolean).join(' · ') : undefined,
     connector: local ? login[bot.connectorState ?? 'unknown'] :
       bot.executionCapability === 'private_gateway' || bot.effectiveLocality === 'hub_private_gateway' ? '私有网关' : '云端直连',
-    execution: manualCollab && manualDirect ? '仅目录可见 · 官方 MCP 或手工桥接' :
-      relayReady(bot, nodes, connected) ? '可远程执行' :
-      directDmReady(bot, nodes, connected) ? '支持跨端直聊' : '不可执行 · 请检查连接与授权',
+    execution: mainSessionPlatform
+      ? directDmReady(bot, nodes, connected)
+        ? '可私聊（原主会话）'
+        : bot.mainSessionDirectDmAuthorized && bot.visibilityScope === 'owner_only'
+          ? '不可执行 · 节点离线或未就绪'
+          : '未开启主会话跨端直聊'
+      : manualCollab && manualDirect ? '仅目录可见 · 官方 MCP 或手工桥接' :
+        relayReady(bot, nodes, connected) ? '可远程执行' :
+        directDmReady(bot, nodes, connected) ? '支持跨端直聊' : '不可执行 · 请检查连接与授权',
     visibility: shared ? (bot.workspaceId ? '已共享 · ' + bot.workspaceId : '已共享') : '仅本人跨端私有'
   }
 }

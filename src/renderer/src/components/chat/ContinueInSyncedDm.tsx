@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { requiresMainSessionForDirectDm } from '@shared/hub/botAvailability'
 import type { OpenShareEventDetail } from '@/components/chat/ShareConversationDialog'
 import { Button } from '@/components/ui/Button'
 import { resolveCanonicalLocalDmTarget } from '@/lib/botRouteMapping'
@@ -101,6 +102,18 @@ export function ContinueInSyncedDm({
   // Until the route and directory are known, "not synced" would be a guess.
   if (!scoped || !mappedBotRouteKey || (connected && !scoped.lastSyncedAtMs)) return null
 
+  const matchedSyncedBot = scoped.bots.find(
+    (b) =>
+      b.routeKey === mappedBotRouteKey &&
+      b.enabled &&
+      b.route.accountId === scoped.accountId
+  )
+  const needsMainSessionAuth = Boolean(
+    matchedSyncedBot &&
+      requiresMainSessionForDirectDm(matchedSyncedBot.providerId) &&
+      (!matchedSyncedBot.mainSessionDirectDmAuthorized ||
+        matchedSyncedBot.visibilityScope !== 'owner_only')
+  )
   const target = resolveCanonicalLocalDmTarget({
     mappedRouteKey: mappedBotRouteKey,
     hubAccountId: scoped.accountId,
@@ -136,12 +149,17 @@ export function ContinueInSyncedDm({
       className="mx-auto mb-1.5 flex w-full max-w-[720px] flex-wrap items-center justify-between gap-2 text-[12px] text-ink-muted"
     >
       <span>
-        {connected
-          ? desktopCopy('此对话不会同步到其他设备', 'This chat does not sync to your other devices')
-          : desktopCopy(
-              '此对话不会同步到其他设备，连接 Hub 后可在同步会话中继续',
-              'This chat does not sync to your other devices. Connect to the Hub to continue in the synced chat.'
-            )}
+        {needsMainSessionAuth
+          ? desktopCopy(
+              '未开启主会话跨端直聊，当前消息仅保留在本机（不自动上传旧历史）',
+              'Main-session cross-device direct DM is off; messages stay local only.'
+            )
+          : connected
+            ? desktopCopy('此对话不会同步到其他设备', 'This chat does not sync to your other devices')
+            : desktopCopy(
+                '此对话不会同步到其他设备，连接 Hub 后可在同步会话中继续',
+                'This chat does not sync to your other devices. Connect to the Hub to continue in the synced chat.'
+              )}
       </span>
       {target ? (
         <Button size="sm" variant="secondary" disabled={opening} onClick={() => void open()}>
@@ -152,7 +170,9 @@ export function ContinueInSyncedDm({
       ) : (
         connected && (
           <Button size="sm" variant="secondary" onClick={() => setSettingsOpen(true, 'bot-connections')}>
-            {desktopCopy('设置同步', 'Set up sync')}
+            {needsMainSessionAuth
+              ? desktopCopy('前往 Bot 详情开启', 'Enable in Bot details')
+              : desktopCopy('设置同步', 'Set up sync')}
           </Button>
         )
       )}

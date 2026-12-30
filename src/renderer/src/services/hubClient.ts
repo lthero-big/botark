@@ -4149,6 +4149,8 @@ export interface LocalBotPatch {
   connectorState?: HubBotDirectoryItem['connectorState']
   visibilityScope?: HubBotDirectoryItem['visibilityScope']
   workspaceId?: string
+  /** Per-bot explicit Grok main-session direct DM authorization toggle (Scheme B). */
+  mainSessionDirectDmAuthorized?: boolean
   /** The user made this rename themselves. Automatic sync must not set it for platform-supplied names. */
   userEdit?: boolean
 }

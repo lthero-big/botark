@@ -1,5 +1,9 @@
 import type { DesktopExecutionNodeBridge, LocalExecutionBinding } from '@shared/desktopServerBridge'
-import { supportsLocalAutoCollabRelay, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import {
+  requiresMainSessionForDirectDm,
+  supportsLocalAutoCollabRelay,
+  supportsLocalIsolatedFreshSession
+} from '@shared/hub/botAvailability'
 import { formatBotRouteKey, type HubBotDirectoryItem, type HubPlatformId } from '@shared/hub/types'
 import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import type { Bot, BotAccount } from '@/types'
@@ -95,8 +99,47 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
   const catalog = new Set(mode.publish && same ? current.catalogBotKeys ?? current.exposedBotKeys : [])
   const exposed = new Set(mode.publish && same ? current.exposedBotKeys : [])
   const directDm = new Set(mode.publish && same ? (current.directDmBotKeys ?? []) : [])
+  const mainSession = new Set(mode.publish && same ? (current.mainSessionDirectDmBotKeys ?? []) : [])
   const localBindings: LocalExecutionBinding[] = []
   let changed = false
+
+  // Risk ① & ③: Reconcile local main-session grants against authoritative Hub directory snapshot
+  // and current local bindings BEFORE computing `mainSessionDirectDmBotKeys`.
+  const allCandidateBindings: LocalExecutionBinding[] = routes
+    .filter(({ routeKey }) => entries.some((b) => b.routeKey === routeKey))
+    .map(({ routeKey, grant }) => ({
+      routeKey,
+      localAccountId: grant.localAccountId,
+      ...(grant.selectedAgentId ? { selectedAgentId: grant.selectedAgentId } : {})
+    }))
+
+  let confirmedMainSet = new Set<string>()
+  if (bridge.reconcileMainSessionGrants) {
+    const reconcileRes = await bridge.reconcileMainSessionGrants({
+      hubId,
+      accountId,
+      hubBots: entries,
+      localBindings: allCandidateBindings
+    })
+    confirmedMainSet = new Set(reconcileRes.confirmedRouteKeys)
+    // Risk ③: If local agent binding changed or was deleted, immediately revoke on Hub as well.
+    for (const staleRouteKey of reconcileRes.needsHubRevokeRouteKeys) {
+      check()
+      await patchLocalBot(auth, staleRouteKey, { mainSessionDirectDmAuthorized: false }).catch(
+        () => undefined
+      )
+      changed = true
+    }
+    if (reconcileRes.revokedRouteKeys.length > 0) {
+      changed = true
+    }
+  } else if (bridge.listMainSessionGrants) {
+    const grantsOnDisk = await bridge.listMainSessionGrants({ hubId, accountId })
+    for (const g of grantsOnDisk) {
+      if (g.status === 'confirmed') confirmedMainSet.add(g.routeKey)
+    }
+  }
+
   for (const { routeKey, grant } of routes) {
     const bot = entries.find(b => b.routeKey === routeKey)
     if (!bot) continue
@@ -126,8 +169,14 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
             changed = true
             continue
           }
-          if (same && (current.exposedBotKeys.includes(routeKey) || current.directDmBotKeys?.includes(routeKey)) &&
-              grant.connectorState !== 'ready' && active()) {
+          if (
+            same &&
+            (current.exposedBotKeys.includes(routeKey) ||
+              current.directDmBotKeys?.includes(routeKey) ||
+              current.mainSessionDirectDmBotKeys?.includes(routeKey)) &&
+            grant.connectorState !== 'ready' &&
+            active()
+          ) {
             await pruneLocalNode(bridge, hubId, accountId, key => key === routeKey)
           }
           throw error
@@ -137,19 +186,28 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
     }
     exposed.delete(routeKey)
     directDm.delete(routeKey)
+    mainSession.delete(routeKey)
     const allowAutoCollab =
       supportsLocalAutoCollabRelay(grant.providerId) &&
       grant.connectorState === 'ready' &&
       bot.executionCapability === 'remote_isolated_relay' &&
       bot.acceptsDelegation !== false
     const allowDirectDm =
-      supportsLocalDirectDmRelay(grant.providerId) &&
+      supportsLocalIsolatedFreshSession(grant.providerId) &&
       grant.connectorState === 'ready' &&
       (bot.directDmCapability === 'remote_isolated_relay' ||
         (supportsLocalAutoCollabRelay(grant.providerId) && bot.executionCapability === 'remote_isolated_relay'))
+    const allowMainSession =
+      requiresMainSessionForDirectDm(grant.providerId) &&
+      grant.connectorState === 'ready' &&
+      Boolean(grant.selectedAgentId?.trim()) &&
+      bot.visibilityScope === 'owner_only' &&
+      bot.mainSessionDirectDmAuthorized === true &&
+      confirmedMainSet.has(routeKey)
     if (allowAutoCollab) exposed.add(routeKey)
     if (allowDirectDm) directDm.add(routeKey)
-    if (allowAutoCollab || allowDirectDm) {
+    if (allowMainSession) mainSession.add(routeKey)
+    if (allowAutoCollab || allowDirectDm || allowMainSession || requiresMainSessionForDirectDm(grant.providerId)) {
       localBindings.push({
         routeKey,
         localAccountId: grant.localAccountId,
@@ -162,17 +220,19 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
   if (!mode.publish && !changed && same && current.status === 'online' &&
       matches(current.catalogBotKeys ?? [], catalog) &&
       matches(current.exposedBotKeys, exposed) &&
-      matches(current.directDmBotKeys ?? [], directDm)) return
+      matches(current.directDmBotKeys ?? [], directDm) &&
+      matches(current.mainSessionDirectDmBotKeys ?? [], mainSession)) return
   check()
   const result = await bridge.configure({
     ...config,
     catalogBotKeys: [...catalog],
     exposedBotKeys: [...exposed],
     directDmBotKeys: [...directDm],
+    mainSessionDirectDmBotKeys: [...mainSession],
     localBindings,
     enabled: catalog.size > 0
   })
-  if (catalog.size && (result.status !== 'online' || ((exposed.size || directDm.size) && !result.relayActive))) {
+  if (catalog.size && (result.status !== 'online' || ((exposed.size || directDm.size || mainSession.size) && !result.relayActive))) {
     throw new Error('Node offline')
   }
   return true
@@ -206,6 +266,7 @@ export async function pruneLocalNode(bridge: DesktopExecutionNodeBridge, hubId: 
     catalogBotKeys,
     exposedBotKeys: node.exposedBotKeys.filter(k => !remove(k)),
     directDmBotKeys: (node.directDmBotKeys ?? []).filter(k => !remove(k)),
+    mainSessionDirectDmBotKeys: (node.mainSessionDirectDmBotKeys ?? []).filter(k => !remove(k)),
     enabled: node.status === 'online' && catalogBotKeys.length > 0
   })
 }

@@ -129,8 +129,9 @@ beforeEach(async () => {
         }],
         bots: [{
           tenantId: 't', route, routeKey, displayName: 'Grok', providerId: 'grok', accountAlias: 'a',
-          disambiguationLabel: 'Grok', collaborationMode: 'shared_workspace', enabled: true,
-          locality: 'desktop_local_node', onlineStatus: 'online', capabilities: [], acceptsDelegation: true
+          disambiguationLabel: 'Grok', collaborationMode: 'isolated_account', visibilityScope: 'owner_only',
+          mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1, enabled: true,
+          locality: 'desktop_local_node', onlineStatus: 'online', capabilities: [], acceptsDelegation: false
         }]
       },
       [B]: { ...createEmptyScopedHubData(hubId, 'acct-b'), lastSyncedAtMs: now, activeConversationId: 'conv-b-own' }

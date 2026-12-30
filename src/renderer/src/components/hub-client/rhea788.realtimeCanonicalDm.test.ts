@@ -193,6 +193,10 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
         executionNodeId: mapping.nodeId,
         onlineStatus: 'online',
         connectorState: 'ready',
+        visibilityScope: 'owner_only',
+        ...(b.platformId === 'grok'
+          ? { mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 }
+          : {}),
         executionCapability: b.platformId === 'gemini-web' ? 'remote_isolated_relay' : 'catalog_only_manual_bridge',
         directDmCapability: supportsDm ? 'remote_isolated_relay' : 'catalog_only_manual_bridge',
         capabilities: ['search'],
@@ -213,7 +217,8 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
       status: 'online',
       lastHeartbeatAtMs: now - 1_000,
       catalogBotKeys: hubBots.map((b) => b.routeKey),
-      directDmBotKeys: hubBots.filter((b) => b.providerId !== 'dot').map((b) => b.routeKey),
+      directDmBotKeys: hubBots.filter((b) => b.providerId !== 'dot' && b.providerId !== 'grok').map((b) => b.routeKey),
+      mainSessionDirectDmBotKeys: hubBots.filter((b) => b.providerId === 'grok').map((b) => b.routeKey),
       exposedBotKeys: hubBots.filter((b) => b.providerId === 'gemini-web').map((b) => b.routeKey)
     }
 
@@ -778,6 +783,10 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
         executionNodeId: mapping.nodeId,
         onlineStatus: 'online',
         connectorState: 'ready',
+        visibilityScope: 'owner_only',
+        ...(b.platformId === 'grok'
+          ? { mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 }
+          : {}),
         executionCapability: b.platformId === 'gemini-web' ? 'remote_isolated_relay' : 'catalog_only_manual_bridge',
         directDmCapability: b.platformId !== 'dot' ? 'remote_isolated_relay' : 'catalog_only_manual_bridge',
         capabilities: ['search'],
