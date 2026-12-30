@@ -9,7 +9,7 @@ vi.mock('electron', () => ({
   BrowserWindow: { getAllWindows: () => [] }
 }))
 
-import type { GrokConnectClient } from '../grok/connectClient'
+import { GrokConnectError, type GrokConnectClient } from '../grok/connectClient'
 import { grokRelay } from './grokRelay'
 import { RelaySessionStore } from './relaySessionStore'
 
@@ -139,13 +139,182 @@ describe('grokRelay isolated multi-turn & honest cancellation (P1-4)', () => {
       new AbortController().signal,
       async () => undefined
     )
-    expect(resSynthetic).toEqual({ outcome: 'failed' })
+    expect(resSynthetic).toEqual({ outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' })
     const resForeign = await exec2(
       makeLease({ turnIndex: 2, providerSessionId: 'grok_other_desktop_session' }),
       new AbortController().signal,
       async () => undefined
     )
-    expect(resForeign).toEqual({ outcome: 'failed' })
+    expect(resForeign).toEqual({ outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' })
+  })
+
+  it('RHEA-899: captures newly created isolated session via ListGrokBotAgentSessions diff when StartFreshGrokBotConversation returns {} and reuses it on turn 2', async () => {
+    const dir = makeDir()
+    const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
+    const store = new RelaySessionStore({ userDataDir: dir })
+    store.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+
+    let listCallCount = 0
+    const unary = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') {
+        listCallCount += 1
+        if (listCallCount === 1) {
+          return {
+            sessions: [
+              { sessionId: 'grok_existing_main_1', kind: 'main', updatedAtMs: 1000 },
+              { sessionId: 'grok-default:agent_synth_42', kind: 'default', updatedAtMs: 900 }
+            ]
+          }
+        }
+        return {
+          sessions: [
+            { sessionId: 'grok_existing_main_1', kind: 'main', updatedAtMs: 1000 },
+            { sessionId: 'grok_fresh_diff_202', kind: 'main', updatedAtMs: 2000 }
+          ]
+        }
+      }
+      if (method === 'StartFreshGrokBotConversation') return {}
+      return {}
+    })
+    const sendUserMessage = vi.fn(async () => ({ ok: true }))
+    const fakeClient = { unary, sendUserMessage } as unknown as GrokConnectClient
+    const watchReply = vi.fn(async (_client, args) => ({
+      text: `Diff reply on ${args.sessionId}`,
+      messages: [{ messageId: 'm1', text: `Diff reply on ${args.sessionId}` }]
+    }))
+
+    const exec = grokRelay(store, store, {
+      getClient: async () => fakeClient,
+      watchReply: watchReply as never,
+      now: () => 1700_000_100_000,
+      sessionPollDelayMs: 0
+    })
+
+    const res1 = await exec(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+    expect(res1).toEqual({
+      outcome: 'completed',
+      replyText: 'Diff reply on grok_fresh_diff_202',
+      providerSessionId: 'grok_fresh_diff_202',
+      acceptedAtMs: 1700_000_100_000
+    })
+    expect(sendUserMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: 'agent_synth_42', sessionId: 'grok_fresh_diff_202' }),
+      expect.anything()
+    )
+
+    // Turn 2 reuses the 5-tuple whitelisted session without calling StartFresh or ListSessions again
+    unary.mockClear()
+    const res2 = await exec(
+      makeLease({ turnIndex: 2, prompt: 'Follow-up turn', providerSessionId: 'grok_fresh_diff_202' }),
+      new AbortController().signal,
+      async () => undefined
+    )
+    expect(unary).not.toHaveBeenCalled()
+    expect(res2).toMatchObject({
+      outcome: 'completed',
+      providerSessionId: 'grok_fresh_diff_202'
+    })
+  })
+
+  it('RHEA-899: extracts nested sessionId from StartFreshGrokBotConversation response without needing post-list', async () => {
+    const dir = makeDir()
+    const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
+    const store = new RelaySessionStore({ userDataDir: dir })
+    store.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+
+    const unary = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') return { sessions: [{ sessionId: 'grok_old_1' }] }
+      if (method === 'StartFreshGrokBotConversation') {
+        return { session: { session_id: 'grok_nested_iso_303' } }
+      }
+      return {}
+    })
+    const sendUserMessage = vi.fn(async () => ({ ok: true }))
+    const fakeClient = { unary, sendUserMessage } as unknown as GrokConnectClient
+    const watchReply = vi.fn(async (_client, args) => ({
+      text: `Nested reply on ${args.sessionId}`,
+      messages: [{ messageId: 'm1', text: `Nested reply on ${args.sessionId}` }]
+    }))
+
+    const exec = grokRelay(store, store, {
+      getClient: async () => fakeClient,
+      watchReply: watchReply as never,
+      now: () => 1700_000_200_000,
+      sessionPollDelayMs: 0
+    })
+
+    const res = await exec(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+    expect(res).toMatchObject({
+      outcome: 'completed',
+      providerSessionId: 'grok_nested_iso_303'
+    })
+    expect(unary.mock.calls.filter(([m]) => m === 'ListGrokBotAgentSessions')).toHaveLength(1)
+  })
+
+  it('RHEA-899: fails closed with GROK_ISOLATED_SESSION_UNAVAILABLE and zero sendUserMessage when ListGrokBotAgentSessions only has old or synthetic sessions', async () => {
+    const dir = makeDir()
+    const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
+    const store = new RelaySessionStore({ userDataDir: dir })
+    store.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+
+    const unary = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') {
+        return {
+          sessions: [
+            { sessionId: 'grok_existing_main_1', kind: 'main' },
+            { sessionId: 'grok-default:agent_synth_42', kind: 'default' }
+          ]
+        }
+      }
+      if (method === 'StartFreshGrokBotConversation') return {}
+      return {}
+    })
+    const sendUserMessage = vi.fn(async () => ({ ok: true }))
+    const fakeClient = { unary, sendUserMessage } as unknown as GrokConnectClient
+
+    const exec = grokRelay(store, store, {
+      getClient: async () => fakeClient,
+      watchReply: vi.fn() as never,
+      sessionPollDelayMs: 0
+    })
+
+    const res = await exec(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+    expect(res).toEqual({
+      outcome: 'failed',
+      errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+    })
+    expect(sendUserMessage).not.toHaveBeenCalled()
+  })
+
+  it('RHEA-899: returns auth_expired on 401/403/not-connected and RELAY_SESSION_NOT_OWNED when continuation whitelist is missing', async () => {
+    const dir = makeDir()
+    const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
+    const store = new RelaySessionStore({ userDataDir: dir })
+    store.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+
+    for (const err of [
+      new GrokConnectError(401, 'unauthorized', 'unauthenticated'),
+      new GrokConnectError(403, 'forbidden', 'permission_denied'),
+      new GrokConnectError(0, 'not connected', 'not-connected')
+    ]) {
+      const execAuth = grokRelay(store, store, {
+        getClient: async () => {
+          throw err
+        }
+      })
+      const resAuth = await execAuth(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+      expect(resAuth).toEqual({ outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' })
+    }
+
+    const execOwned = grokRelay(store, store, {
+      getClient: async () => ({ unary: vi.fn(), sendUserMessage: vi.fn() }) as unknown as GrokConnectClient
+    })
+    const resNotOwned = await execOwned(
+      makeLease({ turnIndex: 2, providerSessionId: 'grok_unowned_session_999' }),
+      new AbortController().signal,
+      async () => undefined
+    )
+    expect(resNotOwned).toEqual({ outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' })
   })
 
   it('calls InterruptGrokBotAgentRun on cancel and reports remote_interrupted only when RPC succeeds', async () => {

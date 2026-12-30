@@ -1,0 +1,538 @@
+import { testDoc, findByTestId } from '@/components/chat/_stage4aTestDom'
+import { act, createElement } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LunaChatPane, clearLunaChatDraftsForTests } from '@/components/hub-client/LunaChatPane'
+import { useBotStore } from '@/store/botStore'
+import {
+  createEmptyScopedHubData,
+  formatRelayJobToastNotice,
+  makeHubScopeKey,
+  useHubConnectionStore,
+  type DirectDmRelayJobView
+} from '@/store/hubConnectionStore'
+import type { HubConversationPreview, HubConversationView, HubMessageView } from '@/services/hubClient'
+import type { HubBotDirectoryItem } from '@shared/hub/types'
+
+vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/components/ui/GrokBotMark')>()),
+  GrokBotMark: () => null
+}))
+
+let roots: Array<{ root: Root; container: ReturnType<typeof testDoc.createElement> }> = []
+
+function mount(el: ReturnType<typeof createElement>) {
+  const container = testDoc.createElement('div')
+  testDoc.body.appendChild(container)
+  const root = createRoot(container as unknown as Element)
+  act(() => {
+    root.render(el)
+  })
+  roots.push({ root, container })
+  return { root, container }
+}
+
+function seedHubDmState(opts: {
+  readonly locality?: 'desktop_local_node' | 'cloud_bot'
+  readonly messages?: readonly HubMessageView[]
+  readonly relayJobs?: readonly DirectDmRelayJobView[]
+}) {
+  const hubId = 'hub-r899'
+  const accountId = 'acct-owner'
+  const convId = 'conv_r899_grok_dm'
+  const now = Date.now()
+  const route = { hubId, providerId: 'grok' as const, accountId, botId: 'grok-desktop-1' }
+  const routeKey = `${hubId}::grok::${accountId}::grok-desktop-1`
+  const scopeKey = makeHubScopeKey(hubId, accountId)
+
+  const dirBot: HubBotDirectoryItem = {
+    tenantId: 't-r899',
+    providerId: 'grok',
+    route,
+    routeKey,
+    displayName: 'Grok',
+    accountAlias: 'Owner',
+    locality: opts.locality ?? 'desktop_local_node',
+    executionNodeId: opts.locality === 'cloud_bot' ? undefined : 'desktop-node-mac-1',
+    connectorState: 'ready',
+    executionCapability: 'remote_isolated_relay',
+    directDmCapability: 'remote_isolated_relay',
+    visibilityScope: 'owner_only',
+    collaborationMode: 'isolated_account',
+    onlineStatus: 'online',
+    capabilities: ['analysis'],
+    acceptsDelegation: false,
+    enabled: true,
+    disambiguationLabel: 'Grok (Owner)'
+  }
+
+  const conv: HubConversationView = {
+    tenantId: 't-r899',
+    accountId,
+    conversationId: convId,
+    kind: 'dm',
+    title: 'Grok',
+    primaryBotRoute: route,
+    createdBy: 'u-owner',
+    createdAtMs: now - 10_000,
+    updatedAtMs: now,
+    latestSeq: opts.messages?.length ?? 0,
+    participants: [
+      { participantId: 'u-owner', kind: 'human', role: 'owner', displayName: 'Owner', joinedAtMs: now - 10_000 },
+      {
+        participantId: routeKey,
+        kind: 'bot',
+        role: 'bot',
+        displayName: 'Grok',
+        platformId: 'grok',
+        accountId,
+        accountAlias: 'Owner',
+        route,
+        joinedAtMs: now - 10_000
+      }
+    ]
+  }
+
+  useBotStore.setState({ bots: [], accounts: {}, messages: {} })
+  useHubConnectionStore.setState({
+    profiles: [
+      {
+        id: 'prof-r899',
+        displayName: 'Synth Hub',
+        endpointUrl: 'https://hub.synth.invalid',
+        wsUrl: 'wss://hub.synth.invalid/api/hub/v1/ws',
+        hubId,
+        hubVersion: '0.1.0',
+        protocolVersion: '1',
+        minClientVersion: null,
+        compatibility: null,
+        latencyMs: 5,
+        serverTimeMs: now,
+        clockOffsetMs: 0,
+        tlsEnabled: true,
+        connectionState: 'connected',
+        lastError: null,
+        lastProbedAtMs: now,
+        accounts: [
+          {
+            accountId,
+            tenantId: 't-r899',
+            ownerId: 'u-owner',
+            deviceId: 'dev-web-1',
+            deviceName: 'Web',
+            deviceKeyFingerprint: 'fp-web',
+            sessionId: 'sess-web',
+            accessToken: 'tok',
+            refreshToken: 'ref',
+            accessExpiresAtMs: now + 3_600_000,
+            refreshExpiresAtMs: now + 86_400_000,
+            scopes: ['sync:write'],
+            pairedAtMs: now
+          }
+        ]
+      }
+    ],
+    activeProfileId: 'prof-r899',
+    activeAccountId: accountId,
+    wsStatus: 'connected',
+    syncing: false,
+    scopedData: {
+      [scopeKey]: {
+        ...createEmptyScopedHubData(hubId, accountId),
+        activeConversationId: convId,
+        bots: [dirBot],
+        previews: [
+          {
+            conversationId: convId,
+            kind: 'dm',
+            title: 'Grok',
+            pinned: false,
+            lastVisibleSeq: opts.messages?.length ?? 0,
+            unreadCount: 0,
+            lastActivityAtMs: now,
+            primaryBotRoute: route
+          }
+        ],
+        conversationsById: { [convId]: conv },
+        messagesByConversationId: { [convId]: opts.messages ?? [] },
+        directDmRelayJobsByConversationId: opts.relayJobs ? { [convId]: opts.relayJobs } : {}
+      }
+    }
+  })
+
+  return { hubId, accountId, convId, route, routeKey, scopeKey }
+}
+
+beforeEach(() => {
+  clearLunaChatDraftsForTests()
+})
+
+afterEach(() => {
+  while (roots.length > 0) {
+    const item = roots.pop()!
+    act(() => item.root.unmount())
+    if (item.container.parentNode) item.container.parentNode.removeChild(item.container)
+  }
+  vi.restoreAllMocks()
+})
+
+describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & honest local history notice', () => {
+  it('renders auth_expired recovery copy when Rust Hub reports state=failed + errorCode=PROVIDER_AUTH_EXPIRED', () => {
+    seedHubDmState({
+      relayJobs: [
+        {
+          jobId: 'grj_auth_1',
+          conversationId: 'conv_r899_grok_dm',
+          targetRouteKey: 'hub-r899::grok::acct-owner::grok-desktop-1',
+          targetDisplayName: 'Grok',
+          state: 'failed',
+          jobPurpose: 'direct_dm',
+          errorCode: 'PROVIDER_AUTH_EXPIRED',
+          createdAtMs: Date.now()
+        }
+      ]
+    })
+
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const card = findByTestId(container, 'direct-dm-relay-job-grj_auth_1')
+    expect(card).toBeTruthy()
+    expect(card!.textContent).toContain('平台登录已过期，请在桌面端重新登录')
+    expect(card!.textContent).not.toContain('本轮执行未完成')
+
+    const toast = formatRelayJobToastNotice('Grok', 'failed', 'PROVIDER_AUTH_EXPIRED')
+    expect(toast?.message).toContain('平台登录已过期，请在桌面端重新登录')
+  })
+
+  it('renders actionable Chinese guidance for RELAY_SESSION_NOT_OWNED and GROK_ISOLATED_SESSION_UNAVAILABLE and ignores raw secrets', () => {
+    const { hubId, accountId, convId } = seedHubDmState({
+      relayJobs: [
+        {
+          jobId: 'grj_owned_1',
+          conversationId: 'conv_r899_grok_dm',
+          targetRouteKey: 'hub-r899::grok::acct-owner::grok-desktop-1',
+          targetDisplayName: 'Grok',
+          state: 'failed',
+          jobPurpose: 'direct_dm',
+          errorCode: 'NODE_EXECUTION_FAILED',
+          errorMessage: 'RELAY_SESSION_NOT_OWNED',
+          createdAtMs: Date.now()
+        },
+        {
+          jobId: 'grj_iso_2',
+          conversationId: 'conv_r899_grok_dm',
+          targetRouteKey: 'hub-r899::grok::acct-owner::grok-desktop-1',
+          targetDisplayName: 'Grok',
+          state: 'failed',
+          jobPurpose: 'direct_dm',
+          errorCode: 'NODE_EXECUTION_FAILED',
+          errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE',
+          createdAtMs: Date.now()
+        },
+        {
+          jobId: 'grj_raw_3',
+          conversationId: 'conv_r899_grok_dm',
+          targetRouteKey: 'hub-r899::grok::acct-owner::grok-desktop-1',
+          targetDisplayName: 'Grok',
+          state: 'failed',
+          jobPurpose: 'direct_dm',
+          errorCode: 'NODE_EXECUTION_FAILED',
+          errorMessage: 'Bearer sk-should-never-render /Users/secret/path',
+          createdAtMs: Date.now()
+        }
+      ]
+    })
+
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+
+    const ownedCard = findByTestId(container, 'direct-dm-relay-job-grj_owned_1')
+    expect(ownedCard!.textContent).toContain('本机隔离会话记录已变更')
+    expect(ownedCard!.textContent).not.toContain('本轮执行未完成')
+    expect(ownedCard!.textContent).not.toContain('RELAY_SESSION_NOT_OWNED')
+
+    const isoCard = findByTestId(container, 'direct-dm-relay-job-grj_iso_2')
+    expect(isoCard!.textContent).toContain('未能创建独立的 Grok 隔离会话')
+    expect(isoCard!.textContent).not.toContain('本轮执行未完成')
+    expect(isoCard!.textContent).not.toContain('GROK_ISOLATED_SESSION_UNAVAILABLE')
+
+    const rawCard = findByTestId(container, 'direct-dm-relay-job-grj_raw_3')
+    expect(rawCard!.textContent).toContain('本轮执行未完成')
+    expect(rawCard!.textContent).not.toContain('sk-should-never-render')
+    expect(rawCard!.textContent).not.toContain('/Users/secret/path')
+
+    // Also verify live WS group_relay.job_updated preserves errorMessage and updates UI
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+        conversationId: convId,
+        opaqueCursor: 'cur-ws-err',
+        event: {
+          eventId: 'ev-relay-err-1',
+          conversationId: convId,
+          visibleSeq: 1,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: Date.now(),
+          payload: {
+            jobId: 'grj_ws_live_4',
+            conversationId: convId,
+            targetRouteKey: 'hub-r899::grok::acct-owner::grok-desktop-1',
+            targetDisplayName: 'Grok',
+            state: 'failed',
+            jobPurpose: 'direct_dm',
+            errorCode: 'NODE_EXECUTION_FAILED',
+            errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+          }
+        }
+      })
+    })
+    const liveCard = findByTestId(container, 'direct-dm-relay-job-grj_ws_live_4')
+    expect(liveCard).toBeTruthy()
+    expect(liveCard!.textContent).toContain('未能创建独立的 Grok 隔离会话')
+  })
+
+  it('shows honest local-history notice on Web when desktop-node DM has no synced messages (or only failed attempt), never bare 暂无消息', () => {
+    const { hubId, accountId, convId, route } = seedHubDmState({
+      locality: 'desktop_local_node',
+      messages: []
+    })
+
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const notice = findByTestId(container, 'remote-local-dm-history-notice')
+    expect(notice).toBeTruthy()
+    expect(notice!.textContent).toContain('跨端同步会话')
+    expect(notice!.textContent).toContain('未经授权不自动上传')
+    expect(notice!.textContent).toContain('双向实时同步')
+    expect(container.textContent).not.toContain('暂无消息')
+
+    // When a user message failed and there is still no bot reply, keep honest notice visible
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+        conversationId: convId,
+        opaqueCursor: 'cur-1',
+        event: {
+          eventId: 'ev-msg-user-1',
+          conversationId: convId,
+          visibleSeq: 1,
+          type: 'message.created',
+          actorId: 'u-owner',
+          occurredAtMs: Date.now(),
+          payload: {
+            messageId: 'msg-user-1',
+            text: 'Hello Grok from Web',
+            authorKind: 'human',
+            version: 1
+          }
+        }
+      })
+      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+        conversationId: convId,
+        opaqueCursor: 'cur-2',
+        event: {
+          eventId: 'ev-job-fail-1',
+          conversationId: convId,
+          visibleSeq: 1,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: Date.now(),
+          payload: {
+            jobId: 'grj_fail_only',
+            conversationId: convId,
+            targetRouteKey: `${hubId}::grok::${accountId}::grok-desktop-1`,
+            targetDisplayName: 'Grok',
+            state: 'failed',
+            jobPurpose: 'direct_dm',
+            errorCode: 'PROVIDER_AUTH_EXPIRED'
+          }
+        }
+      })
+    })
+    expect(findByTestId(container, 'remote-local-dm-history-notice')).toBeTruthy()
+
+    // Once a synced bot reply arrives in the canonical DM, timeline shows full continuity and hides empty-history notice
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+        conversationId: convId,
+        opaqueCursor: 'cur-3',
+        event: {
+          eventId: 'ev-msg-bot-1',
+          conversationId: convId,
+          visibleSeq: 2,
+          type: 'message.created',
+          actorId: `${hubId}::grok::${accountId}::grok-desktop-1`,
+          occurredAtMs: Date.now(),
+          payload: {
+            messageId: 'msg-bot-1',
+            text: 'Real synced Grok reply',
+            authorKind: 'bot',
+            authorDisplayName: 'Grok',
+            authorRoute: route,
+            version: 1
+          }
+        }
+      })
+    })
+    expect(findByTestId(container, 'remote-local-dm-history-notice')).toBeUndefined()
+    expect(container.textContent).toContain('Hello Grok from Web')
+    expect(container.textContent).toContain('Real synced Grok reply')
+  })
+
+  it('keeps newly opened canonical DM active when an earlier syncActiveHub returns stale previews without it (no previews[0] hijack)', async () => {
+    const { hubId, accountId, scopeKey } = seedHubDmState({ locality: 'desktop_local_node', messages: [] })
+    const oldConvId = 'conv_older_other_dm'
+    const newConvId = 'conv_newly_opened_grok_dm'
+    const now = Date.now()
+    const newRoute = { hubId, providerId: 'grok' as const, accountId, botId: 'grok-desktop-1' }
+
+    const oldPreview: HubConversationPreview = {
+      conversationId: oldConvId,
+      kind: 'dm',
+      title: 'Old Bot',
+      pinned: false,
+      lastVisibleSeq: 3,
+      unreadCount: 0,
+      lastActivityAtMs: now - 60_000
+    }
+
+    let releasePreviews!: (value: Response) => void
+    const previewsPending = new Promise<Response>((resolve) => {
+      releasePreviews = resolve
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/api/hub/v1/conversations/previews')) {
+          return previewsPending
+        }
+        if (url.includes(`/conversations/${newConvId}/snapshot`)) {
+          return new Response(
+            JSON.stringify({
+              conversation: {
+                tenantId: 't-r899',
+                accountId,
+                conversationId: newConvId,
+                kind: 'dm',
+                title: 'Grok',
+                primaryBotRoute: newRoute,
+                createdBy: 'u-owner',
+                createdAtMs: now,
+                updatedAtMs: now,
+                latestSeq: 1,
+                participants: []
+              },
+              resumeCursor: 'cur-new-1',
+              messages: [
+                {
+                  tenantId: 't-r899',
+                  messageId: 'm-new-1',
+                  conversationId: newConvId,
+                  seq: 1,
+                  authorId: 'u-owner',
+                  authorKind: 'human',
+                  authorDeviceId: 'dev-web-1',
+                  text: 'Persisted synced message',
+                  version: 1,
+                  status: 'active',
+                  createdAtMs: now,
+                  updatedAtMs: now
+                }
+              ],
+              watermark: {
+                conversationId: newConvId,
+                principalId: 'u-owner',
+                lastReadSeq: 1,
+                lastDeliveredSeq: 1,
+                unreadCount: 0,
+                unreadMentionCount: 0,
+                updatedAtMs: now
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        if (url.includes('/api/hub/v1/directory/bots')) {
+          return new Response(JSON.stringify({ bots: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        if (url.includes('/api/hub/v1/nodes/status')) {
+          return new Response(JSON.stringify({ nodes: [] }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        if (url.includes('/api/hub/v1/collaboration/policy')) {
+          return new Response(JSON.stringify({ policy: { mode: 'manual' } }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        }
+        return new Response(
+          JSON.stringify({
+            items: [],
+            data: [],
+            bots: [],
+            nodes: [],
+            contacts: [],
+            delegations: [],
+            connectors: [],
+            runs: [],
+            threads: [],
+            workspaces: [],
+            groups: []
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      })
+    )
+
+    // Start an in-flight syncActiveHub
+    const syncPromise = useHubConnectionStore.getState().syncActiveHub()
+
+    // While syncActiveHub is waiting on stale /conversations, user opens the new canonical DM
+    const openedAt = Date.now() + 5
+    useHubConnectionStore.setState((st) => ({
+      scopedData: {
+        ...st.scopedData,
+        [scopeKey]: {
+          ...st.scopedData[scopeKey]!,
+          activeConversationId: newConvId,
+          previews: [
+            {
+              conversationId: newConvId,
+              kind: 'dm',
+              title: 'Grok',
+              pinned: false,
+              lastVisibleSeq: 0,
+              unreadCount: 0,
+              lastActivityAtMs: openedAt,
+              primaryBotRoute: newRoute
+            }
+          ],
+          conversationsById: {
+            ...st.scopedData[scopeKey]!.conversationsById,
+            [newConvId]: {
+              tenantId: 't-r899',
+              accountId,
+              conversationId: newConvId,
+              kind: 'dm',
+              title: 'Grok',
+              primaryBotRoute: newRoute,
+              createdBy: 'u-owner',
+              createdAtMs: openedAt,
+              updatedAtMs: openedAt,
+              latestSeq: 0,
+              participants: []
+            }
+          }
+        }
+      }
+    }))
+
+    // Release stale previews that only know about oldConvId (not newConvId yet)
+    releasePreviews(
+      new Response(JSON.stringify({ previews: [oldPreview] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await syncPromise
+
+    const after = useHubConnectionStore.getState().scopedData[scopeKey]!
+    expect(after.activeConversationId).toBe(newConvId)
+    expect(after.previews.some((p) => p.conversationId === newConvId)).toBe(true)
+    expect(after.messagesByConversationId[newConvId]?.map((m) => m.text)).toEqual(['Persisted synced message'])
+  })
+})

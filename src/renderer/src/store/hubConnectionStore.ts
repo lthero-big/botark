@@ -2,6 +2,7 @@ import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
@@ -333,20 +334,21 @@ export function resolveRelayCancellationOutcome(
  */
 export function formatRelayJobToastNotice(
   targetDisplayName: string,
-  state: string
+  state: string,
+  errorCode?: string,
+  errorMessage?: string
 ): { readonly kind: 'warning'; readonly message: string } | null {
   const name = targetDisplayName.trim() || 'Bot'
   switch (state) {
     case 'failed':
-      return { kind: 'warning', message: `${name} 本轮回复未完成，请稍后重试` }
     case 'timeout':
-      return { kind: 'warning', message: `${name} 本轮生成已超时，请重试` }
+    case 'auth_expired':
+    case 'node_offline': {
+      const copy = formatDirectDmRelayError({ state, errorCode, errorMessage })
+      return { kind: 'warning', message: `${name} ${copy.toastAction}` }
+    }
     case 'revoked_cancelled':
       return { kind: 'warning', message: `${name} 已因权限变更停止执行` }
-    case 'auth_expired':
-      return { kind: 'warning', message: `${name} 平台登录已过期，请在桌面端重新登录` }
-    case 'node_offline':
-      return { kind: 'warning', message: `${name} 所在本地执行节点已离线` }
     case 'waiting_platform_approval':
       return { kind: 'warning', message: `${name} 需要你在目标平台确认审批` }
     default:
@@ -366,6 +368,7 @@ export interface DirectDmRelayJobView {
   readonly platformApprovalRef?: string
   readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
   readonly errorCode?: string
+  readonly errorMessage?: string
   readonly acceptedAtMs?: number
   readonly expiresAtMs?: number
   readonly createdAtMs: number
@@ -2990,6 +2993,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                 : prevJob?.cancellationOutcome,
             errorCode:
               typeof payload['errorCode'] === 'string' ? payload['errorCode'] : prevJob?.errorCode,
+            errorMessage:
+              typeof payload['errorMessage'] === 'string'
+                ? payload['errorMessage']
+                : prevJob?.errorMessage,
             acceptedAtMs:
               typeof payload['acceptedAtMs'] === 'number'
                 ? payload['acceptedAtMs']
@@ -3018,7 +3025,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       if (!isTransient && get().getActiveScopeKey() === scopeKey &&
           get().getActiveScopedData()?.activeConversationId === targetConvId &&
           typeof state === 'string' && typeof targetDisplayName === 'string') {
-        const notice = formatRelayJobToastNotice(targetDisplayName, state)
+        const notice = formatRelayJobToastNotice(
+          targetDisplayName,
+          state,
+          typeof payload['errorCode'] === 'string' ? payload['errorCode'] : undefined,
+          typeof payload['errorMessage'] === 'string' ? payload['errorMessage'] : undefined
+        )
         if (notice) {
           pushNotice(notice.kind, notice.message)
         }
@@ -6427,6 +6439,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       const accountId = session.accountId
 
       let directorySynced = false
+      const syncStartedAtMs = Date.now()
       const epoch = ++directoryEpoch
       const key = makeHubScopeKey(hubId, accountId)
       // Revocation can start a replacement full sync immediately, before the debounce fires.
@@ -6504,15 +6517,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
         updateScopeData(hubId, accountId, (prev) => {
           const liveConvId = prev.activeConversationId
+          const livePreview = liveConvId
+            ? prev.previews.find((p) => p.conversationId === liveConvId)
+            : undefined
+          const preserveInFlightLiveConv = Boolean(
+            liveConvId &&
+              !previews.some((p) => p.conversationId === liveConvId) &&
+              prev.conversationsById[liveConvId] &&
+              (openingDirectDmInFlightCount > 0 ||
+                (livePreview && livePreview.lastActivityAtMs >= syncStartedAtMs))
+          )
+          const mergedPreviews =
+            preserveInFlightLiveConv && livePreview ? [livePreview, ...previews] : previews
           const resolvedActiveConvId =
             liveConvId &&
-            (previews.some((p) => p.conversationId === liveConvId) ||
+            (mergedPreviews.some((p) => p.conversationId === liveConvId) ||
               Boolean(get().contextWindowsByScope[activeScopeKeyForSync]?.[liveConvId]))
               ? liveConvId
               : nextActiveConvId
           return reprojectScopedDataFromDirectory({
             ...prev,
-            previews,
+            previews: mergedPreviews,
             bots: visible,
             // A failed read keeps the last list for display, but says nothing about deleted groups.
             ...(botGroups ? { botGroups } : {}),
@@ -7242,6 +7267,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             jobPurpose: job.jobPurpose ?? (isDirectDm ? 'direct_dm' : 'group_chat_relay'),
             expiresAtMs: job.expiresAtMs,
             errorCode: job.errorCode,
+            ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
             createdAtMs: Date.now(),
             promptPreview: cleanText.slice(0, 120)
           })

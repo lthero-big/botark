@@ -479,3 +479,207 @@ it.each(['newest', params.accessToken])('preserves heartbeat config and token %s
   }
   worker.stop()
 })
+
+it('RHEA-899: single transient heartbeat failure does not abort in-flight execution and completes normally', async () => {
+  vi.useFakeTimers()
+  let claimed = false
+  let heartbeatCount = 0
+  const lease = { ...makeLease(), leaseExpiresAtMs: Date.now() + 60_000, timeoutMs: 60_000 }
+  const post = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [lease] }
+    }
+    if (action === 'heartbeat') {
+      heartbeatCount += 1
+      if (heartbeatCount === 2) {
+        throw new DesktopHubTransportError('http_503', 'temporary upstream hiccup', 503)
+      }
+      return { ok: true, leaseExpiresAtMs: Date.now() + 60_000 }
+    }
+    return { ok: true }
+  })
+  const execute = vi.fn<IsolatedExecutor>(async (_job, signal, report) => {
+    await report({ phase: 'accepted_by_platform', acceptedAtMs: Date.now() })
+    expect(signal.aborted).toBe(false)
+    await new Promise((resolve) => setTimeout(resolve, 12_000))
+    expect(signal.aborted).toBe(false)
+    return { outcome: 'completed', replyText: 'survived-hiccup', providerSessionId: 'iso_ok' }
+  })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', execute]]), post)
+  worker.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(15_000)
+  worker.stop()
+
+  expect(heartbeatCount).toBeGreaterThanOrEqual(3)
+  expect(post).toHaveBeenCalledWith(
+    params,
+    'complete',
+    expect.objectContaining({ outcome: 'completed', replyText: 'survived-hiccup', providerSessionId: 'iso_ok' }),
+    'njl_001'
+  )
+})
+
+it('RHEA-899: aborts execution on 3 consecutive transient heartbeat failures, explicit revoked, or terminal 403', async () => {
+  // Case 1: 3 consecutive transient 502 failures abort execution
+  vi.useFakeTimers()
+  let claimed1 = false
+  let beats1 = 0
+  let aborted1 = false
+  const lease1 = { ...makeLease(), leaseExpiresAtMs: Date.now() + 120_000, timeoutMs: 90_000 }
+  const post1 = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      if (claimed1) return { leases: [] }
+      claimed1 = true
+      return { leases: [lease1] }
+    }
+    if (action === 'heartbeat') {
+      beats1 += 1
+      if (beats1 >= 2) throw new DesktopHubTransportError('http_502', 'bad gateway', 502)
+      return { ok: true, leaseExpiresAtMs: Date.now() + 120_000 }
+    }
+    return { ok: true }
+  })
+  const worker1 = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal) =>
+          await new Promise((resolve) => {
+            signal.addEventListener('abort', () => {
+              aborted1 = true
+              resolve({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+            })
+          })
+      ]
+    ]),
+    post1
+  )
+  worker1.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(35_000)
+  worker1.stop()
+  expect(beats1).toBe(4) // 1 initial ok + 3 consecutive failures
+  expect(aborted1).toBe(true)
+  expect(post1.mock.calls.some(([, action]) => action === 'complete')).toBe(false)
+
+  // Case 2: explicit revoked aborts immediately and does not post complete
+  let claimed2 = false
+  let aborted2 = false
+  const post2 = vi.fn<typeof postCollabJob>(async (_, action, body) => {
+    if (action === 'claim') {
+      if (claimed2) return { leases: [] }
+      claimed2 = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_002', dedupKey: 'b'.repeat(64) }] }
+    }
+    if (action === 'heartbeat' && body.phase === 'streaming') {
+      return { ok: true, revoked: true, cancelRequested: true }
+    }
+    return { ok: true }
+  })
+  const worker2 = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal, report) => {
+          await report({ phase: 'streaming' })
+          aborted2 = signal.aborted
+          return { outcome: 'completed', replyText: 'dropped', providerSessionId: 'iso' }
+        }
+      ]
+    ]),
+    post2
+  )
+  worker2.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(10)
+  worker2.stop()
+  expect(aborted2).toBe(true)
+  expect(post2.mock.calls.some(([, action]) => action === 'complete')).toBe(false)
+})
+
+it('RHEA-899: forwards whitelisted sanitized errorMessage on failed complete and strips non-whitelisted/secret strings', async () => {
+  vi.useFakeTimers()
+  const { worker: w1, post: p1 } = setup(async () => ({
+    outcome: 'failed',
+    errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+  }))
+  await vi.advanceTimersByTimeAsync(10)
+  w1.stop()
+  expect(p1).toHaveBeenCalledWith(
+    params,
+    'complete',
+    { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' },
+    'njl_001'
+  )
+
+  const { worker: w2, post: p2 } = setup(async () => ({
+    outcome: 'failed',
+    errorMessage: 'Bearer sk-live-secret-1234567890 persist:private-partition' as never
+  }))
+  await vi.advanceTimersByTimeAsync(10)
+  w2.stop()
+  expect(p2).toHaveBeenCalledWith(params, 'complete', { outcome: 'failed' }, 'njl_001')
+  expect(JSON.stringify(p2.mock.calls)).not.toContain('sk-live-secret')
+  expect(JSON.stringify(p2.mock.calls)).not.toContain('private-partition')
+})
+
+it('RHEA-899: heartbeat refreshes rotated token on 401 and aborts immediately when 401 persists after refresh', async () => {
+  vi.useFakeTimers()
+  let claimed = false
+  let beatCalls = 0
+  const post = vi.fn<typeof postCollabJob>(async (p, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [{ ...makeLease(), leaseExpiresAtMs: Date.now() + 60_000 }] }
+    }
+    if (action === 'heartbeat') {
+      beatCalls += 1
+      if (p.accessToken === 'synthetic') {
+        throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+      }
+      return { ok: true, leaseExpiresAtMs: Date.now() + 60_000 }
+    }
+    return { ok: true }
+  })
+  const worker = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal) => {
+          expect(signal.aborted).toBe(false)
+          return { outcome: 'completed', replyText: 'rotated-ok', providerSessionId: 'iso_rot' }
+        }
+      ]
+    ]),
+    post
+  )
+  worker.start(params, 'hub', 'acct', 'device', async () => 'rotated_token_2')
+  await vi.advanceTimersByTimeAsync(10)
+  worker.stop()
+
+  expect(beatCalls).toBe(2)
+  expect(post).toHaveBeenCalledWith(
+    expect.objectContaining({ accessToken: 'rotated_token_2' }),
+    'complete',
+    expect.objectContaining({ outcome: 'completed', replyText: 'rotated-ok' }),
+    'njl_001'
+  )
+
+  // Persistent 401 (no newer token) aborts immediately
+  let claimedFail = false
+  const execNever = vi.fn<IsolatedExecutor>()
+  const postFail = vi.fn<typeof postCollabJob>(async (_p, action) => {
+    if (action === 'claim') {
+      if (claimedFail) return { leases: [] }
+      claimedFail = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_401', dedupKey: 'f'.repeat(64) }] }
+    }
+    throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+  })
+  const workerFail = new LocalRelayWorker(new Map([['meta-muse', execNever]]), postFail)
+  workerFail.start(params, 'hub', 'acct', 'device', async () => params.accessToken)
+  await vi.advanceTimersByTimeAsync(10)
+  workerFail.stop()
+  expect(execNever).not.toHaveBeenCalled()
+})

@@ -1,6 +1,7 @@
 import { isSelection, withSelection } from '@/lib/quotePreview'
 import { revealQuote } from '@/lib/selectionAnchor'
 import type { MessageTextQuoteSelector } from '@shared/hub/quoteSelection'
+import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import { MessageSelectionToolbar, QuoteDraft } from '../chat/unified/MessageSelectionToolbar'
 import { relayReady } from '@/lib/workspaceDirectory'
 import { buildLocalRouteMapping, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
@@ -2321,6 +2322,28 @@ export function LunaChatPane({
   const activeAlert =
     scoped.offlineNodeAlert?.conversationId === activeConvId ? scoped.offlineNodeAlert : null
   const activeRelayJobs = scoped.directDmRelayJobsByConversationId?.[activeConvId] ?? []
+  const primaryRouteKey = primaryRoute ? buildBotRouteKey(primaryRoute) : undefined
+  const isDesktopLocalNodeDm = Boolean(
+    convKind === 'dm' &&
+      primaryRouteKey &&
+      (primaryDirBot?.locality === 'desktop_local_node' ||
+        Boolean(primaryDirBot?.executionNodeId) ||
+        scoped.nodes.some(
+          (n) =>
+            n.directDmBotKeys?.includes(primaryRouteKey) ||
+            n.exposedBotKeys.includes(primaryRouteKey) ||
+            n.catalogBotKeys?.includes(primaryRouteKey)
+        ))
+  )
+  const hasSyncedBotReply = visibleTimeline.some(({ msg }) => isLegacyOrAuthorBotMessage(msg))
+  const hasFailedRelayJob = activeRelayJobs.some((job) =>
+    ['failed', 'timeout', 'node_offline', 'auth_expired'].includes(job.state)
+  )
+  const showRemoteLocalHistoryNotice =
+    isDesktopLocalNodeDm &&
+    legacyLocalMessages.length === 0 &&
+    !searchQuery &&
+    (visibleTimeline.length === 0 || (!hasSyncedBotReply && hasFailedRelayJob))
   const formatCancellationLabel = (outcome?: string): string => {
     switch (outcome) {
       case 'queued_cancelled':
@@ -3177,6 +3200,14 @@ export function LunaChatPane({
               </div>
             </details>
           )}
+          {visibleTimeline.length > 0 && showRemoteLocalHistoryNotice && (
+            <div
+              data-testid="remote-local-dm-history-notice"
+              className="rounded-xl border border-line bg-surface/60 px-3 py-2 text-[12px] leading-relaxed text-ink-secondary"
+            >
+              此为跨端同步会话；桌面端既有本机历史默认仅保留在原设备（未经授权不自动上传）。此后在同步会话内发送的新消息将在桌面与 Web 双向实时同步。
+            </div>
+          )}
           {activeContextWindow?.hasBefore && windowStart === 0 && (
             <div className="flex justify-center pb-1">
               <button
@@ -3214,7 +3245,21 @@ export function LunaChatPane({
             </div>
           ) : visibleTimeline.length === 0 ? (
             <div className="py-12 text-center text-[13px] text-ink-muted">
-              {searchQuery ? '没有匹配的消息' : '暂无消息'}
+              {searchQuery ? (
+                '没有匹配的消息'
+              ) : showRemoteLocalHistoryNotice ? (
+                <div
+                  data-testid="remote-local-dm-history-notice"
+                  className="mx-auto max-w-[520px] rounded-xl border border-line bg-surface/60 px-4 py-3 text-left text-[12.5px] leading-relaxed text-ink-secondary"
+                >
+                  <p className="font-medium text-ink">暂无已同步消息</p>
+                  <p className="mt-1">
+                    此为跨端同步会话；桌面端既有本机历史默认仅保留在原设备（未经授权不自动上传）。此后在同步会话内发送的新消息将在桌面与 Web 双向实时同步。
+                  </p>
+                </div>
+              ) : (
+                '暂无消息'
+              )}
               {activeOrPendingDelegations.length > 0 && (
                 <div className="mt-3 flex justify-center">{renderInlineCollabLine()}</div>
               )}
@@ -3805,6 +3850,7 @@ export function LunaChatPane({
                 const isQueuedOffline = job.state === 'queued_offline'
                 const isCancelled = job.state === 'cancelled' || job.state === 'revoked_cancelled'
                 const isTerminalErr = ['failed', 'timeout', 'node_offline', 'auth_expired'].includes(job.state)
+                const terminalErrCopy = isTerminalErr ? formatDirectDmRelayError(job) : null
                 const remainingMin = job.expiresAtMs
                   ? Math.max(1, Math.ceil((job.expiresAtMs - Date.now()) / 60_000))
                   : 15
@@ -3814,6 +3860,7 @@ export function LunaChatPane({
                     key={job.jobId}
                     data-testid={`direct-dm-relay-job-${job.jobId}`}
                     data-relay-state={job.state}
+                    data-relay-error-code={job.errorCode ?? ''}
                     className="flex flex-wrap items-start justify-between gap-2.5 rounded-2xl border border-line bg-surface px-3.5 py-2.5 text-[12.5px] shadow-soft"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
@@ -3827,12 +3874,8 @@ export function LunaChatPane({
                                 ? '正在通过本地执行节点生成回复'
                                 : isCancelled
                                   ? formatCancellationLabel(job.cancellationOutcome)
-                                  : isTerminalErr
-                                    ? job.state === 'timeout'
-                                      ? '本轮生成已超时'
-                                      : job.state === 'auth_expired'
-                                        ? '平台登录已过期，请在桌面端重新登录'
-                                        : '本轮执行未完成'
+                                  : terminalErrCopy
+                                    ? terminalErrCopy.title
                                     : job.state}
                         </span>
                         {(isQueuedOffline || isTerminalErr || job.state === 'waiting_platform_approval') && (
@@ -3848,8 +3891,8 @@ export function LunaChatPane({
                               ? '离线排队'
                               : job.state === 'waiting_platform_approval'
                                 ? '待审批'
-                                : job.state === 'timeout'
-                                  ? '超时'
+                                : terminalErrCopy
+                                  ? terminalErrCopy.badge
                                   : '异常'}
                           </span>
                         )}
