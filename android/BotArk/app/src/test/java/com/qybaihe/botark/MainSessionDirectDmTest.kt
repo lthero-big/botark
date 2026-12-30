@@ -215,6 +215,16 @@ class MainSessionDirectDmTest {
                         })
                         messageReceiptOverride?.invoke(reqBody)?.forEach { (k, v) -> put(k, v) }
                     }
+                    path.startsWith("conversations/") && path.contains("/events?") -> {
+                        val roomId = path.removePrefix("conversations/").substringBefore("/events?")
+                        put("hubId", profile.hubId)
+                        put("accountId", profile.accountId)
+                        put("conversationId", roomId)
+                        put("requiresSnapshot", false)
+                        put("opaqueCursor", "cur_delta_${paths.size}")
+                        put("hasMore", false)
+                        putJsonArray("events") {}
+                    }
                     path.startsWith("conversations/") && path.endsWith("/snapshot") -> {
                         val roomId = path.removePrefix("conversations/").removeSuffix("/snapshot")
                         put("conversation", buildJsonObject {
@@ -222,6 +232,7 @@ class MainSessionDirectDmTest {
                             put("accountId", profile.accountId)
                             put("kind", "dm")
                             put("hubId", profile.hubId)
+                            put("directDmCanonical", roomId in directConversations.values)
                         })
                         put("resumeCursor", "cur_1")
                         putJsonArray("messages") {}
