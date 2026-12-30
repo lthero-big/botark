@@ -82,6 +82,23 @@ internal class DirectDmUnsupported(val route: BotRoute, val officialWebUrl: Stri
     IOException(tr("该本地 Bot 仅支持目录同步与本机/官网桥接，不支持远程直接私聊。"))
 internal class MainSessionAuthRequired(val route: BotRoute) :
     IOException(tr("需在 Mac 端开启主会话直聊授权"))
+
+/**
+ * Returns true only for transient transport/offline IO failures, strictly excluding security,
+ * auth, revocation, protocol, and server-rejection IOException subclasses (`RHEA-948` R4).
+ */
+internal fun isTransientNetworkIoError(e: Throwable): Boolean =
+    e is IOException &&
+        e !is Revoked &&
+        e !is MustChangePassword &&
+        e !is Unauthorized &&
+        e !is HubRejected &&
+        e !is ClockSkew &&
+        e !is InvalidPairing &&
+        e !is DirectDmUnsupported &&
+        e !is MainSessionAuthRequired &&
+        e !is NodeOffline &&
+        e !is javax.net.ssl.SSLException
 internal enum class ConfigConflictTarget { BOT_RENAME, BOT_GROUP_MOVE, GROUP_RENAME }
 internal class HubConfigConflictException(
     val target: ConfigConflictTarget,
@@ -656,14 +673,27 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         return offlinePromptsByRoom[room]
     }
 
-    private val rejectedDraftsByRoom = mutableMapOf<String, String>()
+    private val rejectedDraftsByRoom = mutableMapOf<String, MutableList<String>>()
+
+    private fun recordRejectedDraftLocked(room: String, text: String) {
+        if (text.isBlank()) return
+        rejectedDraftsByRoom.getOrPut(room) { mutableListOf() }.add(text)
+    }
 
     @Synchronized fun clearOfflineQueuePrompt(room: String) {
         offlinePromptsByRoom.remove(room)
     }
 
-    /** Returns and clears the last isolated-403 message text for [room] so the composer can restore it (`RHEA-947` N6). */
-    @Synchronized fun consumeRejectedDraft(room: String): String? = rejectedDraftsByRoom.remove(room)
+    /**
+     * Returns and clears all isolated rejected message texts for [room] (merged in order, capped at 16000 chars)
+     * so the composer can restore them (`RHEA-947` N6 / `RHEA-948` R3).
+     */
+    @Synchronized fun consumeRejectedDraft(room: String): String? {
+        val drafts = rejectedDraftsByRoom.remove(room) ?: return null
+        if (drafts.isEmpty()) return null
+        val merged = drafts.joinToString("\n\n")
+        return if (merged.length <= 16000) merged else merged.take(16000)
+    }
 
     @Synchronized internal fun handleStreamSignal(room: String?, signal: StreamSignal) {
         when (signal) {
@@ -1191,7 +1221,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                         throw MainSessionAuthRequired(primaryDmRoute)
                     }
                     if (queuedAuthVersion != null &&
-                        primaryBot.mainSessionAuthVersion != null &&
                         primaryBot.mainSessionAuthVersion != queuedAuthVersion
                     ) {
                         throw HubRejected(
@@ -1226,7 +1255,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                         throw MainSessionAuthRequired(mentionedRoute)
                     }
                     if (queuedAuthVersion != null &&
-                        mentionedBot.mainSessionAuthVersion != null &&
                         mentionedBot.mainSessionAuthVersion != queuedAuthVersion
                     ) {
                         throw HubRejected(
@@ -1307,7 +1335,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                     if (primaryBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
                         dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
                     } else if (msg.mainSessionAuthVersion != null &&
-                        primaryBot.mainSessionAuthVersion != null &&
                         primaryBot.mainSessionAuthVersion != msg.mainSessionAuthVersion
                     ) {
                         dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
@@ -1327,7 +1354,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                             break
                         }
                         if (msg.mainSessionAuthVersion != null &&
-                            b.mainSessionAuthVersion != null &&
                             b.mainSessionAuthVersion != msg.mainSessionAuthVersion
                         ) {
                             dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
@@ -1361,8 +1387,13 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
     }
 
-    private fun singleMessage403RejectionNoticeZh(errorCode: String?): String? =
-        when (errorCode?.trim()?.uppercase()) {
+    private fun singleMessageRejectionNoticeZh(status: Int, errorCode: String?): String? {
+        val code = errorCode?.trim()?.uppercase()
+        if (code == "SECRET_REJECTED" && status in setOf(403, 422)) {
+            return "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。"
+        }
+        if (status != 403) return null
+        return when (code) {
             "MAIN_SESSION_NOT_AUTHORIZED", "MAIN_SESSION_AUTH_REQUIRED" ->
                 "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
             "MAIN_SESSION_AUTOMATION_FORBIDDEN" ->
@@ -1375,8 +1406,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 "该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。"
             "MAIN_SESSION_AUTH_VERSION_CHANGED" ->
                 "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。"
-            "SECRET_REJECTED" ->
-                "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。"
             "DIRECT_DM_AUTOMATION_FORBIDDEN", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE", "TARGET_NO_ISOLATED_SESSION" ->
                 "该本地 Bot 仅支持目录同步与本机/官网桥接，暂不支持手机远程直聊。"
             "COLLAB_PERMISSION_REVOKED" ->
@@ -1385,6 +1414,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
             else -> null
         }
+    }
 
     @Synchronized fun enqueue(room: String, text: String, mentions: List<BotRoute> = emptyList(),
         reply: String? = null, files: List<Upload> = emptyList(),
@@ -2323,6 +2353,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         for (dmRoomId in dmRoomIds) {
             offlinePromptsByRoom.remove(dmRoomId)
+            rejectedDraftsByRoom.remove(dmRoomId)
             relayJobsByRoom[dmRoomId]?.let { roomJobs ->
                 for ((jobId, snap) in roomJobs.toMap()) {
                     if (snap.isActive && (snap.targetRouteKey == null || snap.targetRouteKey == route.wireKey)) {
@@ -2367,6 +2398,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     @Synchronized fun refreshBots() {
         refreshPreviews()
         if (state.blocked) return
+        refreshBotsAfterPreviewsLocked()
+    }
+
+    private fun refreshBotsAfterPreviewsLocked() {
         val bots = optional { call("directory/bots/availability", token()) } ?: call("directory/bots", token())
         // Read after the Bots, so that a group created in between is known here.
         val groups = optional { call("bot-groups", token()) }
@@ -2391,7 +2426,10 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 }
             }
         }
-        blockedDmRooms.forEach { offlinePromptsByRoom.remove(it) }
+        blockedDmRooms.forEach {
+            offlinePromptsByRoom.remove(it)
+            rejectedDraftsByRoom.remove(it)
+        }
         val (prunedQueue, pruneReason) = pruneUnauthorizedMainSessionQueueLocked(
             queue = state.queue,
             revokedRoutes = emptySet(),
@@ -2519,11 +2557,41 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         ensurePasswordReady()
         val ids = refreshPreviews()
         if (state.blocked) return
+        // R2 (`RHEA-948`): When any queued message carries a `mainSessionAuthVersion`, force-refresh
+        // `botList` before transmitting so an offline revoke -> re-authorize cycle (e.g. v2 -> v4) can
+        // never replay stale-grant messages; if the refresh fails, fail-closed for versioned messages
+        // (keep them queued without sending) while allowing unrelated chats to sync normally.
+        var freshAuthVersionVerified = true
+        if (state.queue.any { it.mainSessionAuthVersion != null && it.room in ids }) {
+            freshAuthVersionVerified = try {
+                refreshBotsAfterPreviewsLocked()
+                true
+            } catch (e: Revoked) {
+                throw e
+            } catch (e: MustChangePassword) {
+                throw e
+            } catch (e: Unauthorized) {
+                throw e
+            } catch (e: javax.net.ssl.SSLException) {
+                throw e
+            } catch (e: ClockSkew) {
+                throw e
+            } catch (_: HubRejected) {
+                false
+            } catch (_: IOException) {
+                false
+            }
+        }
+        if (state.blocked) return
         for (msg in state.queue) {
             // A room may disappear while offline. Never block unrelated cloud sends.
             if (msg.room !in ids) {
                 save(state.copy(queue = state.queue.filterNot { it.room == msg.room }, appliedRevision = null))
                 nodeNotice = "会话已不可用，已移除该会话的待发消息并暂停协作。"
+                continue
+            }
+            if (msg.mainSessionAuthVersion != null && !freshAuthVersionVerified) {
+                nodeNotice = "正在核验 Bot 授权状态，暂未发送待发消息。"
                 continue
             }
             check(msg.room.matches(Regex("[A-Za-z0-9_:-]+")))
@@ -2532,7 +2600,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             } catch (e: MainSessionAuthRequired) {
                 if (state.botList != null) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    rejectedDraftsByRoom[msg.room] = msg.text
+                    recordRejectedDraftLocked(msg.room, msg.text)
                     nodeNotice = "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
                 } else {
                     nodeNotice = "正在核验 Bot 授权状态，暂未发送待发消息。"
@@ -2541,9 +2609,9 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             } catch (e: HubRejected) {
                 if (state.botList != null) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    rejectedDraftsByRoom[msg.room] = msg.text
+                    recordRejectedDraftLocked(msg.room, msg.text)
                 }
-                nodeNotice = singleMessage403RejectionNoticeZh(e.errorCode)
+                nodeNotice = singleMessageRejectionNoticeZh(e.status, e.errorCode)
                     ?: "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
                 continue
             }
@@ -2552,30 +2620,33 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             if (unconfirmedRoute != null) {
                 val confirmedResult = try {
                     openDirectDm(unconfirmedRoute)
+                } catch (e: DirectDmUnsupported) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    recordRejectedDraftLocked(msg.room, msg.text)
+                    nodeNotice = "该本地 Bot 仅支持目录同步与本机/官网桥接，暂不支持手机远程直聊。"
+                    continue
                 } catch (e: MainSessionAuthRequired) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    rejectedDraftsByRoom[msg.room] = msg.text
+                    recordRejectedDraftLocked(msg.room, msg.text)
                     nodeNotice = "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
                     continue
                 } catch (e: HubRejected) {
                     if (e.status in setOf(404, 405, 501)) {
                         null
-                    } else if (e.status == 403) {
-                        val isolatedNotice = singleMessage403RejectionNoticeZh(e.errorCode)
+                    } else {
+                        val isolatedNotice = singleMessageRejectionNoticeZh(e.status, e.errorCode)
                         if (isolatedNotice != null) {
                             save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                            rejectedDraftsByRoom[msg.room] = msg.text
+                            recordRejectedDraftLocked(msg.room, msg.text)
                             nodeNotice = isolatedNotice
                             continue
                         }
-                        throw e
-                    } else {
                         throw e
                     }
                 }
                 if (confirmedResult != null && confirmedResult.conversationId != msg.room) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    rejectedDraftsByRoom[msg.room] = msg.text
+                    recordRejectedDraftLocked(msg.room, msg.text)
                     nodeNotice = "主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。"
                     continue
                 }
@@ -2610,18 +2681,16 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 )
                 if (invalidSelection) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    rejectedDraftsByRoom[msg.room] = msg.text
+                    recordRejectedDraftLocked(msg.room, msg.text)
                     nodeNotice = "引用的原文选区已变更或不可用，待发消息已取消发送，请重新引用后再试。"
                     continue
                 }
-                if (e.status == 403) {
-                    val isolatedNotice = singleMessage403RejectionNoticeZh(e.errorCode)
-                    if (isolatedNotice != null) {
-                        save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                        rejectedDraftsByRoom[msg.room] = msg.text
-                        nodeNotice = isolatedNotice
-                        continue
-                    }
+                val isolatedNotice = singleMessageRejectionNoticeZh(e.status, e.errorCode)
+                if (isolatedNotice != null) {
+                    save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
+                    recordRejectedDraftLocked(msg.room, msg.text)
+                    nodeNotice = isolatedNotice
+                    continue
                 }
                 throw e
             }

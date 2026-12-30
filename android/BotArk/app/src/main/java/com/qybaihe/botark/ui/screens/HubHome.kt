@@ -412,12 +412,15 @@ internal fun HubHomeList(
     LaunchedEffect(activePlatform, platform) {
         if (platform != null && activePlatform == null) platform = null
     }
+    val canWriteHub = hub.hub?.grant?.syncWrite != false
+    val hubOffline = hub.stale
     val askingBot = askingKey?.let { key ->
         all.firstOrNull {
             it.key == key &&
                 it.local != null &&
                 it.hub?.directDmStatus() != DirectDmStatus.MANUAL_BRIDGE &&
-                (it.chat != null || it.hub?.canOpenDirectDm() == true)
+                it.hub?.directDmStatus() != DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED &&
+                (it.preferredHubRoomId != null || (canWriteHub && !hubOffline && it.hub?.canOpenDirectDm() == true))
         }
     }
     LaunchedEffect(askingKey, askingBot) {
@@ -478,7 +481,13 @@ internal fun HubHomeList(
                 mainSessionAuthBot = row
             } catch (e: Exception) {
                 if (e is Revoked || e is MustChangePassword) onHubInvalidated()
-                onDirectDmNotice(describeHubFailure(e))
+                val fallbackRoom = row.preferredHubRoomId
+                if (isTransientNetworkIoError(e) && fallbackRoom != null) {
+                    onDirectDmNotice(tr("当前离线，已以只读方式打开已有会话。"))
+                    onOpenHubRoom(fallbackRoom)
+                } else {
+                    onDirectDmNotice(describeHubFailure(e))
+                }
             } finally {
                 if (openingKey == row.key) openingKey = null
             }
@@ -487,9 +496,15 @@ internal fun HubHomeList(
     fun List<HomeBot>.shown() = filter { activePlatform == null || it.platform == activePlatform }
     val open: (HomeBot) -> Unit = { bot ->
         if (openingKey == null) {
-            when (bot.target(canSend = bot.local?.let(state::canSend) == true)) {
+            when (
+                bot.target(
+                    canSend = bot.local?.let(state::canSend) == true,
+                    canWriteHub = canWriteHub,
+                    hubOffline = hubOffline
+                )
+            ) {
                 HomeTarget.LOCAL -> onOpenBot(bot.local!!.id)
-                HomeTarget.HUB -> onOpenHubRoom(bot.chat!!.room)
+                HomeTarget.HUB -> onOpenHubRoom(bot.preferredHubRoomId!!)
                 HomeTarget.OPEN_DM -> launchDirectDm(bot)
                 HomeTarget.MAIN_SESSION_AUTH_REQUIRED -> mainSessionAuthBot = bot
                 HomeTarget.MANUAL_BRIDGE -> manualBridgeBot = bot.hub
@@ -513,9 +528,14 @@ internal fun HubHomeList(
             confirmButton = {
                 TextButton(onClick = {
                     askingKey = null
-                    val existing = bot.chat
-                    if (existing != null && !bot.needsCanonicalDirectDmUpgrade()) onOpenHubRoom(existing.room)
-                    else launchDirectDm(bot)
+                    val existingRoom = bot.preferredHubRoomId
+                    if (existingRoom != null &&
+                        !bot.needsCanonicalDirectDmUpgrade(canWriteHub = canWriteHub, hubOffline = hubOffline)
+                    ) {
+                        onOpenHubRoom(existingRoom)
+                    } else {
+                        launchDirectDm(bot)
+                    }
                 }) { Text(tr("打开服务器对话")) }
             },
             dismissButton = {

@@ -554,6 +554,7 @@ object UiText {
         "正在核验 Bot 授权状态，暂未发送待发消息。" to "Bot の認可状態を確認中のため、送信待ちメッセージはまだ送信していません。",
         "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "この Bot のメインセッション直接チャット認可バージョンが変更されたため、旧認可中の未送信メッセージをキューから削除しました。",
         "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "メッセージに鍵や機密情報と思われる内容が含まれていたためサーバーに拒否されました（他の会話には影響しません）。",
+        "当前离线，已以只读方式打开已有会话。" to "現在オフラインのため、既存の会話を読み取り専用で開きました。",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -1160,6 +1161,7 @@ object UiText {
         "正在核验 Bot 授权状态，暂未发送待发消息。" to "Bot 권한 상태를 확인 중이어서 대기 메시지를 아직 전송하지 않았습니다.",
         "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "이 Bot의 메인 세션 직접 채팅 권한 버전이 변경되어 이전 권한으로 대기 중이던 미전송 메시지를 정리했습니다.",
         "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "메시지에 키 또는 민감한 자격 증명으로 보이는 내용이 포함되어 서버에서 거부되었습니다(다른 대화에는 영향 없음).",
+        "当前离线，已以只读方式打开已有会话。" to "현재 오프라인 상태여서 기존 대화를 읽기 전용으로 열었습니다.",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1763,6 +1765,7 @@ object UiText {
         "正在核验 Bot 授权状态，暂未发送待发消息。" to "Verifying bot authorization status; queued message was not sent yet.",
         "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "Main-session direct chat authorization version changed; cleared unsent messages queued under the previous grant.",
         "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "Message appears to contain a secret or credential and was rejected by the server; other chats are unaffected.",
+        "当前离线，已以只读方式打开已有会话。" to "Offline right now; opened the existing chat in read-only view.",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
