@@ -348,6 +348,19 @@ internal enum class DirectDmStatus {
     }
 }
 
+/** Extracts routes explicitly marked `enabled == false` in a Hub directory payload (`RHEA-955` N2). */
+internal fun readDisabledBotRoutes(profile: HubProfile, bots: JsonObject): Set<BotRoute> {
+    val items = bots.getValue("bots").jsonArray
+    require(items.size <= 2000)
+    return items.mapNotNullTo(mutableSetOf()) { entry ->
+        val row = entry.jsonObject
+        val item = row["bot"] as? JsonObject ?: row
+        val route = item.getValue("route").jsonObject.botRoute()
+        require(route.hub == profile.hubId)
+        if ((item["enabled"] as? JsonPrimitive)?.booleanOrNull == false) route else null
+    }
+}
+
 /** Accepts both `{routeKey, bot, availability}` entries and the older flat list. */
 internal fun readBotList(
     profile: HubProfile, bots: JsonObject, groups: JsonObject?, previews: JsonArray, now: Long
