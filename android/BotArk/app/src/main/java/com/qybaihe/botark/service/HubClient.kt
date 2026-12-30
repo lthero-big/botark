@@ -138,6 +138,13 @@ internal data class BotPinResult(
     val noOp: Boolean = false
 )
 
+internal data class RejectedDraftBatch(
+    val text: String,
+    val remainingCount: Int
+) {
+    val hasMore: Boolean get() = remainingCount > 0
+}
+
 internal data class RelayJobSnapshot(
     val jobId: String,
     val conversationId: String,
@@ -691,10 +698,11 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     /**
      * Returns as many whole isolated rejected drafts for [room] as fit within [MAX_REJECTED_DRAFT_CHARS]
-     * (joined by `\n\n`), keeping any remaining whole entries for the next restore with an explicit
-     * notice instead of silently truncating mid-message (`RHEA-950` F4).
+     * (joined by `\n\n`) together with the count of remaining batches (`RHEA-950` F4 / `RHEA-954` P2-2).
+     * Never overwrites [nodeNotice], so callers/UI can preserve the original rejection reason and
+     * clear the partial-draft hint once the final batch (`hasMore == false`) is consumed.
      */
-    @Synchronized fun consumeRejectedDraft(room: String): String? {
+    @Synchronized fun consumeRejectedDraftBatch(room: String): RejectedDraftBatch? {
         val drafts = rejectedDraftsByRoom[room] ?: return null
         if (drafts.isEmpty()) {
             rejectedDraftsByRoom.remove(room)
@@ -704,8 +712,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         if (first.length > MAX_REJECTED_DRAFT_CHARS) {
             val head = first.take(MAX_REJECTED_DRAFT_CHARS)
             drafts[0] = first.substring(MAX_REJECTED_DRAFT_CHARS)
-            nodeNotice = PARTIAL_REJECTED_DRAFT_NOTICE
-            return head
+            return RejectedDraftBatch(text = head, remainingCount = drafts.size)
         }
         var taken = 1
         var totalLen = first.length
@@ -717,13 +724,15 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         }
         val merged = drafts.subList(0, taken).joinToString("\n\n")
         repeat(taken) { drafts.removeAt(0) }
+        val remaining = drafts.size
         if (drafts.isEmpty()) {
             rejectedDraftsByRoom.remove(room)
-        } else {
-            nodeNotice = PARTIAL_REJECTED_DRAFT_NOTICE
         }
-        return merged
+        return RejectedDraftBatch(text = merged, remainingCount = remaining)
     }
+
+    @Synchronized fun consumeRejectedDraft(room: String): String? =
+        consumeRejectedDraftBatch(room)?.text
 
     @Synchronized fun pendingRejectedDraftCount(room: String): Int =
         rejectedDraftsByRoom[room]?.size ?: 0
@@ -1503,6 +1512,25 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。"
         QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT ->
             "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
+    }
+
+    private fun isRevokedOrUnauthorizedRejection(errorCode: String?): Boolean =
+        errorCode?.trim()?.uppercase() in setOf(
+            "MAIN_SESSION_NOT_AUTHORIZED",
+            "MAIN_SESSION_AUTH_REQUIRED",
+            "MAIN_SESSION_AUTH_REVOKED",
+            "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN",
+            "MAIN_SESSION_AGENT_MISMATCH",
+            "COLLAB_PERMISSION_REVOKED",
+            "ISOLATED_ACCOUNT_DENIED"
+        )
+
+    private fun handleIsolatedDraftLocked(room: String, text: String, errorCode: String?) {
+        if (isRevokedOrUnauthorizedRejection(errorCode)) {
+            rejectedDraftsByRoom.remove(room)
+        } else {
+            recordRejectedDraftLocked(room, text)
+        }
     }
 
     private fun singleMessageRejectionNoticeZh(status: Int, errorCode: String?): String? {
@@ -2731,7 +2759,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             } catch (e: MainSessionAuthRequired) {
                 if (state.botList != null) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    recordRejectedDraftLocked(msg.room, msg.text)
+                    rejectedDraftsByRoom.remove(msg.room)
                     nodeNotice = "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
                 } else {
                     nodeNotice = "正在核验 Bot 授权状态，暂未发送待发消息。"
@@ -2740,7 +2768,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             } catch (e: HubRejected) {
                 if (state.botList != null) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    recordRejectedDraftLocked(msg.room, msg.text)
+                    handleIsolatedDraftLocked(msg.room, msg.text, e.errorCode)
                 }
                 nodeNotice = singleMessageRejectionNoticeZh(e.status, e.errorCode)
                     ?: "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
@@ -2758,7 +2786,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                     continue
                 } catch (e: MainSessionAuthRequired) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    recordRejectedDraftLocked(msg.room, msg.text)
+                    rejectedDraftsByRoom.remove(msg.room)
                     nodeNotice = "该 Bot 尚未开启主会话跨端直聊授权，需在 Mac 端逐 Bot 开启。"
                     continue
                 } catch (e: HubRejected) {
@@ -2768,7 +2796,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                         val isolatedNotice = singleMessageRejectionNoticeZh(e.status, e.errorCode)
                         if (isolatedNotice != null) {
                             save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                            recordRejectedDraftLocked(msg.room, msg.text)
+                            handleIsolatedDraftLocked(msg.room, msg.text, e.errorCode)
                             nodeNotice = isolatedNotice
                             continue
                         }
@@ -2819,7 +2847,7 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 val isolatedNotice = singleMessageRejectionNoticeZh(e.status, e.errorCode)
                 if (isolatedNotice != null) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))
-                    recordRejectedDraftLocked(msg.room, msg.text)
+                    handleIsolatedDraftLocked(msg.room, msg.text, e.errorCode)
                     nodeNotice = isolatedNotice
                     continue
                 }

@@ -3,6 +3,7 @@ package com.qybaihe.botark
 import com.qybaihe.botark.service.*
 import com.qybaihe.botark.ui.screens.HubHomeState
 import com.qybaihe.botark.ui.screens.StreamSyncAction
+import com.qybaihe.botark.ui.screens.composePostSyncNoticeWithDraftBatch
 import com.qybaihe.botark.ui.screens.consumeStreamSyncAction
 import com.qybaihe.botark.ui.screens.describeBotCapabilityStatus
 import com.qybaihe.botark.ui.screens.describeHubFailure
@@ -14,7 +15,10 @@ import com.qybaihe.botark.ui.screens.isMainSessionDmComposerBlocked
 import com.qybaihe.botark.ui.screens.isRoomComposerInputEnabled
 import com.qybaihe.botark.ui.screens.mainSessionAuthDialogTitle
 import com.qybaihe.botark.ui.screens.offlineFallbackOpenNotice
+import com.qybaihe.botark.ui.screens.restoreRejectedDraftIfAllowed
 import com.qybaihe.botark.ui.screens.restoreRejectedDraftTextIfEmpty
+import com.qybaihe.botark.ui.screens.shouldAutoRestoreRejectedDraft
+import com.qybaihe.botark.ui.screens.updateNoticeAfterDraftRestore
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
@@ -50,6 +54,7 @@ class MainSessionDirectDmTest {
     private var messageSendOverride: ((String, JsonObject) -> JsonObject?)? = null
     private var botsReadOverride: ((String) -> JsonObject?)? = null
     private var directDmOverride: ((JsonObject) -> JsonObject?)? = null
+    private var sessionsRefreshOverride: (() -> JsonObject?)? = null
     private var availabilityMissing = false
     private val sentMessages = mutableListOf<Pair<String, String>>()
     private var patchOverride: ((String, JsonObject) -> JsonObject)? = null
@@ -82,6 +87,10 @@ class MainSessionDirectDmTest {
                     }
                     path == "auth/logout" -> Unit
                     path == "sessions/refresh" -> {
+                        sessionsRefreshOverride?.invoke()?.let { custom ->
+                            custom.forEach { (k, v) -> put(k, v) }
+                            return@buildJsonObject
+                        }
                         put("hubId", profile.hubId)
                         put("accountId", profile.accountId)
                         put("accessToken", "tok-${profile.accountId}-refreshed")
@@ -1063,7 +1072,15 @@ class MainSessionDirectDmTest {
         assertEquals(listOf("dm_cloud" to "cloud passes"), sentMessages)
         assertTrue(preSeeded.state.queue.isEmpty())
 
-        // 3. Server 403 MAIN_SESSION_AUTH_REVOKED on dm_canonical isolates ONLY that message, preserves draft, and sends dm_cloud.
+        // 3. Server 403 MAIN_SESSION_AUTH_REVOKED on dm_canonical isolates ONLY that message, clears any
+        //    rejected draft (revoke contract: never retain drafts on revoke, `RHEA-954` P2-1), and sends dm_cloud.
+        c.enqueue("dm_canonical", "earlier secret draft before revoke")
+        messageSendOverride = { roomId, _ ->
+            if (roomId == "dm_canonical") throw HubRejected(422, "SECRET_REJECTED", "secret") else null
+        }
+        c.sync("dm_canonical")
+        assertEquals(1, c.pendingRejectedDraftCount("dm_canonical"))
+
         c.enqueue("dm_canonical", "hit 403 on server")
         c.enqueue("dm_cloud", "cloud still delivers")
         sentMessages.clear()
@@ -1078,8 +1095,8 @@ class MainSessionDirectDmTest {
         assertEquals(listOf("dm_cloud" to "cloud still delivers"), sentMessages)
         assertTrue("403 message must be removed so it cannot poison outbox", c.state.queue.isEmpty())
         assertEquals("该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。", c.nodeNotice)
-        assertEquals("hit 403 on server", c.consumeRejectedDraft("dm_canonical"))
-        assertNull(c.consumeRejectedDraft("dm_canonical"))
+        assertNull("Revoke rejection must clear and never retain rejected drafts", c.consumeRejectedDraft("dm_canonical"))
+        assertEquals(0, c.pendingRejectedDraftCount("dm_canonical"))
         assertFalse(c.nodeNotice!!.contains("::"))
     }
 
@@ -1761,7 +1778,8 @@ class MainSessionDirectDmTest {
         assertEquals("first isolated text\n\nsecond isolated text", restored)
         assertNull(c.consumeRejectedDraft(grokDm.conversationId))
 
-        // 3. F4: Multi-draft merge >16000 chars keeps whole entries with an explicit notice (zero mid-message loss).
+        // 3. F4 + P2-2: Multi-draft merge >16000 chars keeps whole entries via structured batch without
+        //    clobbering original `nodeNotice` (zero mid-message loss).
         val longA = "a".repeat(10000)
         val longB = "b".repeat(10000)
         c.enqueue(grokDm.conversationId, longA)
@@ -1769,14 +1787,19 @@ class MainSessionDirectDmTest {
         messageSendOverride = { _, _ -> throw HubRejected(403, "SECRET_REJECTED", "secret") }
         c.sync(grokDm.conversationId)
         messageSendOverride = null
-        val firstBatch = c.consumeRejectedDraft(grokDm.conversationId)!!
-        assertEquals(longA, firstBatch)
+        val originalSecretNotice = c.nodeNotice
+        val firstBatch = c.consumeRejectedDraftBatch(grokDm.conversationId)!!
+        assertEquals(longA, firstBatch.text)
+        assertTrue(firstBatch.hasMore)
+        assertEquals(1, firstBatch.remainingCount)
         assertEquals(1, c.pendingRejectedDraftCount(grokDm.conversationId))
-        assertEquals(PARTIAL_REJECTED_DRAFT_NOTICE, c.nodeNotice)
-        val secondBatch = c.consumeRejectedDraft(grokDm.conversationId)!!
-        assertEquals(longB, secondBatch)
+        assertEquals(originalSecretNotice, c.nodeNotice)
+        val secondBatch = c.consumeRejectedDraftBatch(grokDm.conversationId)!!
+        assertEquals(longB, secondBatch.text)
+        assertFalse(secondBatch.hasMore)
+        assertEquals(0, secondBatch.remainingCount)
         assertEquals(0, c.pendingRejectedDraftCount(grokDm.conversationId))
-        assertNull(c.consumeRejectedDraft(grokDm.conversationId))
+        assertNull(c.consumeRejectedDraftBatch(grokDm.conversationId))
 
         // 4. Android main-session revoke clears rejectedDraftsByRoom for that Bot's DM rooms ONLY,
         //    leaving unrelated cloud room's rejected draft intact.
@@ -2245,30 +2268,50 @@ class MainSessionDirectDmTest {
         messageSendOverride = null
 
         assertEquals(3, cDraft.pendingRejectedDraftCount(dm.conversationId))
-        val batch1 = cDraft.consumeRejectedDraft(dm.conversationId)
-        assertEquals("$d1\n\n$d2", batch1)
+        val originalReason = cDraft.nodeNotice!!
+        val batch1 = cDraft.consumeRejectedDraftBatch(dm.conversationId)!!
+        assertEquals("$d1\n\n$d2", batch1.text)
+        assertTrue(batch1.hasMore)
+        assertEquals(1, batch1.remainingCount)
         assertEquals(1, cDraft.pendingRejectedDraftCount(dm.conversationId))
-        assertEquals(PARTIAL_REJECTED_DRAFT_NOTICE, cDraft.nodeNotice)
+        // P2-2: consumeRejectedDraftBatch never overwrites the original rejection reason on HubClient.
+        assertEquals(originalReason, cDraft.nodeNotice)
         assertTrue(UiText.tr(PARTIAL_REJECTED_DRAFT_NOTICE, AppLanguage.EN) != PARTIAL_REJECTED_DRAFT_NOTICE)
         assertTrue(UiText.tr(PARTIAL_REJECTED_DRAFT_NOTICE, AppLanguage.JA) != PARTIAL_REJECTED_DRAFT_NOTICE)
         assertTrue(UiText.tr(PARTIAL_REJECTED_DRAFT_NOTICE, AppLanguage.KO) != PARTIAL_REJECTED_DRAFT_NOTICE)
+        // P2-2 UI notice helpers preserve original rejection reason when appending partial notice,
+        // and clear the partial notice once the final batch (`hasMore == false`) is consumed.
+        val combinedNotice = composePostSyncNoticeWithDraftBatch(tr(originalReason), batch1)
+        assertTrue(combinedNotice.contains(tr(originalReason)))
+        assertTrue(combinedNotice.contains(tr(PARTIAL_REJECTED_DRAFT_NOTICE)))
 
-        val batch2 = cDraft.consumeRejectedDraft(dm.conversationId)
-        assertEquals(d3, batch2)
+        val batch2 = cDraft.consumeRejectedDraftBatch(dm.conversationId)!!
+        assertEquals(d3, batch2.text)
+        assertFalse(batch2.hasMore)
+        assertEquals(0, batch2.remainingCount)
         assertEquals(0, cDraft.pendingRejectedDraftCount(dm.conversationId))
-        assertNull(cDraft.consumeRejectedDraft(dm.conversationId))
+        assertNull(cDraft.consumeRejectedDraftBatch(dm.conversationId))
+
+        val clearedFromCombined = updateNoticeAfterDraftRestore(combinedNotice, hasMore = false)
+        assertEquals(tr(originalReason), clearedFromCombined)
+        assertFalse(clearedFromCombined.contains(tr(PARTIAL_REJECTED_DRAFT_NOTICE)))
+        assertEquals("", updateNoticeAfterDraftRestore(tr(PARTIAL_REJECTED_DRAFT_NOTICE), hasMore = false))
+        assertEquals(
+            combinedNotice,
+            updateNoticeAfterDraftRestore(tr(originalReason), hasMore = true)
+        )
 
         // 2. R2 refreshBots() fatal exception propagation: ALL 5 fatal security exceptions
-        //    (Unauthorized, MustChangePassword, SSLException, ClockSkew, Revoked) propagate un-swallowed
-        //    with ZERO upstream message sends.
-        val fatalCases: List<Pair<Class<out Throwable>, () -> Throwable>> = listOf(
-            Unauthorized::class.java to { Unauthorized("SESSION_EXPIRED", "token rejected") },
-            MustChangePassword::class.java to { MustChangePassword() },
-            SSLException::class.java to { SSLException("certificate pin mismatch") },
-            ClockSkew::class.java to { ClockSkew() },
-            Revoked::class.java to { Revoked(RevocationReason.DEVICE_REVOKED) }
+        //    (Unauthorized, MustChangePassword, SSLException, ClockSkew, Revoked) PLUS `sessions/refresh` 401 -> Revoked
+        //    propagate un-swallowed with ZERO upstream sends AND assert exact expected queue retention/cleanup.
+        val fatalCases: List<Triple<Class<out Throwable>, Boolean, () -> Throwable>> = listOf(
+            Triple(Unauthorized::class.java, true) { Unauthorized("SESSION_EXPIRED", "token rejected") },
+            Triple(MustChangePassword::class.java, true) { MustChangePassword() },
+            Triple(SSLException::class.java, true) { SSLException("certificate pin mismatch") },
+            Triple(ClockSkew::class.java, true) { ClockSkew() },
+            Triple(Revoked::class.java, false) { Revoked(RevocationReason.DEVICE_REVOKED) }
         )
-        for ((expectedType, factory) in fatalCases) {
+        for ((expectedType, expectQueueKept, factory) in fatalCases) {
             val cFatal = client()
             cFatal.refreshBots()
             val fatalDm = cFatal.openDirectDm(grok)
@@ -2281,6 +2324,210 @@ class MainSessionDirectDmTest {
                 "Must send 0 messages when refreshBots throws ${expectedType.simpleName}",
                 sentMessages.isEmpty()
             )
+            if (expectQueueKept) {
+                assertEquals(
+                    "Queue must be preserved on ${expectedType.simpleName}",
+                    listOf(fatalDm.conversationId),
+                    cFatal.state.queue.map { it.room }
+                )
+            } else {
+                assertTrue("Queue must be cleared on Revoked", cFatal.state.queue.isEmpty())
+                assertNull(cFatal.state.grant)
+            }
         }
+
+        // P2-3: When directory/bots returns 401 AND `sessions/refresh` itself returns 401,
+        // `callWithMethod` converts it to `Revoked(DEVICE_REVOKED)` (`HubClient.kt:855`),
+        // propagates `Revoked`, sends 0 messages, and clears grant & queue.
+        val cRefresh401 = client()
+        cRefresh401.refreshBots()
+        val refreshDm = cRefresh401.openDirectDm(grok)
+        cRefresh401.enqueue(refreshDm.conversationId, "never send when sessions/refresh returns 401")
+        sentMessages.clear()
+        botsReadOverride = { throw Unauthorized("TOKEN_EXPIRED", "access token expired") }
+        sessionsRefreshOverride = { throw Unauthorized("REFRESH_REVOKED", "refresh token rejected") }
+        val revokedFromRefresh = assertThrows(Revoked::class.java) { cRefresh401.sync(refreshDm.conversationId) }
+        botsReadOverride = null
+        sessionsRefreshOverride = null
+        assertEquals(RevocationReason.DEVICE_REVOKED, revokedFromRefresh.reason)
+        assertTrue(sentMessages.isEmpty())
+        assertTrue("Queue must be cleared when sessions/refresh 401 revokes device", cRefresh401.state.queue.isEmpty())
+        assertNull(cRefresh401.state.grant)
+    }
+
+    @Test fun rhea954ReworkP1BusyGuardP2RevokeDraftConsistencyAndMentionNullVersionFailClosed() {
+        // 1. P1 + P2-3: `shouldAutoRestoreRejectedDraft` / `restoreRejectedDraftIfAllowed` strictly forbid
+        //    auto-restore while `busy == true` (never invoking `consume()`, eliminating main-thread lock wait
+        //    against `@Synchronized sync()` and dual-consume races).
+        var consumeCalls = 0
+        assertFalse(shouldAutoRestoreRejectedDraft(currentText = "", isBlocked = false, busy = true))
+        assertNull(restoreRejectedDraftIfAllowed(currentText = "", isBlocked = false, busy = true) {
+            consumeCalls++
+            "should never be consumed while busy"
+        })
+        assertEquals("consume() must never be called when busy == true", 0, consumeCalls)
+
+        assertFalse(shouldAutoRestoreRejectedDraft(currentText = "typing", isBlocked = false, busy = false))
+        assertFalse(shouldAutoRestoreRejectedDraft(currentText = "", isBlocked = true, busy = false))
+        assertTrue(shouldAutoRestoreRejectedDraft(currentText = "", isBlocked = false, busy = false))
+        val allowed = restoreRejectedDraftIfAllowed(currentText = "", isBlocked = false, busy = false) {
+            consumeCalls++
+            "restored cleanly"
+        }
+        assertEquals("restored cleanly", allowed)
+        assertEquals(1, consumeCalls)
+
+        // 2. P2-1: Disabled/removed Bot (omitted by `readBotList`) AND mid-flight server-side revoke/unauth
+        //    (`MAIN_SESSION_AUTH_REVOKED` / `MAIN_SESSION_NOT_AUTHORIZED` on `POST /messages` or `/conversations/direct`)
+        //    MUST NOT retain drafts and MUST wipe any existing rejected draft in that room.
+        val grok = route("grok-p21")
+        val cloud = route("gem-p21", provider = "gemini")
+        bots += listOf(
+            localGrokBotJson(grok, "Grok", authorized = true, authVersion = 2L),
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+        chats += buildJsonObject {
+            put("conversationId", "grp_p23")
+            put("hubId", "h")
+            put("accountId", "u")
+            put("title", "Group P23")
+            put("unreadCount", 0)
+            put("kind", "group")
+            put("lastActivityAtMs", 1000L)
+        }
+
+        val c = client()
+        c.refreshBots()
+        val grokDm = c.openDirectDm(grok)
+        val cloudDm = c.openDirectDm(cloud)
+
+        // 2a. Bot disabled on server (`enabled = false` -> omitted from `readBotList`, hitting `HubClient.kt:2731`):
+        //     Pre-existing draft + newly queued message MUST both be wiped, and NEVER resurface after re-enabling.
+        c.enqueue(grokDm.conversationId, "pre-existing draft before disable")
+        messageSendOverride = { _, _ -> throw HubRejected(422, "SECRET_REJECTED", "secret") }
+        c.sync(grokDm.conversationId)
+        messageSendOverride = null
+        assertEquals(1, c.pendingRejectedDraftCount(grokDm.conversationId))
+
+        c.enqueue(grokDm.conversationId, "queued before bot disabled")
+        bots[0] = JsonObject(bots[0] + ("enabled" to JsonPrimitive(false)))
+        sentMessages.clear()
+        c.sync(grokDm.conversationId)
+        assertTrue(sentMessages.isEmpty())
+        assertTrue(c.state.queue.isEmpty())
+        assertNull("Disabled Bot rejection must clear all rejected drafts", c.consumeRejectedDraft(grokDm.conversationId))
+        // Even after Bot is re-enabled and re-authorized, no stale draft resurfaces.
+        bots[0] = localGrokBotJson(grok, "Grok", authorized = true, authVersion = 3L)
+        c.refreshBots()
+        assertNull(c.consumeRejectedDraft(grokDm.conversationId))
+
+        // 2b. Revoked right between refreshBots() and POST /messages (server returns 403 MAIN_SESSION_NOT_AUTHORIZED):
+        c.enqueue(grokDm.conversationId, "pre-existing draft before race unauth")
+        messageSendOverride = { _, _ -> throw HubRejected(422, "SECRET_REJECTED", "secret") }
+        c.sync(grokDm.conversationId)
+        messageSendOverride = null
+        assertEquals(1, c.pendingRejectedDraftCount(grokDm.conversationId))
+
+        c.enqueue(grokDm.conversationId, "hit race MAIN_SESSION_NOT_AUTHORIZED")
+        sentMessages.clear()
+        messageSendOverride = { _, _ ->
+            throw HubRejected(403, "MAIN_SESSION_NOT_AUTHORIZED", "Revoked mid-flight")
+        }
+        c.sync(grokDm.conversationId)
+        messageSendOverride = null
+        assertTrue(sentMessages.isEmpty())
+        assertTrue(c.state.queue.isEmpty())
+        assertNull(
+            "Server 403 MAIN_SESSION_NOT_AUTHORIZED must clear and never retain drafts",
+            c.consumeRejectedDraft(grokDm.conversationId)
+        )
+
+        // 2c. Revoked during openDirectDm canonical confirmation (`MainSessionAuthRequired` / 403 `MAIN_SESSION_AUTH_REVOKED`):
+        val unconfirmedClient = HubClient(
+            initial = c.state.copy(
+                canonicalDirectDmRooms = emptyMap(),
+                history = emptyMap()
+            ),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+        unconfirmedClient.enqueue(grokDm.conversationId, "hit revoke on openDirectDm")
+        sentMessages.clear()
+        directDmOverride = { throw HubRejected(403, "MAIN_SESSION_AUTH_REVOKED", "Revoked during /direct") }
+        unconfirmedClient.sync(grokDm.conversationId)
+        directDmOverride = null
+        assertTrue(sentMessages.isEmpty())
+        assertTrue(unconfirmedClient.state.queue.isEmpty())
+        assertNull(unconfirmedClient.consumeRejectedDraft(grokDm.conversationId))
+
+        // 3. P2-3: Legacy `mainSessionAuthVersion == null` queue item with `@mention` targeting local Grok
+        //    (both in canonical DM and in a group room) MUST trigger refresh and fail-closed with 0 upstream sends.
+        val legacyMentionClient = HubClient(
+            initial = c.state.copy(
+                queue = listOf(
+                    Pending(
+                        room = grokDm.conversationId,
+                        text = "legacy null-version dm with @grok mention",
+                        mentions = listOf(grok),
+                        mainSessionAuthVersion = null
+                    ),
+                    Pending(
+                        room = "grp_p23",
+                        text = "legacy null-version group with @grok mention",
+                        mentions = listOf(grok),
+                        mainSessionAuthVersion = null
+                    ),
+                    Pending(
+                        room = cloudDm.conversationId,
+                        text = "unrelated cloud msg delivers with mention legacy queue",
+                        mainSessionAuthVersion = null
+                    )
+                )
+            ),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+
+        // First: transient refresh failure holds BOTH legacy @mention items fail-closed with 0 sends.
+        sentMessages.clear()
+        botsReadOverride = { throw IOException("transient refresh error on legacy @mention") }
+        legacyMentionClient.sync(cloudDm.conversationId)
+        botsReadOverride = null
+        assertEquals(
+            listOf(cloudDm.conversationId to "unrelated cloud msg delivers with mention legacy queue"),
+            sentMessages
+        )
+        assertEquals(listOf(grokDm.conversationId, "grp_p23"), legacyMentionClient.state.queue.map { it.room })
+
+        // Second: once refresh succeeds (Grok authorized v3), BOTH legacy @mention items are pruned with 0 sends.
+        paths.clear()
+        sentMessages.clear()
+        legacyMentionClient.sync(grokDm.conversationId)
+        assertTrue(paths.any { it.contains("directory/bots") })
+        assertTrue("Legacy @mention null-version items must send 0 upstream messages", sentMessages.isEmpty())
+        assertTrue(legacyMentionClient.state.queue.isEmpty())
+        assertEquals(
+            "legacy null-version dm with @grok mention",
+            legacyMentionClient.consumeRejectedDraft(grokDm.conversationId)
+        )
+        assertEquals(
+            "legacy null-version group with @grok mention",
+            legacyMentionClient.consumeRejectedDraft("grp_p23")
+        )
     }
 }
