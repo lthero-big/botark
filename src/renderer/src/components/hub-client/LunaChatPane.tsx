@@ -3199,6 +3199,24 @@ export function LunaChatPane({
               </div>
             </details>
           )}
+          {visibleTimeline.length > 0 && !searchQuery && snapshotLoadError && (
+            <div
+              data-testid="chat-snapshot-refresh-error"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-error/30 bg-status-error/5 px-3 py-2 text-[12px] text-ink-secondary"
+            >
+              <span className="min-w-0 flex-1">
+                同步会话历史刷新失败：{snapshotLoadError}
+              </span>
+              <Button
+                size="sm"
+                variant="secondary"
+                data-testid="retry-refresh-snapshot-btn"
+                onClick={() => void selectConversation(activeConvId)}
+              >
+                重试加载
+              </Button>
+            </div>
+          )}
           {visibleTimeline.length > 0 && showRemoteLocalHistoryNotice && (
             <div
               data-testid="remote-local-dm-history-notice"

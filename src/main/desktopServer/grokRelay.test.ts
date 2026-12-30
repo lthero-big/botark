@@ -70,6 +70,7 @@ describe('grokRelay isolated multi-turn & honest cancellation (P1-4)', () => {
     store1.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
 
     const unary = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') return { sessions: [] }
       if (method === 'StartFreshGrokBotConversation') return { sessionId: 'grok_iso_sess_101' }
       return {}
     })
@@ -389,6 +390,84 @@ describe('grokRelay isolated multi-turn & honest cancellation (P1-4)', () => {
     }
   })
 
+  it('RHEA-904 P2-3: fails closed BEFORE calling StartFresh when pre-call session list has unknown structure or malformed/empty sessionId entries', async () => {
+    const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
+    const badBeforePayloads: Array<{ name: string; payload: unknown }> = [
+      { name: 'empty object {}', payload: {} },
+      { name: 'unknown outer key items', payload: { items: [{ sessionId: 'user_main' }] } },
+      { name: 'non-array sessions field', payload: { sessions: 'not-an-array' } },
+      { name: 'entry has only generic id', payload: { sessions: [{ id: 'user_main' }] } },
+      { name: 'entry has empty sessionId', payload: { sessions: [{ sessionId: 'ok_1' }, { sessionId: '' }] } }
+    ]
+
+    for (const tc of badBeforePayloads) {
+      const dir = makeDir()
+      const store = new RelaySessionStore({ userDataDir: dir })
+      store.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+      const unary = vi.fn(async (method: string) => {
+        if (method === 'ListGrokBotAgentSessions') return tc.payload
+        if (method === 'StartFreshGrokBotConversation') return { sessionId: 'should_never_be_called' }
+        return {}
+      })
+      const sendUserMessage = vi.fn(async () => ({ ok: true }))
+      const exec = grokRelay(store, store, {
+        getClient: async () => ({ unary, sendUserMessage }) as unknown as GrokConnectClient,
+        watchReply: vi.fn() as never,
+        sessionPollDelayMs: 0
+      })
+
+      const res = await exec(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+      expect(res, tc.name).toEqual({
+        outcome: 'failed',
+        errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+      })
+      expect(unary.mock.calls.filter(([m]) => m === 'StartFreshGrokBotConversation'), tc.name).toHaveLength(0)
+      expect(sendUserMessage, tc.name).not.toHaveBeenCalled()
+    }
+
+    // Post-StartFresh malformed list must also fail closed with zero sendUserMessage
+    const dirPost = makeDir()
+    const storePost = new RelaySessionStore({ userDataDir: dirPost })
+    storePost.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+    let listCall = 0
+    const unaryPost = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') {
+        listCall += 1
+        if (listCall === 1) return { sessions: [{ sessionId: 'user_main' }] }
+        return { sessions: [{ sessionId: 'user_main' }, { id: 'malformed_new' }] }
+      }
+      if (method === 'StartFreshGrokBotConversation') return {}
+      return {}
+    })
+    const sendPost = vi.fn(async () => ({ ok: true }))
+    const execPost = grokRelay(storePost, storePost, {
+      getClient: async () => ({ unary: unaryPost, sendUserMessage: sendPost }) as unknown as GrokConnectClient,
+      watchReply: vi.fn() as never,
+      sessionPollDelayMs: 0
+    })
+    const resPost = await execPost(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+    expect(resPost).toEqual({ outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' })
+    expect(sendPost).not.toHaveBeenCalled()
+
+    // Explicit valid empty list { sessions: [] } still works cleanly
+    const dirEmpty = makeDir()
+    const storeEmpty = new RelaySessionStore({ userDataDir: dirEmpty })
+    storeEmpty.setBindings([{ routeKey, localAccountId: 'local-grok-acct', selectedAgentId: 'agent_synth_42' }])
+    const unaryEmpty = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') return { sessions: [] }
+      if (method === 'StartFreshGrokBotConversation') return { sessionId: 'grok_brand_new_1' }
+      return {}
+    })
+    const sendEmpty = vi.fn(async () => ({ ok: true }))
+    const execEmpty = grokRelay(storeEmpty, storeEmpty, {
+      getClient: async () => ({ unary: unaryEmpty, sendUserMessage: sendEmpty }) as unknown as GrokConnectClient,
+      watchReply: vi.fn(async () => ({ text: 'ok', messages: [{ messageId: 'm1', text: 'ok' }] })) as never,
+      sessionPollDelayMs: 0
+    })
+    const resEmpty = await execEmpty(makeLease({ turnIndex: 1 }), new AbortController().signal, async () => undefined)
+    expect(resEmpty).toMatchObject({ outcome: 'completed', providerSessionId: 'grok_brand_new_1' })
+  })
+
   it('calls InterruptGrokBotAgentRun on cancel and reports remote_interrupted only when RPC succeeds', async () => {
     const dir = makeDir()
     const routeKey = 'hub-synth::grok::acct-owner::desktop-grok-1'
@@ -397,6 +476,7 @@ describe('grokRelay isolated multi-turn & honest cancellation (P1-4)', () => {
 
     let interruptShouldFail = false
     const unary = vi.fn(async (method: string) => {
+      if (method === 'ListGrokBotAgentSessions') return { sessions: [] }
       if (method === 'StartFreshGrokBotConversation') return { sessionId: 'grok_iso_cancel_1' }
       if (method === 'InterruptGrokBotAgentRun') {
         if (interruptShouldFail) throw new Error('upstream unavailable')

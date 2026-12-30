@@ -752,7 +752,7 @@ export class LocalRelayWorker {
         if (!(error instanceof DesktopHubTransportError) || error.statusCode !== 401) {
           throw error
         }
-        if (controller.signal.aborted || !isSamePinnedTarget()) {
+        if ((action === 'heartbeat' && controller.signal.aborted) || !isSamePinnedTarget()) {
           throw error
         }
         const readTokenFn = this.readToken
@@ -764,7 +764,7 @@ export class LocalRelayWorker {
           // Never mask a terminal 401 as a transient readToken failure (RHEA-902 P2-2).
           throw error
         }
-        if (controller.signal.aborted || !isSamePinnedTarget()) {
+        if ((action === 'heartbeat' && controller.signal.aborted) || !isSamePinnedTarget()) {
           throw error
         }
         const current = this.params!

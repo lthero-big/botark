@@ -50,37 +50,44 @@ function isGrokAuthFailure(err: unknown): boolean {
   )
 }
 
-function extractGrokSessionId(raw: unknown): string {
+function extractRawSessionIdField(raw: unknown): string {
   const root = asRecord(raw)
   if (!root) return ''
   const direct = firstNonEmptyString(root, ['sessionId', 'session_id'])
-  if (!isSyntheticGrokDefaultSession(direct)) return direct
+  if (direct) return direct
   const nested = asRecord(root['session'])
-  const nestedId = firstNonEmptyString(nested, ['sessionId', 'session_id'])
-  if (!isSyntheticGrokDefaultSession(nestedId)) return nestedId
-  return ''
+  return firstNonEmptyString(nested, ['sessionId', 'session_id'])
 }
 
-function extractGrokSessionIdsFromList(raw: unknown): string[] {
+function extractGrokSessionId(raw: unknown): string {
+  const id = extractRawSessionIdField(raw)
+  return isSyntheticGrokDefaultSession(id) ? '' : id
+}
+
+/**
+ * Strictly parses `ListGrokBotAgentSessions` response (`{ sessions: [...] }`).
+ * Fail-closed (`{ ok: false }`) if outer structure is unrecognized/non-array or if ANY
+ * entry lacks a valid non-empty `sessionId`/`session_id` (RHEA-904 P2-3).
+ */
+function parseStrictGrokSessionList(
+  raw: unknown
+): { readonly ok: true; readonly ids: string[] } | { readonly ok: false } {
   const root = asRecord(raw)
-  const list =
-    (Array.isArray(root?.['sessions']) && root['sessions']) ||
-    (Array.isArray(root?.['rows']) && root['rows']) ||
-    (Array.isArray(root?.['items']) && root['items']) ||
-    (Array.isArray(raw) && raw) ||
-    []
+  if (!root || !Array.isArray(root['sessions'])) {
+    return { ok: false }
+  }
   const ids: string[] = []
   const seen = new Set<string>()
-  for (const entry of list as unknown[]) {
-    const rec = asRecord(entry)
-    const id =
-      firstNonEmptyString(rec, ['sessionId', 'session_id']) ||
-      extractGrokSessionId(rec?.['session'])
-    if (isSyntheticGrokDefaultSession(id) || seen.has(id)) continue
+  for (const entry of root['sessions'] as unknown[]) {
+    const id = extractRawSessionIdField(entry)
+    if (!id) {
+      return { ok: false }
+    }
+    if (seen.has(id)) continue
     seen.add(id)
     ids.push(id)
   }
-  return ids
+  return { ok: true, ids }
 }
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -214,7 +221,7 @@ export function grokRelay(
 
     let sessionId = requestedSessionId
     if (!sessionId) {
-      let beforeSessionIds: Set<string> | null = null
+      let beforeSessionIds: Set<string>
       try {
         const beforeRaw = await client.unary<Record<string, unknown>, Record<string, unknown>>(
           'ListGrokBotAgentSessions',
@@ -222,7 +229,11 @@ export function grokRelay(
           'grokbot',
           signal
         )
-        beforeSessionIds = new Set(extractGrokSessionIdsFromList(beforeRaw))
+        const parsedBefore = parseStrictGrokSessionList(beforeRaw)
+        if (!parsedBefore.ok) {
+          return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+        }
+        beforeSessionIds = new Set(parsedBefore.ids)
       } catch (err) {
         if (signal.aborted) {
           return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
@@ -230,7 +241,7 @@ export function grokRelay(
         if (isGrokAuthFailure(err)) {
           return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
         }
-        beforeSessionIds = null
+        return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
       }
 
       try {
@@ -251,7 +262,7 @@ export function grokRelay(
         return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
       }
 
-      if (!sessionId && beforeSessionIds !== null) {
+      if (!sessionId) {
         try {
           for (let attempt = 0; attempt < 2 && !sessionId; attempt++) {
             if (attempt > 0 && sessionPollDelayMs > 0) {
@@ -263,7 +274,13 @@ export function grokRelay(
               'grokbot',
               signal
             )
-            const added = extractGrokSessionIdsFromList(afterRaw).filter((id) => !beforeSessionIds!.has(id))
+            const parsedAfter = parseStrictGrokSessionList(afterRaw)
+            if (!parsedAfter.ok) {
+              return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+            }
+            const added = parsedAfter.ids.filter(
+              (id) => !isSyntheticGrokDefaultSession(id) && !beforeSessionIds.has(id)
+            )
             if (added.length === 1) {
               sessionId = added[0]!
               break
@@ -284,11 +301,7 @@ export function grokRelay(
         }
       }
 
-      if (
-        isSyntheticGrokDefaultSession(sessionId) ||
-        beforeSessionIds === null ||
-        beforeSessionIds.has(sessionId)
-      ) {
+      if (isSyntheticGrokDefaultSession(sessionId) || beforeSessionIds.has(sessionId)) {
         return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
       }
       sessionStore.recordOwnedSession({

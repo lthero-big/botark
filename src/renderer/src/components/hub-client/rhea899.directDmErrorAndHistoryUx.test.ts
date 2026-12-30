@@ -551,4 +551,165 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
     expect(after.previews.some((p) => p.conversationId === newConvId)).toBe(true)
     expect(after.messagesByConversationId[newConvId]?.map((m) => m.text)).toEqual(['Persisted synced message'])
   })
+
+  it('RHEA-904 P2-1: DEVICE_REVOKED or late snapshot failure after revocation never recreates purged account scope in store or localStorage', async () => {
+    const storageMap = new Map<string, string>()
+    const fakeStorage = {
+      getItem: (k: string) => storageMap.get(k) ?? null,
+      setItem: (k: string, v: string) => { storageMap.set(k, v) },
+      removeItem: (k: string) => { storageMap.delete(k) },
+      clear: () => { storageMap.clear() },
+      key: (i: number) => Array.from(storageMap.keys())[i] ?? null,
+      get length() { return storageMap.size }
+    }
+    Object.defineProperty(window, 'localStorage', { value: fakeStorage, configurable: true })
+
+    // Case 1: fetchConversationSnapshot directly returns 401 DEVICE_REVOKED
+    const { scopeKey: scopeKey1, convId: convId1 } = seedHubDmState({ locality: 'desktop_local_node', messages: [] })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({ code: 'DEVICE_REVOKED', errorCode: 'DEVICE_REVOKED', message: 'Device revoked' }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    )
+    await useHubConnectionStore.getState().selectConversation(convId1)
+    expect(useHubConnectionStore.getState().scopedData[scopeKey1]).toBeUndefined()
+    for (const val of storageMap.values()) {
+      expect(val).not.toContain(scopeKey1)
+    }
+
+    // Case 2: revocation purges scope while an in-flight snapshot request is pending, then late failure arrives
+    storageMap.clear()
+    const { hubId, accountId, scopeKey: scopeKey2, convId: convId2 } = seedHubDmState({
+      locality: 'desktop_local_node',
+      messages: []
+    })
+    let failLateSnapshot!: (res: Response) => void
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => await new Promise<Response>((resolve) => { failLateSnapshot = resolve }))
+    )
+    const pendingSelect = useHubConnectionStore.getState().selectConversation(convId2)
+    await Promise.resolve()
+    useHubConnectionStore.getState().handleSessionRevoked(hubId, accountId, 'device_revoked')
+    expect(useHubConnectionStore.getState().scopedData[scopeKey2]).toBeUndefined()
+
+    failLateSnapshot(
+      new Response(JSON.stringify({ code: 'INTERNAL_ERROR', message: 'late 500' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await pendingSelect
+    expect(useHubConnectionStore.getState().scopedData[scopeKey2]).toBeUndefined()
+    for (const val of storageMap.values()) {
+      expect(val).not.toContain(scopeKey2)
+    }
+  })
+
+  it('RHEA-904 P2-4: stale earlier snapshot failure does not overwrite newer successful snapshot, and refresh error banner shows above existing messages', async () => {
+    const { scopeKey, convId, accountId, route } = seedHubDmState({ locality: 'desktop_local_node', messages: [] })
+    const now = Date.now()
+    let resolveReq1!: (res: Response) => void
+    let resolveReq2!: (res: Response) => void
+    let snapCall = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes(`/conversations/${convId}/snapshot`)) {
+          snapCall += 1
+          if (snapCall === 1) return await new Promise<Response>((r) => { resolveReq1 = r })
+          return await new Promise<Response>((r) => { resolveReq2 = r })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+      })
+    )
+
+    const p1 = useHubConnectionStore.getState().selectConversation(convId)
+    const p2 = useHubConnectionStore.getState().selectConversation(convId)
+    await Promise.resolve()
+
+    // Newer req2 succeeds FIRST
+    resolveReq2(
+      new Response(
+        JSON.stringify({
+          conversation: {
+            tenantId: 't-r899',
+            accountId,
+            conversationId: convId,
+            kind: 'dm',
+            title: 'Grok',
+            primaryBotRoute: route,
+            createdBy: 'u-owner',
+            createdAtMs: now,
+            updatedAtMs: now,
+            latestSeq: 1,
+            participants: []
+          },
+          resumeCursor: 'cur-fresh',
+          messages: [
+            {
+              tenantId: 't-r899',
+              messageId: 'm-fresh-1',
+              conversationId: convId,
+              seq: 1,
+              authorId: 'u-owner',
+              authorKind: 'human',
+              authorDeviceId: 'dev-web-1',
+              text: 'Fresh synced message',
+              version: 1,
+              status: 'active',
+              createdAtMs: now,
+              updatedAtMs: now
+            }
+          ],
+          watermark: {
+            conversationId: convId,
+            principalId: 'u-owner',
+            lastReadSeq: 1,
+            lastDeliveredSeq: 1,
+            unreadCount: 0,
+            unreadMentionCount: 0,
+            updatedAtMs: now
+          }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    await p2
+
+    // Earlier req1 fails LATE -> MUST NOT set snapshotErrorByConversationId or clobber req2!
+    resolveReq1(
+      new Response(JSON.stringify({ code: 'UPSTREAM_ERROR', message: 'stale 500' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await p1
+
+    const scopedAfterRace = useHubConnectionStore.getState().scopedData[scopeKey]!
+    expect(scopedAfterRace.snapshotErrorByConversationId?.[convId]).toBeUndefined()
+    expect(scopedAfterRace.messagesByConversationId[convId]?.map((m) => m.text)).toEqual(['Fresh synced message'])
+
+    // When messages already exist and a refresh snapshot fails, show inline top banner + retry without hiding messages
+    useHubConnectionStore.setState((st) => ({
+      scopedData: {
+        ...st.scopedData,
+        [scopeKey]: {
+          ...st.scopedData[scopeKey]!,
+          snapshotErrorByConversationId: { [convId]: '刷新同步快照超时' }
+        }
+      }
+    }))
+    const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const banner = findByTestId(container, 'chat-snapshot-refresh-error')
+    expect(banner).toBeTruthy()
+    expect(banner!.textContent).toContain('刷新同步快照超时')
+    expect(findByTestId(container, 'retry-refresh-snapshot-btn')).toBeTruthy()
+    expect(container.textContent).toContain('Fresh synced message')
+  })
 })
