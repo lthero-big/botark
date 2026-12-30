@@ -79,6 +79,7 @@ import type { TranscriptDocument } from '@shared/transcriptExport'
 import { ContextInspectorDrawer } from '@/components/hub/ContextInspectorDrawer'
 import type { BotContextInspection } from '@/components/hub/types'
 import { MarkdownText } from '@/components/chat/MarkdownText'
+import { parseHubConsultation, type HubConsultation } from '@/lib/hubConsultation'
 import { usePromptSlashMenu } from '@/components/chat/PromptSlashMenu'
 import { TranscriptExportMenu } from '@/components/chat/TranscriptExportMenu'
 import {
@@ -169,6 +170,7 @@ import {
   CollabHistoryDrawer,
   FriendCollabRunCard
 } from './FriendCollabUI'
+import { HubConsultationSource } from './HubConsultationSource'
 import { FriendDelegationBar } from './FriendDelegationBar'
 import {
   buildGroupMentionCandidates,
@@ -888,23 +890,44 @@ export function LunaChatPane({
     [conversationCollabRuns]
   )
 
+  const collabRunsById = useMemo(
+    () => new Map(conversationCollabRuns.map((r) => [r.runId, r])),
+    [conversationCollabRuns]
+  )
+
+  const consultationByMessageId = useMemo(() => {
+    const byMsg = new Map<string, HubConsultation>()
+    for (const { msg } of visibleTimeline) {
+      if (!isLegacyOrAuthorBotMessage(msg)) continue
+      const consultation = parseHubConsultation(msg.metadata)
+      if (consultation) byMsg.set(msg.messageId, consultation)
+    }
+    return byMsg
+  }, [visibleTimeline])
+
   // Match timeline `collaboration_event` messages to Rust Hub `FriendCollabRun` records (zero duplicate cards)
   const {
     collabRunByMessageId,
+    coveredEventMessageIds,
     terminalCollabRunsByAnchorMsgId,
     unanchoredTerminalCollabRuns
   } = useMemo(() => {
+    // A reply's own source line already covers these runs, so finished ones get no other card.
+    const coveredRunIds = new Set<string>()
+    for (const { items } of consultationByMessageId.values()) {
+      for (const item of items) if (item.collabRunId) coveredRunIds.add(item.collabRunId)
+    }
+    const coveredEvents = new Set<string>()
     const byMsg = new Map<string, FriendCollabRun>()
     const matchedRunIds = new Set<string>()
-    const runsById = new Map(conversationCollabRuns.map((r) => [r.runId, r]))
     const visibleMsgIds = new Set(visibleTimeline.map((e) => e.msg.messageId))
 
     for (const entry of visibleTimeline) {
       if (entry.parsed?.kind !== 'collaboration_event') continue
       const ev = entry.parsed.event
       const matched =
-        (ev.collabRunId ? runsById.get(ev.collabRunId) : undefined) ??
-        (ev.requestId ? runsById.get(ev.requestId) : undefined) ??
+        (ev.collabRunId ? collabRunsById.get(ev.collabRunId) : undefined) ??
+        (ev.requestId ? collabRunsById.get(ev.requestId) : undefined) ??
         conversationCollabRuns.find(
           (r) =>
             !matchedRunIds.has(r.runId) &&
@@ -914,6 +937,11 @@ export function LunaChatPane({
                 ev.turnIndex !== undefined &&
                 r.turnIndex === ev.turnIndex))
         )
+      const runId = matched?.runId ?? ev.collabRunId
+      const finished = matched
+        ? !isFriendCollabRunActive(matched.state)
+        : ev.status !== 'running' && ev.status !== 'queued'
+      if (runId && finished && coveredRunIds.has(runId)) coveredEvents.add(entry.msg.messageId)
       if (matched) {
         byMsg.set(entry.msg.messageId, matched)
         matchedRunIds.add(matched.runId)
@@ -924,7 +952,7 @@ export function LunaChatPane({
     const unanchored: FriendCollabRun[] = []
     // Render terminal runs chronologically (oldest -> newest) anchored to their triggering message
     const remainingTerminal = [...conversationCollabRuns]
-      .filter((r) => !isFriendCollabRunActive(r.state) && !matchedRunIds.has(r.runId))
+      .filter((r) => !isFriendCollabRunActive(r.state) && !matchedRunIds.has(r.runId) && !coveredRunIds.has(r.runId))
       .sort((a, b) => (a.createdAtMs - b.createdAtMs) || a.runId.localeCompare(b.runId))
 
     for (const run of remainingTerminal) {
@@ -939,10 +967,11 @@ export function LunaChatPane({
 
     return {
       collabRunByMessageId: byMsg,
+      coveredEventMessageIds: coveredEvents,
       terminalCollabRunsByAnchorMsgId: byAnchor,
       unanchoredTerminalCollabRuns: unanchored
     }
-  }, [conversationCollabRuns, visibleTimeline])
+  }, [conversationCollabRuns, collabRunsById, consultationByMessageId, visibleTimeline])
 
   const activeTopicForConv =
     activeConvId && collabEnabled
@@ -2307,6 +2336,18 @@ export function LunaChatPane({
     }
   }
 
+  const renderConsultationSource = (messageId: string) => {
+    const consultation = consultationByMessageId.get(messageId)
+    return consultation ? (
+      <HubConsultationSource
+        messageId={messageId}
+        consultation={consultation}
+        runsById={collabRunsById}
+        onFetchMediaBlob={handleFetchCollabMediaBlob}
+      />
+    ) : null
+  }
+
   const renderCollaborationEventCard = (msg: HubMessageView, ev: HubCollaborationEventData) => {
     // RHEA-686: If this timeline event binds to a Rust Hub FriendCollabRun, upgrade the
     // existing RHEA-677 collapsible card in-place (zero duplicate cards!).
@@ -3310,7 +3351,9 @@ export function LunaChatPane({
 
               // Item 6: Collaboration protocol messages NEVER render as raw text bubbles
               if (parsed?.kind === 'collaboration_event') {
-                return renderCollaborationEventCard(msg, parsed.event)
+                return coveredEventMessageIds.has(msg.messageId)
+                  ? null
+                  : renderCollaborationEventCard(msg, parsed.event)
               }
 
               // 1. Rich Interactive Card
@@ -3354,6 +3397,7 @@ export function LunaChatPane({
                       onOpenNativeSession={(fb, env) => handleOpenNativeSession(fb, env)}
                       onRevokeOfflineDraft={(draftId) => removeOfflineOutboxItem(draftId)}
                     />
+                    {renderConsultationSource(msg.messageId)}
                     <ParallelDelegationInlineSlot
                       conversationId={activeConvId}
                       messageId={msg.messageId}
@@ -3520,6 +3564,7 @@ export function LunaChatPane({
                           handleLongContentWidthChange(msg.messageId, nextWidth)
                         }
                       />
+                      {renderConsultationSource(msg.messageId)}
                       <MessageActionBar
                         messageId={msg.messageId}
                         mine={isOwn}
@@ -3683,6 +3728,8 @@ export function LunaChatPane({
                         />
                       )}
                     </UnifiedMessageBubbleFrame>
+
+                    {renderConsultationSource(msg.messageId)}
 
                     {/* Canonical hover / keyboard focus-within restrained timestamp + lightweight actions */}
                     <MessageActionBar

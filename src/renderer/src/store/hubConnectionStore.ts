@@ -20,7 +20,11 @@ import type {
   FriendCollabThread,
   GetCollabThreadDetailResponse
 } from '@shared/hub/friendCollab'
-import { isFriendCollabRunActive } from '@shared/hub/friendCollab'
+import {
+  isCollabRunRefused,
+  isCollabRunResultUnknown,
+  isFriendCollabRunActive
+} from '@shared/hub/friendCollab'
 import type {
   AccountCollaborationMode,
   BotRouteTuple,
@@ -1215,7 +1219,14 @@ export function mergeCollabRunUpdate(
     ...(prev?.nativeWebUrl ? { nativeWebUrl: prev.nativeWebUrl } : {}),
     coreQuestion: prev?.coreQuestion ?? '',
     ...(prev?.replySummary !== undefined ? { replySummary: prev.replySummary } : {}),
-    ...(prev?.outboundMessageId ? { outboundMessageId: prev.outboundMessageId } : {}),
+    ...(prev?.outboundMessageId
+      ? { outboundMessageId: prev.outboundMessageId }
+      : !isFriendCollabRunActive(payload.state) &&
+          payload.state !== 'completed' &&
+          !isCollabRunRefused(payload) &&
+          (!prev || isFriendCollabRunActive(prev.state) || prev.deliveryUnverified)
+        ? { deliveryUnverified: true }
+        : {}),
     ...(prev?.inboundMessageId ? { inboundMessageId: prev.inboundMessageId } : {}),
     ...(prev?.contextAudit ? { contextAudit: prev.contextAudit } : {}),
     ...(payload.forwardedAttachmentCount !== undefined
@@ -1521,7 +1532,12 @@ export interface HubConnectionStoreState {
     readonly targetRoute: BotRouteTuple
     readonly targetRouteKey?: string
     readonly title?: string
-  }) => Promise<{ ok: true; conversationId: string; created: boolean } | { ok: false; error: string; code?: string }>
+    /**
+     * Read-only check that the user is still waiting. When given, the DM only becomes active, read
+     * and subscribed once its messages have loaded and this still returns true.
+     */
+    readonly shouldActivate?: () => boolean
+  }) => Promise<{ ok: true; conversationId: string; created: boolean; activated: boolean } | { ok: false; error: string; code?: string }>
   readonly cancelDirectDmRelayJob: (
     conversationId: string,
     jobId: string
@@ -1639,7 +1655,9 @@ export interface HubConnectionStoreState {
   >
   readonly retryFriendCollabRun: (
     runId: string,
-    topicKey?: string
+    topicKey?: string,
+    /** Where to look the run up when it is not loaded, e.g. an old one opened from history. */
+    collabThreadId?: string
   ) => Promise<
     | { ok: true; run: FriendCollabRun; deduplicated: boolean }
     | { ok: false; error: string; code?: string }
@@ -1915,6 +1933,111 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         }
       }
     })
+  }
+
+  /**
+   * Loads a conversation and makes it the active one: at once by default, or with `shouldActivate`
+   * only after loading and only if that still returns true. Loaded data is always kept, but marking
+   * it read and subscribing need the conversation to be the active one when the load finishes.
+   * Resolves to whether it is.
+   */
+  const openConversation = async (
+    conversationId: string,
+    shouldActivate?: () => boolean
+  ): Promise<boolean> => {
+    const profile = get().getActiveProfile()
+    const session = get().getActiveSession()
+    if (!profile?.hubId || !session) return false
+    if (session.mustChangePassword || session.user?.mustChangePassword) return false
+    const hubId = profile.hubId
+    const accountId = session.accountId
+    const scopeKey = makeHubScopeKey(hubId, accountId)
+
+    const activate = () => {
+      set((st) => {
+        const existingWins = st.contextWindowsByScope[scopeKey]
+        if (!existingWins?.[conversationId]) return st
+        const nextWins = { ...existingWins }
+        delete nextWins[conversationId]
+        return {
+          contextWindowsByScope: {
+            ...st.contextWindowsByScope,
+            [scopeKey]: nextWins
+          }
+        }
+      })
+      updateScopeData(hubId, accountId, (prev) => ({
+        ...prev,
+        activeConversationId: conversationId,
+        offlineNodeAlert:
+          prev.offlineNodeAlert?.conversationId === conversationId ? prev.offlineNodeAlert : null
+      }))
+    }
+    if (!shouldActivate) activate()
+
+    let snapshot: Awaited<ReturnType<typeof fetchConversationSnapshot>> | undefined
+    try {
+      const loaded = await runAuthed((auth) => fetchConversationSnapshot(auth, conversationId))
+      snapshot = loaded
+      updateScopeData(hubId, accountId, (prev) => ({
+        ...prev,
+        conversationsById: {
+          ...prev.conversationsById,
+          [conversationId]: loaded.conversation
+        },
+        messagesByConversationId: {
+          ...prev.messagesByConversationId,
+          [conversationId]: mergeSnapshotMessages(
+            loaded.messages,
+            prev.messagesByConversationId[conversationId] ?? [],
+            { conversationId, tenantId: session.tenantId }
+          )
+        },
+        cursorsByConversationId: {
+          ...prev.cursorsByConversationId,
+          [conversationId]: loaded.resumeCursor
+        },
+        ...(loaded.relayState
+          ? {
+              relayStateByConversationId: {
+                ...(prev.relayStateByConversationId ?? {}),
+                [conversationId]: loaded.relayState
+              }
+            }
+          : {})
+      }))
+    } catch (err) {
+      if (err instanceof HubClientError) {
+        pushNotice('error', err.friendlyMessage)
+      }
+    }
+
+    // The user may have switched account or conversation while this loaded.
+    if (get().getActiveScopeKey() !== scopeKey) return false
+    if (shouldActivate) {
+      if (!shouldActivate()) return false
+      activate()
+    } else if (get().scopedData[scopeKey]?.activeConversationId !== conversationId) {
+      return false
+    }
+    if (!snapshot) return true
+
+    const { conversation, resumeCursor } = snapshot
+    updateScopeData(hubId, accountId, (prev) => ({
+      ...prev,
+      previews: prev.previews.map((p) =>
+        p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
+      )
+    }))
+    if (conversation.latestSeq > 0) {
+      void runAuthed((auth) =>
+        ackHubCursor(auth, conversationId, conversation.latestSeq, conversation.latestSeq)
+      ).catch(() => undefined)
+    }
+    if (activeWs && activeWsScope === scopeKey) {
+      activeWs.subscribe(conversationId, resumeCursor)
+    }
+    return true
   }
 
   const scheduleDebouncedWsReconnect = (scopeKey: string, delayMs: number) => {
@@ -6136,7 +6259,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     },
 
-    openDirectDm: async ({ targetRoute, targetRouteKey, title }) => {
+    openDirectDm: async ({ targetRoute, targetRouteKey, title, shouldActivate }) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) {
@@ -6155,6 +6278,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         )
         const conv = res.conversation ?? res.data
         const convId = conv.conversationId
+        // The DM is always stored under the account that asked for it, but never becomes active
+        // for another account or after the caller says the user has moved on.
+        const activate =
+          get().getActiveScopeKey() === makeHubScopeKey(profile.hubId, session.accountId) &&
+          (shouldActivate?.() ?? true)
         updateScopeData(profile.hubId, session.accountId, (prev) => {
           const hasPreview = prev.previews.some((p) => p.conversationId === convId)
           const preview: HubConversationPreview = {
@@ -6171,11 +6299,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             ...prev,
             conversationsById: { ...prev.conversationsById, [convId]: conv },
             previews: hasPreview ? prev.previews : [preview, ...prev.previews],
-            activeConversationId: convId
+            ...(activate && !shouldActivate ? { activeConversationId: convId } : {})
           }
         })
-        await get().selectConversation(convId)
-        return { ok: true, conversationId: convId, created: Boolean(res.created) }
+        let activated = activate
+        if (activate) {
+          if (shouldActivate) activated = await openConversation(convId, shouldActivate)
+          else await get().selectConversation(convId)
+        }
+        return { ok: true, conversationId: convId, created: Boolean(res.created), activated }
       } catch (err) {
         const error = err instanceof HubClientError ? err.friendlyMessage : '无法打开直接私聊'
         const code = err instanceof HubClientError ? err.code : undefined
@@ -6728,81 +6860,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     },
 
     selectConversation: async (conversationId) => {
-      const profile = get().getActiveProfile()
-      const session = get().getActiveSession()
-      if (!profile?.hubId || !session) return
-      if (session.mustChangePassword || session.user?.mustChangePassword) return
-      const hubId = profile.hubId
-      const accountId = session.accountId
-      const scopeKey = makeHubScopeKey(hubId, accountId)
-
-      set((st) => {
-        const existingWins = st.contextWindowsByScope[scopeKey]
-        if (!existingWins?.[conversationId]) return st
-        const nextWins = { ...existingWins }
-        delete nextWins[conversationId]
-        return {
-          contextWindowsByScope: {
-            ...st.contextWindowsByScope,
-            [scopeKey]: nextWins
-          }
-        }
-      })
-
-      updateScopeData(hubId, accountId, (prev) => ({
-        ...prev,
-        activeConversationId: conversationId,
-        offlineNodeAlert:
-          prev.offlineNodeAlert?.conversationId === conversationId ? prev.offlineNodeAlert : null
-      }))
-
-      try {
-        const snapshot = await runAuthed((auth) =>
-          fetchConversationSnapshot(auth, conversationId)
-        )
-        updateScopeData(hubId, accountId, (prev) => ({
-          ...prev,
-          conversationsById: {
-            ...prev.conversationsById,
-            [conversationId]: snapshot.conversation
-          },
-          messagesByConversationId: {
-            ...prev.messagesByConversationId,
-            [conversationId]: mergeSnapshotMessages(
-              snapshot.messages,
-              prev.messagesByConversationId[conversationId] ?? [],
-              { conversationId, tenantId: session.tenantId }
-            )
-          },
-          cursorsByConversationId: {
-            ...prev.cursorsByConversationId,
-            [conversationId]: snapshot.resumeCursor
-          },
-          ...(snapshot.relayState
-            ? {
-                relayStateByConversationId: {
-                  ...(prev.relayStateByConversationId ?? {}),
-                  [conversationId]: snapshot.relayState
-                }
-              }
-            : {}),
-          previews: prev.previews.map((p) =>
-            p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
-          )
-        }))
-        if (snapshot.conversation.latestSeq > 0) {
-          void runAuthed((auth) =>
-            ackHubCursor(auth, conversationId, snapshot.conversation.latestSeq, snapshot.conversation.latestSeq)
-          ).catch(() => undefined)
-        }
-        if (activeWs) {
-          activeWs.subscribe(conversationId, snapshot.resumeCursor)
-        }
-      } catch (err) {
-        if (err instanceof HubClientError) {
-          pushNotice('error', err.friendlyMessage)
-        }
-      }
+      await openConversation(conversationId)
     },
 
     continueConversationRelay: async (conversationId) => {
@@ -7892,10 +7950,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     },
 
     fetchCollabThreadDetailById: async (collabThreadId) => {
+      const scopeKey = get().getActiveScopeKey()
+      const hubId = get().getActiveProfile()?.hubId
+      const accountId = get().getActiveSession()?.accountId
       try {
         const data = await runAuthed((auth) =>
           fetchCollabThreadDetail(auth, collabThreadId, { includeTurns: true, runsLimit: 100 })
         )
+        // Keep the full records, so retry is judged on them, unless a live event was newer.
+        if (hubId && accountId && scopeKey && get().scopedData[scopeKey] && get().wsStatus !== 'revoked') {
+          updateScopeData(hubId, accountId, (prev) => {
+            const runs = new Map((prev.collabRuns ?? []).map((r) => [r.runId, r]))
+            for (const run of data.runs ?? []) {
+              const existing = runs.get(run.runId)
+              if (!existing || existing.updatedAtMs <= run.updatedAtMs) runs.set(run.runId, run)
+            }
+            return {
+              ...prev,
+              collabRuns: [...runs.values()]
+                .sort((a, b) => b.updatedAtMs - a.updatedAtMs || b.runId.localeCompare(a.runId))
+                .slice(0, 200)
+            }
+          })
+        }
         return { ok: true, data }
       } catch (err) {
         const msg =
@@ -7952,7 +8029,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     },
 
-    retryFriendCollabRun: async (runId, topicKey) => {
+    retryFriendCollabRun: async (runId, topicKey, collabThreadId) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) {
@@ -7964,7 +8041,38 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       collabRetryInFlight.add(runId)
       const hubId = profile.hubId
       const accountId = session.accountId
+      const scopeKey = makeHubScopeKey(hubId, accountId)
+      const findRun = () => get().scopedData[scopeKey]?.collabRuns?.find((r) => r.runId === runId)
+      const refuse = (error: string, code: string) => {
+        pushNotice('warning', error)
+        return { ok: false as const, error, code }
+      }
       try {
+        let known = findRun()
+        if (!known) {
+          // Never resend a request whose outcome was not looked at.
+          if (collabThreadId) {
+            const detail = await get().fetchCollabThreadDetailById(collabThreadId)
+            known = findRun() ?? (detail.ok ? detail.data.runs.find((r) => r.runId === runId) : undefined)
+          } else {
+            await get().refreshCollabState()
+            known = findRun()
+          }
+          if (get().getActiveScopeKey() !== scopeKey) {
+            return { ok: false, error: '账号已切换，没有重试。', code: 'SCOPE_CHANGED' }
+          }
+          if (!known) return refuse('暂时无法核实请求是否已发出，请稍后再试。', 'DELIVERY_UNVERIFIED')
+        }
+        if (isCollabRunResultUnknown(known)) {
+          return refuse(
+            '请求可能已送达，为避免重复发送，不能直接重试。需要时请发一条新消息重新询问。',
+            'CONSULT_RESULT_UNKNOWN'
+          )
+        }
+        if (known.deliveryUnverified) {
+          void get().refreshCollabState({ sourceConversationId: known.sourceConversationId })
+          return refuse('正在核对请求是否已发出，请稍后再试。', 'DELIVERY_UNVERIFIED')
+        }
         const res = await runAuthed((auth) =>
           retryCollabRun(auth, runId, {
             retryIdempotencyKey: createIdempotencyKey('fcr_retry'),
