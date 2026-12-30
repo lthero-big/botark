@@ -129,6 +129,6 @@ it('persists relayOwnedSessions across restart for turn 2 resume and rejects arb
     new AbortController().signal,
     async () => undefined
   )
-  expect(resForeign).toEqual({ outcome: 'failed' })
+  expect(resForeign).toEqual({ outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' })
   expect(send).not.toHaveBeenCalled()
 })

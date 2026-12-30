@@ -248,7 +248,7 @@ describe('museRelay isolated execution (P0-2)', () => {
 
     const execute = museRelay(store, store, { getReadyClient: () => client })
     const resNotReady = await execute(makeLease(), new AbortController().signal, async () => undefined)
-    expect(resNotReady).toEqual({ outcome: 'failed' })
+    expect(resNotReady).toEqual({ outcome: 'failed', errorMessage: 'PROVIDER_GATEWAY_NOT_READY' })
 
     fakeGw.phase = 'ready'
     fakeGw.ready = true
@@ -257,7 +257,7 @@ describe('museRelay isolated execution (P0-2)', () => {
       new AbortController().signal,
       async () => undefined
     )
-    expect(resForeignSession).toEqual({ outcome: 'failed' })
+    expect(resForeignSession).toEqual({ outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' })
     expect(fakeGw.requests).toHaveLength(0)
     channel.stop()
   })

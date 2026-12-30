@@ -2,6 +2,7 @@ import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
+import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
@@ -333,20 +334,21 @@ export function resolveRelayCancellationOutcome(
  */
 export function formatRelayJobToastNotice(
   targetDisplayName: string,
-  state: string
+  state: string,
+  errorCode?: string,
+  errorMessage?: string
 ): { readonly kind: 'warning'; readonly message: string } | null {
   const name = targetDisplayName.trim() || 'Bot'
   switch (state) {
     case 'failed':
-      return { kind: 'warning', message: `${name} 本轮回复未完成，请稍后重试` }
     case 'timeout':
-      return { kind: 'warning', message: `${name} 本轮生成已超时，请重试` }
+    case 'auth_expired':
+    case 'node_offline': {
+      const copy = formatDirectDmRelayError({ state, errorCode, errorMessage })
+      return { kind: 'warning', message: `${name} ${copy.toastAction}` }
+    }
     case 'revoked_cancelled':
       return { kind: 'warning', message: `${name} 已因权限变更停止执行` }
-    case 'auth_expired':
-      return { kind: 'warning', message: `${name} 平台登录已过期，请在桌面端重新登录` }
-    case 'node_offline':
-      return { kind: 'warning', message: `${name} 所在本地执行节点已离线` }
     case 'waiting_platform_approval':
       return { kind: 'warning', message: `${name} 需要你在目标平台确认审批` }
     default:
@@ -366,6 +368,7 @@ export interface DirectDmRelayJobView {
   readonly platformApprovalRef?: string
   readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
   readonly errorCode?: string
+  readonly errorMessage?: string
   readonly acceptedAtMs?: number
   readonly expiresAtMs?: number
   readonly createdAtMs: number
@@ -381,6 +384,7 @@ export interface ScopedHubData {
   readonly cursorsByConversationId: Record<string, string>
   readonly relayStateByConversationId?: Record<string, HubRoomRelayState>
   readonly directDmRelayJobsByConversationId?: Record<string, readonly DirectDmRelayJobView[]>
+  readonly snapshotErrorByConversationId?: Record<string, string>
   readonly botGroups?: readonly HubBotGroupRecord[]
   readonly bots: readonly HubBotDirectoryItem[]
   readonly workspaceList?: WorkspaceList
@@ -1350,6 +1354,25 @@ export function mergeCollabThreadUpdate(
 
 let wsGeneration = 0
 let openingDirectDmInFlightCount = 0
+let localConversationOpenSeq = 0
+const localOpenedConvSeqByScope = new Map<string, Map<string, number>>()
+const recordLocalConversationOpened = (scopeKey: string, conversationId: string): number => {
+  const seq = ++localConversationOpenSeq
+  let scopeMap = localOpenedConvSeqByScope.get(scopeKey)
+  if (!scopeMap) {
+    scopeMap = new Map()
+    localOpenedConvSeqByScope.set(scopeKey, scopeMap)
+  }
+  scopeMap.set(conversationId, seq)
+  return seq
+}
+let snapshotRequestSeq = 0
+const latestSnapshotReqSeqByConv = new Map<string, number>()
+const beginSnapshotRequest = (_scopeKey: string, _conversationId: string): number => {
+  return ++snapshotRequestSeq
+}
+const isLatestSnapshotRequest = (scopeKey: string, conversationId: string, seq: number): boolean =>
+  seq > (latestSnapshotReqSeqByConv.get(`${scopeKey}::${conversationId}`) ?? 0)
 function teardownActiveWs(manual = true): void {
   wsGeneration++
   wsManualClosed = manual
@@ -1918,6 +1941,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
   })
   activeWebAuthCoordinatorResetter = () => webAuth.clearAllScopeStateForTests()
 
+  const isScopeAccountActive = (hubId: string, accountId: string): boolean => {
+    const state = get()
+    const key = makeHubScopeKey(hubId, accountId)
+    if (!state.scopedData[key]) return false
+    const prof = state.profiles.find((p) => p.hubId === hubId)
+    if (!prof) return false
+    return prof.accounts.some((a) => a.accountId === accountId)
+  }
+
   const updateScopeData = (
     hubId: string,
     accountId: string,
@@ -1954,6 +1986,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     const scopeKey = makeHubScopeKey(hubId, accountId)
 
     const activate = () => {
+      recordLocalConversationOpened(scopeKey, conversationId)
       set((st) => {
         const existingWins = st.contextWindowsByScope[scopeKey]
         if (!existingWins?.[conversationId]) return st
@@ -1976,39 +2009,74 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     if (!shouldActivate) activate()
 
     let snapshot: Awaited<ReturnType<typeof fetchConversationSnapshot>> | undefined
+    const snapReqSeq = beginSnapshotRequest(scopeKey, conversationId)
     try {
       const loaded = await runAuthed((auth) => fetchConversationSnapshot(auth, conversationId))
+      if (!isScopeAccountActive(hubId, accountId)) {
+        return false
+      }
       snapshot = loaded
-      updateScopeData(hubId, accountId, (prev) => ({
-        ...prev,
-        conversationsById: {
-          ...prev.conversationsById,
-          [conversationId]: loaded.conversation
-        },
-        messagesByConversationId: {
-          ...prev.messagesByConversationId,
-          [conversationId]: mergeSnapshotMessages(
-            loaded.messages,
-            prev.messagesByConversationId[conversationId] ?? [],
-            { conversationId, tenantId: session.tenantId }
-          )
-        },
-        cursorsByConversationId: {
-          ...prev.cursorsByConversationId,
-          [conversationId]: loaded.resumeCursor
-        },
-        ...(loaded.relayState
-          ? {
-              relayStateByConversationId: {
-                ...(prev.relayStateByConversationId ?? {}),
-                [conversationId]: loaded.relayState
-              }
-            }
-          : {})
-      }))
+      const fresh = isLatestSnapshotRequest(scopeKey, conversationId, snapReqSeq)
+      if (fresh) {
+        latestSnapshotReqSeqByConv.set(`${scopeKey}::${conversationId}`, snapReqSeq)
+        updateScopeData(hubId, accountId, (prev) => {
+          let nextSnapshotErrors = prev.snapshotErrorByConversationId
+          if (nextSnapshotErrors?.[conversationId]) {
+            const copy = { ...nextSnapshotErrors }
+            delete copy[conversationId]
+            nextSnapshotErrors = copy
+          }
+          return {
+            ...prev,
+            conversationsById: {
+              ...prev.conversationsById,
+              [conversationId]: loaded.conversation
+            },
+            messagesByConversationId: {
+              ...prev.messagesByConversationId,
+              [conversationId]: mergeSnapshotMessages(
+                loaded.messages,
+                prev.messagesByConversationId[conversationId] ?? [],
+                { conversationId, tenantId: session.tenantId }
+              )
+            },
+            cursorsByConversationId: {
+              ...prev.cursorsByConversationId,
+              [conversationId]: loaded.resumeCursor
+            },
+            ...(nextSnapshotErrors !== prev.snapshotErrorByConversationId
+              ? { snapshotErrorByConversationId: nextSnapshotErrors }
+              : {}),
+            ...(loaded.relayState
+              ? {
+                  relayStateByConversationId: {
+                    ...(prev.relayStateByConversationId ?? {}),
+                    [conversationId]: loaded.relayState
+                  }
+                }
+              : {})
+          }
+        })
+      }
     } catch (err) {
-      if (err instanceof HubClientError) {
-        pushNotice('error', err.friendlyMessage)
+      const isRevoked = err instanceof HubClientError && isRevokedAuthError(err)
+      if (
+        !isRevoked &&
+        isLatestSnapshotRequest(scopeKey, conversationId, snapReqSeq) &&
+        isScopeAccountActive(hubId, accountId)
+      ) {
+        const errorText =
+          err instanceof HubClientError ? err.friendlyMessage : '无法加载同步会话历史，请稍后重试'
+        updateScopeData(hubId, accountId, (prev) => ({
+          ...prev,
+          snapshotErrorByConversationId: {
+            ...(prev.snapshotErrorByConversationId ?? {}),
+            [conversationId]: errorText
+          }
+        }))
+        if (err instanceof HubClientError) {
+          pushNotice('error', err.friendlyMessage)
+        }
       }
     }
 
@@ -2029,13 +2097,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
       )
     }))
-    if (conversation.latestSeq > 0) {
+    const ackSeq = Math.max(
+      conversation.latestSeq,
+      get().scopedData[scopeKey]?.conversationsById[conversationId]?.latestSeq ?? 0
+    )
+    if (ackSeq > 0) {
       void runAuthed((auth) =>
-        ackHubCursor(auth, conversationId, conversation.latestSeq, conversation.latestSeq)
+        ackHubCursor(auth, conversationId, ackSeq, ackSeq)
       ).catch(() => undefined)
     }
     if (activeWs && activeWsScope === scopeKey) {
-      activeWs.subscribe(conversationId, resumeCursor)
+      const effectiveCursor =
+        get().scopedData[scopeKey]?.cursorsByConversationId[conversationId] ?? resumeCursor
+      activeWs.subscribe(conversationId, effectiveCursor)
     }
     return true
   }
@@ -2990,6 +3064,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                 : prevJob?.cancellationOutcome,
             errorCode:
               typeof payload['errorCode'] === 'string' ? payload['errorCode'] : prevJob?.errorCode,
+            errorMessage:
+              typeof payload['errorMessage'] === 'string'
+                ? payload['errorMessage']
+                : prevJob?.errorMessage,
             acceptedAtMs:
               typeof payload['acceptedAtMs'] === 'number'
                 ? payload['acceptedAtMs']
@@ -3018,7 +3096,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       if (!isTransient && get().getActiveScopeKey() === scopeKey &&
           get().getActiveScopedData()?.activeConversationId === targetConvId &&
           typeof state === 'string' && typeof targetDisplayName === 'string') {
-        const notice = formatRelayJobToastNotice(targetDisplayName, state)
+        const notice = formatRelayJobToastNotice(
+          targetDisplayName,
+          state,
+          typeof payload['errorCode'] === 'string' ? payload['errorCode'] : undefined,
+          typeof payload['errorMessage'] === 'string' ? payload['errorMessage'] : undefined
+        )
         if (notice) {
           pushNotice(notice.kind, notice.message)
         }
@@ -3498,6 +3581,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         typeof ev.payload['title'] === 'string' && ev.payload['title'].trim()
           ? ev.payload['title'].trim()
           : frame.conversationId
+      recordLocalConversationOpened(scopeKey, frame.conversationId)
       updateScopeData(hubId, accountId, (prev) => {
         if (prev.previews.some((p) => p.conversationId === frame.conversationId)) {
           return prev
@@ -6123,6 +6207,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         collabRefreshDebounceTimers.delete(`${key}::collab`)
       }
       // P0-FE-1: Purge scoped local UI caches on revocation so zero sensitive metadata survives
+      for (const snapKey of latestSnapshotReqSeqByConv.keys()) {
+        if (snapKey.startsWith(`${key}::`)) latestSnapshotReqSeqByConv.delete(snapKey)
+      }
+      localOpenedConvSeqByScope.delete(key)
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
       setPromptTemplatesHubAdapter(null)
@@ -6280,8 +6368,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const convId = conv.conversationId
         // The DM is always stored under the account that asked for it, but never becomes active
         // for another account or after the caller says the user has moved on.
+        const dmScopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+        recordLocalConversationOpened(dmScopeKey, convId)
         const activate =
-          get().getActiveScopeKey() === makeHubScopeKey(profile.hubId, session.accountId) &&
+          get().getActiveScopeKey() === dmScopeKey &&
           (shouldActivate?.() ?? true)
         updateScopeData(profile.hubId, session.accountId, (prev) => {
           const hasPreview = prev.previews.some((p) => p.conversationId === convId)
@@ -6427,6 +6517,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       const accountId = session.accountId
 
       let directorySynced = false
+      const syncStartOpenSeq = localConversationOpenSeq
       const epoch = ++directoryEpoch
       const key = makeHubScopeKey(hubId, accountId)
       // Revocation can start a replacement full sync immediately, before the debounce fires.
@@ -6504,15 +6595,29 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
         updateScopeData(hubId, accountId, (prev) => {
           const liveConvId = prev.activeConversationId
+          const livePreview = liveConvId
+            ? prev.previews.find((p) => p.conversationId === liveConvId)
+            : undefined
+          const openedSeq = liveConvId
+            ? (localOpenedConvSeqByScope.get(activeScopeKeyForSync)?.get(liveConvId) ?? 0)
+            : 0
+          const preserveInFlightLiveConv = Boolean(
+            liveConvId &&
+              !previews.some((p) => p.conversationId === liveConvId) &&
+              prev.conversationsById[liveConvId] &&
+              (openingDirectDmInFlightCount > 0 || openedSeq > syncStartOpenSeq)
+          )
+          const mergedPreviews =
+            preserveInFlightLiveConv && livePreview ? [livePreview, ...previews] : previews
           const resolvedActiveConvId =
             liveConvId &&
-            (previews.some((p) => p.conversationId === liveConvId) ||
+            (mergedPreviews.some((p) => p.conversationId === liveConvId) ||
               Boolean(get().contextWindowsByScope[activeScopeKeyForSync]?.[liveConvId]))
               ? liveConvId
               : nextActiveConvId
           return reprojectScopedDataFromDirectory({
             ...prev,
-            previews,
+            previews: mergedPreviews,
             bots: visible,
             // A failed read keeps the last list for display, but says nothing about deleted groups.
             ...(botGroups ? { botGroups } : {}),
@@ -6565,45 +6670,84 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const effectiveActiveConvId =
           get().scopedData[activeScopeKeyForSync]?.activeConversationId ?? nextActiveConvId
         if (effectiveActiveConvId) {
-          const snapshot = await runAuthed((auth) =>
-            fetchConversationSnapshot(auth, effectiveActiveConvId)
-          )
-          const inContextWindow = Boolean(
-            get().contextWindowsByScope[activeScopeKeyForSync]?.[effectiveActiveConvId]
-          )
-          updateScopeData(hubId, accountId, (prev) => ({
-            ...prev,
-            conversationsById: {
-              ...prev.conversationsById,
-              [effectiveActiveConvId]: snapshot.conversation
-            },
-            ...(inContextWindow
-              ? {}
-              : {
-                  messagesByConversationId: {
-                    ...prev.messagesByConversationId,
-                    [effectiveActiveConvId]: mergeSnapshotMessages(
-                      snapshot.messages,
-                      prev.messagesByConversationId[effectiveActiveConvId] ?? [],
-                      { conversationId: effectiveActiveConvId, tenantId: session.tenantId }
-                    )
-                  }
-                }),
-            cursorsByConversationId: {
-              ...prev.cursorsByConversationId,
-              [effectiveActiveConvId]: snapshot.resumeCursor
-            },
-            ...(snapshot.relayState
-              ? {
-                  relayStateByConversationId: {
-                    ...(prev.relayStateByConversationId ?? {}),
-                    [effectiveActiveConvId]: snapshot.relayState
-                  }
+          const snapReqSeq = beginSnapshotRequest(activeScopeKeyForSync, effectiveActiveConvId)
+          try {
+            const snapshot = await runAuthed((auth) =>
+              fetchConversationSnapshot(auth, effectiveActiveConvId)
+            )
+            if (!isScopeAccountActive(hubId, accountId)) {
+              return
+            }
+            const fresh = isLatestSnapshotRequest(activeScopeKeyForSync, effectiveActiveConvId, snapReqSeq)
+            if (fresh) {
+              latestSnapshotReqSeqByConv.set(`${activeScopeKeyForSync}::${effectiveActiveConvId}`, snapReqSeq)
+              const inContextWindow = Boolean(
+                get().contextWindowsByScope[activeScopeKeyForSync]?.[effectiveActiveConvId]
+              )
+              updateScopeData(hubId, accountId, (prev) => {
+                let nextSnapshotErrors = prev.snapshotErrorByConversationId
+                if (nextSnapshotErrors?.[effectiveActiveConvId]) {
+                  const copy = { ...nextSnapshotErrors }
+                  delete copy[effectiveActiveConvId]
+                  nextSnapshotErrors = copy
                 }
-              : {})
-          }))
-          if (activeWs && activeWsScope === activeScopeKeyForSync) {
-            activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
+                return {
+                  ...prev,
+                  conversationsById: {
+                    ...prev.conversationsById,
+                    [effectiveActiveConvId]: snapshot.conversation
+                  },
+                  ...(inContextWindow
+                    ? {}
+                    : {
+                        messagesByConversationId: {
+                          ...prev.messagesByConversationId,
+                          [effectiveActiveConvId]: mergeSnapshotMessages(
+                            snapshot.messages,
+                            prev.messagesByConversationId[effectiveActiveConvId] ?? [],
+                            { conversationId: effectiveActiveConvId, tenantId: session.tenantId }
+                          )
+                        }
+                      }),
+                  cursorsByConversationId: {
+                    ...prev.cursorsByConversationId,
+                    [effectiveActiveConvId]: snapshot.resumeCursor
+                  },
+                  ...(nextSnapshotErrors !== prev.snapshotErrorByConversationId
+                    ? { snapshotErrorByConversationId: nextSnapshotErrors }
+                    : {}),
+                  ...(snapshot.relayState
+                    ? {
+                        relayStateByConversationId: {
+                          ...(prev.relayStateByConversationId ?? {}),
+                          [effectiveActiveConvId]: snapshot.relayState
+                        }
+                      }
+                    : {})
+                }
+              })
+              if (activeWs && activeWsScope === activeScopeKeyForSync) {
+                activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
+              }
+            }
+          } catch (err) {
+            const isRevoked = err instanceof HubClientError && isRevokedAuthError(err)
+            if (
+              !isRevoked &&
+              isLatestSnapshotRequest(activeScopeKeyForSync, effectiveActiveConvId, snapReqSeq) &&
+              isScopeAccountActive(hubId, accountId)
+            ) {
+              const errorText =
+                err instanceof HubClientError ? err.friendlyMessage : '无法加载同步会话历史，请稍后重试'
+              updateScopeData(hubId, accountId, (prev) => ({
+                ...prev,
+                snapshotErrorByConversationId: {
+                  ...(prev.snapshotErrorByConversationId ?? {}),
+                  [effectiveActiveConvId]: errorText
+                }
+              }))
+            }
+            throw err
           }
         }
 
@@ -7242,6 +7386,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             jobPurpose: job.jobPurpose ?? (isDirectDm ? 'direct_dm' : 'group_chat_relay'),
             expiresAtMs: job.expiresAtMs,
             errorCode: job.errorCode,
+            ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
             createdAtMs: Date.now(),
             promptPreview: cleanText.slice(0, 120)
           })

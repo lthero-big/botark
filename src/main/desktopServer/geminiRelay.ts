@@ -33,9 +33,12 @@ export function geminiRelay(
     const routeKey = formatBotRouteKey(lease.targetRoute)
     const accountId = resolveLocalAccountId(accounts, routeKey)
     const text = leasePromptText(lease)
-    if (!accountId || !text.trim() || lease.includesFullHistory !== false ||
+    if (!accountId) {
+      return { outcome: 'failed', errorMessage: 'LOCAL_BINDING_MISSING' }
+    }
+    if (!text.trim() || lease.includesFullHistory !== false ||
         lease.isolatedSessionMode !== 'fresh_session') {
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
     }
 
     const requestedSessionId = (lease.providerSessionId ?? lease.collabProviderSessionId ?? '')?.trim() || ''
@@ -49,13 +52,15 @@ export function geminiRelay(
         providerSessionId: requestedSessionId
       })
       if (!owned) {
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' }
       }
     }
 
     const { sendAndStreamGeminiWebMessage, probeGeminiWebSession } = await import('../gemini-web/geminiWebClient')
     signal.throwIfAborted()
-    if (!(await probeGeminiWebSession(accountId)).signedIn) return { outcome: 'auth_expired' }
+    if (!(await probeGeminiWebSession(accountId)).signedIn) {
+      return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
+    }
     signal.throwIfAborted()
 
     return new Promise((resolve) => {
@@ -116,15 +121,15 @@ export function geminiRelay(
           }
           if (event.error) {
             if (event.error.status === 401 || event.error.status === 403) {
-              finish({ outcome: 'auth_expired' })
+              finish({ outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED', acceptedAtMs })
             } else {
-              finish({ outcome: 'failed' })
+              finish({ outcome: 'failed', errorMessage: 'PROVIDER_TURN_FAILED', acceptedAtMs })
             }
             return
           }
           const finalSessionId = event.sessionId?.trim() || requestedSessionId
           if (!event.text?.trim() || !finalSessionId) {
-            finish({ outcome: 'failed' })
+            finish({ outcome: 'failed', errorMessage: 'PROVIDER_EMPTY_REPLY', acceptedAtMs })
             return
           }
           latchAccepted()
@@ -148,8 +153,11 @@ export function geminiRelay(
         })
         .catch((err: unknown) => {
           const status = err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : 0
-          if (status === 401 || status === 403) finish({ outcome: 'auth_expired' })
-          else finish({ outcome: 'failed' })
+          if (status === 401 || status === 403) {
+            finish({ outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED', acceptedAtMs })
+          } else {
+            finish({ outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED', acceptedAtMs })
+          }
         })
     })
   }

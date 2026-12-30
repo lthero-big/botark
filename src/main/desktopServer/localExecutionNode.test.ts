@@ -70,7 +70,12 @@ it('never uploads a local partition or cookie from an adapter reply', async () =
   }))
   await vi.advanceTimersByTimeAsync(1)
   worker.stop()
-  expect(post).toHaveBeenCalledWith(params, 'complete', { outcome: 'failed' }, 'njl_001')
+  expect(post).toHaveBeenCalledWith(
+    params,
+    'complete',
+    { outcome: 'failed', errorMessage: 'RELAY_SECRET_BLOCKED' },
+    'njl_001'
+  )
   expect(JSON.stringify(post.mock.calls)).not.toContain('synthetic-cookie')
 })
 
@@ -478,4 +483,598 @@ it.each(['newest', params.accessToken])('preserves heartbeat config and token %s
     })
   }
   worker.stop()
+})
+
+it('RHEA-899: single transient heartbeat failure does not abort in-flight execution and completes normally', async () => {
+  vi.useFakeTimers()
+  let claimed = false
+  let heartbeatCount = 0
+  const lease = { ...makeLease(), leaseExpiresAtMs: Date.now() + 60_000, timeoutMs: 60_000 }
+  const post = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [lease] }
+    }
+    if (action === 'heartbeat') {
+      heartbeatCount += 1
+      if (heartbeatCount === 2) {
+        throw new DesktopHubTransportError('http_503', 'temporary upstream hiccup', 503)
+      }
+      return { ok: true, leaseExpiresAtMs: Date.now() + 60_000 }
+    }
+    return { ok: true }
+  })
+  const execute = vi.fn<IsolatedExecutor>(async (_job, signal, report) => {
+    await report({ phase: 'accepted_by_platform', acceptedAtMs: Date.now() })
+    expect(signal.aborted).toBe(false)
+    await new Promise((resolve) => setTimeout(resolve, 12_000))
+    expect(signal.aborted).toBe(false)
+    return { outcome: 'completed', replyText: 'survived-hiccup', providerSessionId: 'iso_ok' }
+  })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', execute]]), post)
+  worker.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(15_000)
+  worker.stop()
+
+  expect(heartbeatCount).toBeGreaterThanOrEqual(3)
+  expect(post).toHaveBeenCalledWith(
+    params,
+    'complete',
+    expect.objectContaining({ outcome: 'completed', replyText: 'survived-hiccup', providerSessionId: 'iso_ok' }),
+    'njl_001'
+  )
+})
+
+it('RHEA-899: aborts execution on 3 consecutive transient heartbeat failures, explicit revoked, or terminal 403', async () => {
+  // Case 1: 3 consecutive transient 502 failures abort execution
+  vi.useFakeTimers()
+  let claimed1 = false
+  let beats1 = 0
+  let aborted1 = false
+  const lease1 = { ...makeLease(), leaseExpiresAtMs: Date.now() + 120_000, timeoutMs: 90_000 }
+  const post1 = vi.fn<typeof postCollabJob>(async (_, action) => {
+    if (action === 'claim') {
+      if (claimed1) return { leases: [] }
+      claimed1 = true
+      return { leases: [lease1] }
+    }
+    if (action === 'heartbeat') {
+      beats1 += 1
+      if (beats1 >= 2) throw new DesktopHubTransportError('http_502', 'bad gateway', 502)
+      return { ok: true, leaseExpiresAtMs: Date.now() + 120_000 }
+    }
+    return { ok: true }
+  })
+  const worker1 = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal) =>
+          await new Promise((resolve) => {
+            signal.addEventListener('abort', () => {
+              aborted1 = true
+              resolve({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+            })
+          })
+      ]
+    ]),
+    post1
+  )
+  worker1.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(35_000)
+  worker1.stop()
+  expect(beats1).toBeGreaterThanOrEqual(3) // 1 initial ok + failed renewals before 30s lease guard aborts
+  expect(aborted1).toBe(true)
+  expect(post1.mock.calls.some(([, action]) => action === 'complete')).toBe(false)
+
+  // Case 2: explicit revoked aborts immediately and does not post complete
+  let claimed2 = false
+  let aborted2 = false
+  const post2 = vi.fn<typeof postCollabJob>(async (_, action, body) => {
+    if (action === 'claim') {
+      if (claimed2) return { leases: [] }
+      claimed2 = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_002', dedupKey: 'b'.repeat(64) }] }
+    }
+    if (action === 'heartbeat' && body.phase === 'streaming') {
+      return { ok: true, revoked: true, cancelRequested: true }
+    }
+    return { ok: true }
+  })
+  const worker2 = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal, report) => {
+          await report({ phase: 'streaming' })
+          aborted2 = signal.aborted
+          return { outcome: 'completed', replyText: 'dropped', providerSessionId: 'iso' }
+        }
+      ]
+    ]),
+    post2
+  )
+  worker2.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(10)
+  worker2.stop()
+  expect(aborted2).toBe(true)
+  expect(post2.mock.calls.some(([, action]) => action === 'complete')).toBe(false)
+})
+
+it('RHEA-899: forwards whitelisted sanitized errorMessage on failed complete and strips non-whitelisted/secret strings', async () => {
+  vi.useFakeTimers()
+  const { worker: w1, post: p1 } = setup(async () => ({
+    outcome: 'failed',
+    errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+  }))
+  await vi.advanceTimersByTimeAsync(10)
+  w1.stop()
+  expect(p1).toHaveBeenCalledWith(
+    params,
+    'complete',
+    { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' },
+    'njl_001'
+  )
+
+  const { worker: w2, post: p2 } = setup(async () => ({
+    outcome: 'failed',
+    errorMessage: 'Bearer sk-live-secret-1234567890 persist:private-partition' as never
+  }))
+  await vi.advanceTimersByTimeAsync(10)
+  w2.stop()
+  expect(p2).toHaveBeenCalledWith(params, 'complete', { outcome: 'failed' }, 'njl_001')
+  expect(JSON.stringify(p2.mock.calls)).not.toContain('sk-live-secret')
+  expect(JSON.stringify(p2.mock.calls)).not.toContain('private-partition')
+})
+
+it('RHEA-899: heartbeat refreshes rotated token on 401 and aborts immediately when 401 persists after refresh', async () => {
+  vi.useFakeTimers()
+  let claimed = false
+  let beatCalls = 0
+  const post = vi.fn<typeof postCollabJob>(async (p, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [{ ...makeLease(), leaseExpiresAtMs: Date.now() + 60_000 }] }
+    }
+    if (action === 'heartbeat') {
+      beatCalls += 1
+      if (p.accessToken === 'synthetic') {
+        throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+      }
+      return { ok: true, leaseExpiresAtMs: Date.now() + 60_000 }
+    }
+    return { ok: true }
+  })
+  const worker = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal) => {
+          expect(signal.aborted).toBe(false)
+          return { outcome: 'completed', replyText: 'rotated-ok', providerSessionId: 'iso_rot' }
+        }
+      ]
+    ]),
+    post
+  )
+  worker.start(params, 'hub', 'acct', 'device', async () => 'rotated_token_2')
+  await vi.advanceTimersByTimeAsync(10)
+  worker.stop()
+
+  expect(beatCalls).toBe(2)
+  expect(post).toHaveBeenCalledWith(
+    expect.objectContaining({ accessToken: 'rotated_token_2' }),
+    'complete',
+    expect.objectContaining({ outcome: 'completed', replyText: 'rotated-ok' }),
+    'njl_001'
+  )
+
+  // Persistent 401 (no newer token) aborts immediately
+  let claimedFail = false
+  const execNever = vi.fn<IsolatedExecutor>()
+  const postFail = vi.fn<typeof postCollabJob>(async (_p, action) => {
+    if (action === 'claim') {
+      if (claimedFail) return { leases: [] }
+      claimedFail = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_401', dedupKey: 'f'.repeat(64) }] }
+    }
+    throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+  })
+  const workerFail = new LocalRelayWorker(new Map([['meta-muse', execNever]]), postFail)
+  workerFail.start(params, 'hub', 'acct', 'device', async () => params.accessToken)
+  await vi.advanceTimersByTimeAsync(10)
+  workerFail.stop()
+  expect(execNever).not.toHaveBeenCalled()
+})
+
+it('RHEA-902 P1-1: never redirects old reply or leaseId to a new Hub when switching Hub before 401 returns or during readToken()', async () => {
+  vi.useFakeTimers()
+  const hubAParams: PostExecutionNodeStatusParams = {
+    ...params,
+    endpointUrl: 'https://hub-a.example.test',
+    nodeId: 'node-a',
+    accessToken: 'tok-a-1'
+  }
+  const hubBParams: PostExecutionNodeStatusParams = {
+    ...params,
+    endpointUrl: 'https://hub-b.example.test',
+    nodeId: 'node-b',
+    accessToken: 'tok-b-1'
+  }
+
+  // Timing 1: switch to Hub B BEFORE Hub A's 401 response arrives on `complete`
+  let claimed1 = false
+  let rejectComplete1!: (err: Error) => void
+  const hubBRequests1: Array<{ action: string; body: Record<string, unknown>; leaseId?: string }> = []
+  const post1 = vi.fn<typeof postCollabJob>(async (p, action, body, leaseId) => {
+    if (p.endpointUrl === hubBParams.endpointUrl) {
+      if (action !== 'claim') hubBRequests1.push({ action, body, leaseId })
+      return { leases: [] }
+    }
+    if (action === 'claim') {
+      if (claimed1) return { leases: [] }
+      claimed1 = true
+      return {
+        leases: [
+          {
+            ...makeLease(),
+            leaseId: 'njl_00a1',
+            dedupKey: '1'.repeat(64),
+            targetRoute: { hubId: 'hub-a', accountId: 'acct', botId: 'bot', providerId: 'meta-muse' }
+          }
+        ]
+      }
+    }
+    if (action === 'complete') {
+      return await new Promise((_, reject) => {
+        rejectComplete1 = reject
+      })
+    }
+    return { ok: true }
+  })
+  const worker1 = new LocalRelayWorker(
+    new Map([['meta-muse', async () => ({ outcome: 'completed', replyText: 'PRIVATE_REPLY_A1', providerSessionId: 'sess_a1' })]]),
+    post1
+  )
+  worker1.start(
+    { ...hubAParams, exposedBotKeys: ['hub-a::meta-muse::acct::bot'] },
+    'hub-a',
+    'acct',
+    'dev-a',
+    async () => 'tok-a-2'
+  )
+  await vi.advanceTimersByTimeAsync(10)
+  // User switches to Hub B before Hub A's 401 arrives
+  worker1.start(
+    { ...hubBParams, exposedBotKeys: ['hub-b::meta-muse::acct::bot'] },
+    'hub-b',
+    'acct',
+    'dev-b',
+    async () => 'tok-b-2'
+  )
+  rejectComplete1(new DesktopHubTransportError('relay_rejected', 'unauthorized', 401))
+  await vi.advanceTimersByTimeAsync(10)
+  worker1.stop()
+  expect(hubBRequests1).toEqual([])
+  expect(JSON.stringify(post1.mock.calls.filter(([p]) => p.endpointUrl === hubBParams.endpointUrl))).not.toContain('PRIVATE_REPLY_A1')
+
+  // Timing 2: switch to Hub B WHILE `await readToken()` is pending on Hub A's 401 retry
+  let claimed2 = false
+  let releaseReadToken!: (tok: string) => void
+  const hubBRequests2: Array<{ action: string; body: Record<string, unknown>; leaseId?: string }> = []
+  const post2 = vi.fn<typeof postCollabJob>(async (p, action, body, leaseId) => {
+    if (p.endpointUrl === hubBParams.endpointUrl) {
+      if (action !== 'claim') hubBRequests2.push({ action, body, leaseId })
+      return { leases: [] }
+    }
+    if (action === 'claim') {
+      if (claimed2) return { leases: [] }
+      claimed2 = true
+      return {
+        leases: [
+          {
+            ...makeLease(),
+            leaseId: 'njl_00a2',
+            dedupKey: '2'.repeat(64),
+            targetRoute: { hubId: 'hub-a', accountId: 'acct', botId: 'bot', providerId: 'meta-muse' }
+          }
+        ]
+      }
+    }
+    if (action === 'complete') {
+      throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+    }
+    return { ok: true }
+  })
+  const worker2 = new LocalRelayWorker(
+    new Map([['meta-muse', async () => ({ outcome: 'completed', replyText: 'PRIVATE_REPLY_A2', providerSessionId: 'sess_a2' })]]),
+    post2
+  )
+  worker2.start(
+    { ...hubAParams, exposedBotKeys: ['hub-a::meta-muse::acct::bot'] },
+    'hub-a',
+    'acct',
+    'dev-a',
+    () => new Promise<string>((resolve) => { releaseReadToken = resolve })
+  )
+  await vi.advanceTimersByTimeAsync(10)
+  // Now Hub A's 401 is waiting on readToken(); switch to Hub B before readToken resolves!
+  worker2.start(
+    { ...hubBParams, exposedBotKeys: ['hub-b::meta-muse::acct::bot'] },
+    'hub-b',
+    'acct',
+    'dev-b',
+    async () => 'tok-b-2'
+  )
+  releaseReadToken('tok-a-rotated-late')
+  await vi.advanceTimersByTimeAsync(10)
+  worker2.stop()
+  expect(hubBRequests2).toEqual([])
+  expect(JSON.stringify(post2.mock.calls.filter(([p]) => p.endpointUrl === hubBParams.endpointUrl))).not.toContain('PRIVATE_REPLY_A2')
+})
+
+it('RHEA-902 P2-2: readToken() throwing on heartbeat 401 rethrows original 401 and aborts before running adapter', async () => {
+  vi.useFakeTimers()
+  let claimed = false
+  const execNever = vi.fn<IsolatedExecutor>()
+  const post = vi.fn<typeof postCollabJob>(async (_p, action) => {
+    if (action === 'claim') {
+      if (claimed) return { leases: [] }
+      claimed = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_00b1', dedupKey: '7'.repeat(64) }] }
+    }
+    throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+  })
+  const worker = new LocalRelayWorker(new Map([['meta-muse', execNever]]), post)
+  worker.start(params, 'hub', 'acct', 'device', async () => {
+    throw new Error('keychain locked')
+  })
+  await vi.advanceTimersByTimeAsync(10)
+  worker.stop()
+  expect(execNever).not.toHaveBeenCalled()
+})
+
+it('RHEA-902 P2-1 & P2-3: 500ms streaming 502 blips over 2s do not abort execution, while hung renewal aborts via local monotonic lease guard', async () => {
+  vi.useFakeTimers()
+  // Case A (P2-1): 4 consecutive 500ms streaming updates hit 502 (Hub ~2s restart), then recover -> completes!
+  let claimedA = false
+  let streamingBeatsA = 0
+  const postA = vi.fn<typeof postCollabJob>(async (_p, action, body) => {
+    if (action === 'claim') {
+      if (claimedA) return { leases: [] }
+      claimedA = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_00c1', dedupKey: '8'.repeat(64), leaseExpiresAtMs: Date.now() + 35_000, timeoutMs: 60_000 }] }
+    }
+    if (action === 'heartbeat' && body.phase === 'streaming') {
+      streamingBeatsA += 1
+      if (streamingBeatsA <= 4) {
+        throw new DesktopHubTransportError('http_502', 'hub restarting', 502)
+      }
+    }
+    return { ok: true }
+  })
+  const workerA = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal, report) => {
+          for (let i = 1; i <= 5; i++) {
+            await report({ phase: 'streaming', progressPreview: `chunk ${i}`, progressPhase: 'streaming' })
+            expect(signal.aborted).toBe(false)
+            await new Promise((r) => setTimeout(r, 550))
+          }
+          expect(signal.aborted).toBe(false)
+          return { outcome: 'completed', replyText: 'survived-streaming-502', providerSessionId: 'iso_stream' }
+        }
+      ]
+    ]),
+    postA
+  )
+  workerA.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(3_500)
+  workerA.stop()
+  expect(streamingBeatsA).toBe(5)
+  expect(postA).toHaveBeenCalledWith(
+    params,
+    'complete',
+    expect.objectContaining({ outcome: 'completed', replyText: 'survived-streaming-502' }),
+    'njl_00c1'
+  )
+
+  // Case B (P2-3): even if server leaseExpiresAtMs is skewed +10min ahead and heartbeat hangs forever,
+  // local monotonic lease guard aborts before 35s lease TTL expires.
+  let claimedB = false
+  let beatCallsB = 0
+  let abortedB = false
+  const postB = vi.fn<typeof postCollabJob>(async (_p, action) => {
+    if (action === 'claim') {
+      if (claimedB) return { leases: [] }
+      claimedB = true
+      return {
+        leases: [
+          {
+            ...makeLease(),
+            leaseId: 'njl_00c2',
+            dedupKey: '9'.repeat(64),
+            leaseExpiresAtMs: Date.now() + 600_000, // skewed server clock
+            timeoutMs: 90_000
+          }
+        ]
+      }
+    }
+    beatCallsB += 1
+    if (beatCallsB <= 2) {
+      return { ok: true }
+    }
+    // Subsequent 10s lease renewals hang indefinitely
+    return await new Promise(() => {})
+  })
+  const workerB = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal, report) => {
+          await report({ phase: 'accepted_by_platform', acceptedAtMs: Date.now() })
+          return await new Promise((resolve) => {
+            signal.addEventListener('abort', () => {
+              abortedB = true
+              resolve({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+            })
+          })
+        }
+      ]
+    ]),
+    postB
+  )
+  workerB.start(params, 'hub', 'acct')
+  await vi.advanceTimersByTimeAsync(31_000)
+  expect(abortedB).toBe(true)
+  workerB.stop()
+})
+
+it('RHEA-904 P2-2: complete retries 401 with rotated token after cancel or timeout aborts controller, while still blocking cross-Hub redirect', async () => {
+  vi.useFakeTimers()
+
+  // Case 1: Cancelled execution (controller aborted) -> complete gets 401 -> retries with rotated token on same pinnedTarget
+  let claimedCancel = false
+  let cancelCompleteCalls = 0
+  const cancelPost = vi.fn<typeof postCollabJob>(async (p, action, body) => {
+    if (action === 'claim') {
+      if (claimedCancel) return { leases: [] }
+      claimedCancel = true
+      return { leases: [{ ...makeLease(), leaseId: 'njl_00d1', dedupKey: 'c'.repeat(64) }] }
+    }
+    if (action === 'heartbeat' && body.phase === 'streaming') {
+      return { ok: true, cancelRequested: true }
+    }
+    if (action === 'complete') {
+      cancelCompleteCalls += 1
+      if (p.accessToken === 'synthetic') {
+        throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+      }
+      return { ok: true }
+    }
+    return { ok: true }
+  })
+  const cancelWorker = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal, report) => {
+          await report({ phase: 'streaming' })
+          expect(signal.aborted).toBe(true)
+          return { outcome: 'cancelled', cancellationOutcome: 'remote_interrupted' }
+        }
+      ]
+    ]),
+    cancelPost
+  )
+  cancelWorker.start(params, 'hub', 'acct', 'device', async () => 'rotated_cancel_tok')
+  await vi.advanceTimersByTimeAsync(20)
+  cancelWorker.stop()
+  expect(cancelCompleteCalls).toBe(2)
+  expect(cancelPost).toHaveBeenCalledWith(
+    expect.objectContaining({ accessToken: 'rotated_cancel_tok', endpointUrl: params.endpointUrl }),
+    'complete',
+    { outcome: 'cancelled', cancellationOutcome: 'remote_interrupted' },
+    'njl_00d1'
+  )
+
+  // Case 2: Timed-out execution (controller aborted with 'timeout') -> complete gets 401 -> retries with rotated token on same pinnedTarget
+  let claimedTimeout = false
+  let timeoutCompleteCalls = 0
+  const timeoutPost = vi.fn<typeof postCollabJob>(async (p, action) => {
+    if (action === 'claim') {
+      if (claimedTimeout) return { leases: [] }
+      claimedTimeout = true
+      return {
+        leases: [{ ...makeLease(), leaseId: 'njl_00d2', dedupKey: 'd'.repeat(64), timeoutMs: 1_000 }]
+      }
+    }
+    if (action === 'complete') {
+      timeoutCompleteCalls += 1
+      if (p.accessToken === 'synthetic') {
+        throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+      }
+      return { ok: true }
+    }
+    return { ok: true }
+  })
+  const timeoutWorker = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal) =>
+          await new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve({ outcome: 'timeout' }), { once: true })
+          })
+      ]
+    ]),
+    timeoutPost
+  )
+  timeoutWorker.start(params, 'hub', 'acct', 'device', async () => 'rotated_timeout_tok')
+  await vi.advanceTimersByTimeAsync(1_100)
+  timeoutWorker.stop()
+  expect(timeoutCompleteCalls).toBe(2)
+  expect(timeoutPost).toHaveBeenCalledWith(
+    expect.objectContaining({ accessToken: 'rotated_timeout_tok', endpointUrl: params.endpointUrl }),
+    'complete',
+    { outcome: 'timeout' },
+    'njl_00d2'
+  )
+
+  // Case 3: Timeout complete hits 401, user switches Hub during await readToken() -> strict fail-closed, 0 completes to new Hub
+  const hubBParams: PostExecutionNodeStatusParams = {
+    ...params,
+    endpointUrl: 'https://hub-b.example.test',
+    nodeId: 'node-b',
+    accessToken: 'tok-b'
+  }
+  let claimedSwitch = false
+  let releaseRead!: (tok: string) => void
+  const hubBCompletes: Array<unknown> = []
+  const switchPost = vi.fn<typeof postCollabJob>(async (p, action) => {
+    if (p.endpointUrl === hubBParams.endpointUrl) {
+      if (action === 'complete') hubBCompletes.push(p)
+      return { leases: [] }
+    }
+    if (action === 'claim') {
+      if (claimedSwitch) return { leases: [] }
+      claimedSwitch = true
+      return {
+        leases: [{ ...makeLease(), leaseId: 'njl_00d3', dedupKey: 'e'.repeat(64), timeoutMs: 1_000 }]
+      }
+    }
+    if (action === 'complete') {
+      throw new DesktopHubTransportError('relay_rejected', 'unauthorized', 401)
+    }
+    return { ok: true }
+  })
+  const switchWorker = new LocalRelayWorker(
+    new Map([
+      [
+        'meta-muse',
+        async (_job, signal) =>
+          await new Promise((resolve) => {
+            signal.addEventListener('abort', () => resolve({ outcome: 'timeout' }), { once: true })
+          })
+      ]
+    ]),
+    switchPost
+  )
+  switchWorker.start(params, 'hub', 'acct', 'device', () => new Promise<string>((r) => { releaseRead = r }))
+  await vi.advanceTimersByTimeAsync(1_050)
+  switchWorker.start(
+    { ...hubBParams, exposedBotKeys: ['hub-b::meta-muse::acct::bot'] },
+    'hub-b',
+    'acct',
+    'dev-b',
+    async () => 'tok-b-2'
+  )
+  releaseRead('rotated_after_switch')
+  await vi.advanceTimersByTimeAsync(20)
+  switchWorker.stop()
+  expect(hubBCompletes).toEqual([])
 })

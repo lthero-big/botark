@@ -2092,6 +2092,7 @@ export interface HubRelayJobReceipt {
   readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
   readonly expiresAtMs?: number
   readonly errorCode?: string
+  readonly errorMessage?: string
 }
 
 export async function postHubMessage(

@@ -108,9 +108,12 @@ export function museRelay(
     const routeKey = formatBotRouteKey(lease.targetRoute)
     const binding = resolveBinding(bindings, routeKey)
     const text = leasePromptText(lease)
-    if (!binding?.localAccountId?.trim() || !text.trim() || lease.includesFullHistory !== false ||
+    if (!binding?.localAccountId?.trim()) {
+      return { outcome: 'failed', errorMessage: 'LOCAL_BINDING_MISSING' }
+    }
+    if (!text.trim() || lease.includesFullHistory !== false ||
         lease.isolatedSessionMode !== 'fresh_session') {
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
     }
 
     const conversationId = leaseConversationKey(lease)
@@ -124,13 +127,13 @@ export function museRelay(
         providerSessionId: requestedSessionId
       })
       if (!owned) {
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' }
       }
     }
 
     const client = getReadyClient(binding.localAccountId)
     if (!client || !client.gateway.isReady() || client.gateway.phase !== 'ready') {
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'PROVIDER_GATEWAY_NOT_READY' }
     }
 
     if (signal.aborted) {
@@ -149,11 +152,11 @@ export function museRelay(
           return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
         }
         if (err instanceof MuseGatewayError && (err.code === 'signed_out' || err.code === 'cvm_required')) {
-          return { outcome: 'auth_expired' }
+          return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
         }
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
       }
-      if (!sessionId) return { outcome: 'failed' }
+      if (!sessionId) return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
       sessionStore.recordOwnedSession({
         hubId: lease.targetRoute.hubId,
         accountId: lease.targetRoute.accountId,
@@ -216,7 +219,7 @@ export function museRelay(
       )
 
       const replyText = result.text.trim()
-      if (!replyText) return { outcome: 'failed' }
+      if (!replyText) return { outcome: 'failed', errorMessage: 'PROVIDER_EMPTY_REPLY', acceptedAtMs }
       sessionStore.recordOwnedSession({
         hubId: lease.targetRoute.hubId,
         accountId: lease.targetRoute.accountId,
@@ -240,9 +243,9 @@ export function museRelay(
         }
       }
       if (err instanceof MuseGatewayError && (err.code === 'signed_out' || err.code === 'cvm_required')) {
-        return { outcome: 'auth_expired' }
+        return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED', acceptedAtMs }
       }
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED', acceptedAtMs }
     }
   }
 }

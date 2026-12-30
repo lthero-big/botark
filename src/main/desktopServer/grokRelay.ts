@@ -15,7 +15,10 @@ export interface GrokRelayDeps {
   readonly getClient?: (accountId: string) => Promise<GrokConnectClient>
   readonly watchReply?: typeof watchUntilReply
   readonly now?: () => number
+  readonly sessionPollDelayMs?: number
 }
+
+const DEFAULT_SESSION_POLL_DELAY_MS = 100
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -34,6 +37,76 @@ function firstNonEmptyString(rec: Record<string, unknown> | undefined, keys: rea
 
 function isSyntheticGrokDefaultSession(sessionId: string): boolean {
   return !sessionId || sessionId.startsWith('grok-default:')
+}
+
+function isGrokAuthFailure(err: unknown): boolean {
+  return (
+    err instanceof GrokConnectError &&
+    (err.status === 401 ||
+      err.status === 403 ||
+      err.code === 'not-connected' ||
+      err.code === 'unauthenticated' ||
+      err.code === 'permission_denied')
+  )
+}
+
+function extractRawSessionIdField(raw: unknown): string {
+  const root = asRecord(raw)
+  if (!root) return ''
+  const direct = firstNonEmptyString(root, ['sessionId', 'session_id'])
+  if (direct) return direct
+  const nested = asRecord(root['session'])
+  return firstNonEmptyString(nested, ['sessionId', 'session_id'])
+}
+
+function extractGrokSessionId(raw: unknown): string {
+  const id = extractRawSessionIdField(raw)
+  return isSyntheticGrokDefaultSession(id) ? '' : id
+}
+
+/**
+ * Strictly parses `ListGrokBotAgentSessions` response (`{ sessions: [...] }`).
+ * Fail-closed (`{ ok: false }`) if outer structure is unrecognized/non-array or if ANY
+ * entry lacks a valid non-empty `sessionId`/`session_id` (RHEA-904 P2-3).
+ */
+function parseStrictGrokSessionList(
+  raw: unknown
+): { readonly ok: true; readonly ids: string[] } | { readonly ok: false } {
+  const root = asRecord(raw)
+  if (!root || !Array.isArray(root['sessions'])) {
+    return { ok: false }
+  }
+  const ids: string[] = []
+  const seen = new Set<string>()
+  for (const entry of root['sessions'] as unknown[]) {
+    const id = extractRawSessionIdField(entry)
+    if (!id) {
+      return { ok: false }
+    }
+    if (seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return { ok: true, ids }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 function resolveBinding(lookup: GrokBindingLookup, routeKey: string): LocalExecutionBinding | undefined {
@@ -69,11 +142,13 @@ async function resolveAgentId(client: GrokConnectClient, binding: LocalExecution
 }
 
 /**
- * Controlled isolated direct DM relay executor for Grok Bot (`RHEA-768 P1-4`).
+ * Controlled isolated direct DM relay executor for Grok Bot (`RHEA-768 P1-4`, `RHEA-899 P0-1`).
  *
  * Isolation guarantees:
- * - Always creates a fresh session via `StartFreshGrokBotConversation` on turn 1, or resumes
- *   ONLY a 5-tuple whitelisted `providerSessionId` owned by this relay (never `grok-default:*`).
+ * - Always creates a fresh session via `StartFreshGrokBotConversation` on turn 1 (capturing
+ *   direct/nested `sessionId` or exact before/after `ListGrokBotAgentSessions` diff when the RPC
+ *   returns `{}`), or resumes ONLY a 5-tuple whitelisted `providerSessionId` owned by this relay
+ *   (never `grok-default:*` or pre-existing user main threads).
  * - Always passes `suppressBroadcast: true` to `watchUntilReply` so remote DM turns never
  *   leak stream events into the desktop renderer window.
  * - On cancellation, attempts `InterruptGrokBotAgentRun` with real `agent_id` + real `session_id`;
@@ -88,21 +163,24 @@ export function grokRelay(
   const getClient = deps.getClient ?? ((accountId: string) => clientForGrokAccount(accountId))
   const watchReply = deps.watchReply ?? watchUntilReply
   const now = deps.now ?? Date.now
+  const sessionPollDelayMs = deps.sessionPollDelayMs ?? DEFAULT_SESSION_POLL_DELAY_MS
 
   return async (lease, signal, report) => {
     const routeKey = formatBotRouteKey(lease.targetRoute)
     const binding = resolveBinding(bindings, routeKey)
     const text = leasePromptText(lease)
-    if (!binding?.localAccountId?.trim() || !text.trim() || lease.includesFullHistory !== false ||
-        lease.isolatedSessionMode !== 'fresh_session') {
-      return { outcome: 'failed' }
+    if (!binding?.localAccountId?.trim()) {
+      return { outcome: 'failed', errorMessage: 'LOCAL_BINDING_MISSING' }
+    }
+    if (!text.trim() || lease.includesFullHistory !== false || lease.isolatedSessionMode !== 'fresh_session') {
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
     }
 
     const conversationId = leaseConversationKey(lease)
     const requestedSessionId = (lease.providerSessionId ?? lease.collabProviderSessionId ?? '')?.trim() || ''
     if (requestedSessionId) {
       if (isSyntheticGrokDefaultSession(requestedSessionId)) {
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' }
       }
       const owned = sessionStore.hasOwnedSession({
         hubId: lease.targetRoute.hubId,
@@ -112,7 +190,7 @@ export function grokRelay(
         providerSessionId: requestedSessionId
       })
       if (!owned) {
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'RELAY_SESSION_NOT_OWNED' }
       }
     }
 
@@ -120,10 +198,10 @@ export function grokRelay(
     try {
       client = await getClient(binding.localAccountId)
     } catch (err) {
-      if (err instanceof GrokConnectError && (err.status === 401 || err.status === 403 || err.code === 'not-connected')) {
-        return { outcome: 'auth_expired' }
+      if (isGrokAuthFailure(err)) {
+        return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
       }
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'PROVIDER_GATEWAY_NOT_READY' }
     }
 
     if (signal.aborted) {
@@ -134,15 +212,38 @@ export function grokRelay(
     try {
       agentId = await resolveAgentId(client, binding)
     } catch (err) {
-      if (err instanceof GrokConnectError && (err.status === 401 || err.status === 403)) {
-        return { outcome: 'auth_expired' }
+      if (isGrokAuthFailure(err)) {
+        return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
       }
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
     }
-    if (!agentId) return { outcome: 'failed' }
+    if (!agentId) return { outcome: 'failed', errorMessage: 'GROK_AGENT_UNRESOLVED' }
 
     let sessionId = requestedSessionId
     if (!sessionId) {
+      let beforeSessionIds: Set<string>
+      try {
+        const beforeRaw = await client.unary<Record<string, unknown>, Record<string, unknown>>(
+          'ListGrokBotAgentSessions',
+          { agent_id: agentId },
+          'grokbot',
+          signal
+        )
+        const parsedBefore = parseStrictGrokSessionList(beforeRaw)
+        if (!parsedBefore.ok) {
+          return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+        }
+        beforeSessionIds = new Set(parsedBefore.ids)
+      } catch (err) {
+        if (signal.aborted) {
+          return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
+        }
+        if (isGrokAuthFailure(err)) {
+          return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
+        }
+        return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+      }
+
       try {
         const fresh = await client.unary<Record<string, unknown>, Record<string, unknown>>(
           'StartFreshGrokBotConversation',
@@ -150,18 +251,58 @@ export function grokRelay(
           'grokbot',
           signal
         )
-        sessionId = firstNonEmptyString(asRecord(fresh), ['sessionId', 'session_id'])
+        sessionId = extractGrokSessionId(fresh)
       } catch (err) {
         if (signal.aborted) {
           return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
         }
-        if (err instanceof GrokConnectError && (err.status === 401 || err.status === 403)) {
-          return { outcome: 'auth_expired' }
+        if (isGrokAuthFailure(err)) {
+          return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
         }
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
       }
-      if (isSyntheticGrokDefaultSession(sessionId)) {
-        return { outcome: 'failed' }
+
+      if (!sessionId) {
+        try {
+          for (let attempt = 0; attempt < 2 && !sessionId; attempt++) {
+            if (attempt > 0 && sessionPollDelayMs > 0) {
+              await sleepAbortable(sessionPollDelayMs, signal)
+            }
+            const afterRaw = await client.unary<Record<string, unknown>, Record<string, unknown>>(
+              'ListGrokBotAgentSessions',
+              { agent_id: agentId },
+              'grokbot',
+              signal
+            )
+            const parsedAfter = parseStrictGrokSessionList(afterRaw)
+            if (!parsedAfter.ok) {
+              return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+            }
+            const added = parsedAfter.ids.filter(
+              (id) => !isSyntheticGrokDefaultSession(id) && !beforeSessionIds.has(id)
+            )
+            if (added.length === 1) {
+              sessionId = added[0]!
+              break
+            }
+            if (added.length > 1) {
+              // Fail closed: cannot unambiguously prove which session belongs to this relay turn.
+              return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+            }
+          }
+        } catch (err) {
+          if (signal.aborted) {
+            return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
+          }
+          if (isGrokAuthFailure(err)) {
+            return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
+          }
+          return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
+        }
+      }
+
+      if (isSyntheticGrokDefaultSession(sessionId) || beforeSessionIds.has(sessionId)) {
+        return { outcome: 'failed', errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE' }
       }
       sessionStore.recordOwnedSession({
         hubId: lease.targetRoute.hubId,
@@ -195,10 +336,10 @@ export function grokRelay(
       if (signal.aborted) {
         return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
       }
-      if (err instanceof GrokConnectError && (err.status === 401 || err.status === 403)) {
-        return { outcome: 'auth_expired' }
+      if (isGrokAuthFailure(err)) {
+        return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' }
       }
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED' }
     }
 
     try {
@@ -223,14 +364,14 @@ export function grokRelay(
       })
 
       if (watched.turnFailed) {
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'PROVIDER_TURN_FAILED', acceptedAtMs }
       }
       const replyText =
         watched.messages.length > 0
           ? watched.messages.map((m) => m.text.trim()).filter(Boolean).join('\n\n')
           : watched.text.trim()
       if (!replyText) {
-        return { outcome: 'failed' }
+        return { outcome: 'failed', errorMessage: 'PROVIDER_EMPTY_REPLY', acceptedAtMs }
       }
       sessionStore.recordOwnedSession({
         hubId: lease.targetRoute.hubId,
@@ -267,10 +408,10 @@ export function grokRelay(
         }
         return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
       }
-      if (err instanceof GrokConnectError && (err.status === 401 || err.status === 403)) {
-        return { outcome: 'auth_expired' }
+      if (isGrokAuthFailure(err)) {
+        return { outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED', acceptedAtMs }
       }
-      return { outcome: 'failed' }
+      return { outcome: 'failed', errorMessage: 'NODE_EXECUTION_FAILED', acceptedAtMs }
     }
   }
 }

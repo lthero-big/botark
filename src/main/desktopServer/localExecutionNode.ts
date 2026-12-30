@@ -1,5 +1,6 @@
 import { containsLocalSecret } from '@shared/hub/localCredential'
 import type { LocalNodeCollabJobLease } from '@shared/hub/botAvailability'
+import { sanitizeRelayFailureReason, type RelayFailureReasonCode } from '@shared/hub/relayFailureReasons'
 import { formatBotRouteKey } from '@shared/hub/types'
 import { existsSync, realpathSync } from 'node:fs'
 import { hostname } from 'node:os'
@@ -412,6 +413,9 @@ export class LocalExecutionNodeManager {
 const MAX_CONCURRENT_RELAY_JOBS = 4
 const STREAMING_HEARTBEAT_MIN_INTERVAL_MS = 500
 const MAX_PROGRESS_PREVIEW_CHARS = 200
+const MAX_CONSECUTIVE_HEARTBEAT_FAILURES = 3
+const RELAY_LEASE_TTL_MS = 35_000
+const HEARTBEAT_LEASE_SAFETY_MARGIN_MS = 5_000
 
 type Progress = {
   phase: 'dispatching' | 'accepted_by_platform' | 'streaming' | 'waiting_platform_approval'
@@ -423,7 +427,7 @@ type Progress = {
 
 type RelayResult =
   | { outcome: 'completed'; replyText: string; providerSessionId: string; acceptedAtMs?: number }
-  | { outcome: 'failed' | 'timeout' | 'auth_expired'; acceptedAtMs?: number }
+  | { outcome: 'failed' | 'timeout' | 'auth_expired'; acceptedAtMs?: number; errorMessage?: RelayFailureReasonCode }
   | { outcome: 'cancelled'; cancellationOutcome: 'remote_interrupted' | 'local_wait_aborted' | 'queued_cancelled' }
 
 export type IsolatedExecutor = (
@@ -593,7 +597,7 @@ export class LocalRelayWorker {
             const controller = new AbortController()
             this.activeControllers.add(controller)
             try {
-              await this.executeLease(job, params, hub, account, controller, deviceId)
+              await this.executeLease(job, params, hub, account, controller, generation, deviceId)
             } catch {
               controller.abort()
             } finally {
@@ -666,6 +670,7 @@ export class LocalRelayWorker {
     hub: string,
     account: string,
     controller: AbortController,
+    generation: number,
     deviceId?: string
   ): Promise<void> {
     if (controller.signal.aborted) return
@@ -677,6 +682,36 @@ export class LocalRelayWorker {
     if (this.seen.has(job.dedupKey)) return
     this.seen.set(job.dedupKey, now + 300_000)
 
+    // Pin target identity for the lifetime of this lease so switching Hubs/accounts/devices
+    // can never redirect replies, heartbeats, or leaseIds to a different Hub (RHEA-902 P1-1).
+    const pinnedTarget = {
+      generation,
+      hubId: hub,
+      accountId: account,
+      deviceId,
+      endpointUrl: params.endpointUrl,
+      nodeId: params.nodeId,
+      trustedCertPinSha256: params.trustedCertPinSha256
+    }
+    let activeAccessToken = params.accessToken
+    const buildLeaseParams = (accessToken: string): PostExecutionNodeStatusParams => ({
+      ...params,
+      accessToken
+    })
+    const isSamePinnedTarget = (): boolean => {
+      const current = this.params
+      return (
+        this.generation === pinnedTarget.generation &&
+        this.hubId === pinnedTarget.hubId &&
+        this.accountId === pinnedTarget.accountId &&
+        this.deviceId === pinnedTarget.deviceId &&
+        Boolean(current) &&
+        current!.endpointUrl === pinnedTarget.endpointUrl &&
+        current!.nodeId === pinnedTarget.nodeId &&
+        current!.trustedCertPinSha256 === pinnedTarget.trustedCertPinSha256
+      )
+    }
+
     let progress: Progress = { phase: 'dispatching' }
     let pending = Promise.resolve()
     let cancelled = false
@@ -684,8 +719,69 @@ export class LocalRelayWorker {
     let revoked = false
     let latchedAcceptedAtMs: number | undefined
     let lastStreamingBeatAtMs = 0
+    let consecutiveRenewalFailures = 0
 
-    const beat = (next: Progress): Promise<void> => {
+    // Independent local monotonic lease-expiry guard immune to server↔client clock skew (RHEA-902 P2-3).
+    let leaseExpiryTimer: ReturnType<typeof setTimeout> | null = null
+    const resetLeaseExpiryTimer = (ttlMs: number): void => {
+      if (leaseExpiryTimer) clearTimeout(leaseExpiryTimer)
+      const guardMs = Math.max(5_000, ttlMs - HEARTBEAT_LEASE_SAFETY_MARGIN_MS)
+      leaseExpiryTimer = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort('lease_expired')
+        }
+      }, guardMs)
+      leaseExpiryTimer.unref?.()
+    }
+    const initialTtlMs = Math.max(10_000, Math.min(RELAY_LEASE_TTL_MS, job.leaseExpiresAtMs - now))
+    resetLeaseExpiryTimer(initialTtlMs)
+
+    const postWithTokenRefresh = async (
+      action: 'heartbeat' | 'complete',
+      body: Record<string, unknown>
+    ): Promise<Record<string, unknown>> => {
+      if (!isSamePinnedTarget()) {
+        throw new DesktopHubTransportError('target_changed', 'Execution node target changed', 401)
+      }
+      if (this.params && this.params.accessToken !== activeAccessToken) {
+        activeAccessToken = this.params.accessToken
+      }
+      try {
+        return await this.post(buildLeaseParams(activeAccessToken), action, body, job.leaseId)
+      } catch (error: unknown) {
+        if (!(error instanceof DesktopHubTransportError) || error.statusCode !== 401) {
+          throw error
+        }
+        if ((action === 'heartbeat' && controller.signal.aborted) || !isSamePinnedTarget()) {
+          throw error
+        }
+        const readTokenFn = this.readToken
+        const tokenBeforeRead = this.params?.accessToken
+        let stored: string | undefined
+        try {
+          stored = readTokenFn ? await readTokenFn() : this.params?.accessToken
+        } catch {
+          // Never mask a terminal 401 as a transient readToken failure (RHEA-902 P2-2).
+          throw error
+        }
+        if ((action === 'heartbeat' && controller.signal.aborted) || !isSamePinnedTarget()) {
+          throw error
+        }
+        const current = this.params!
+        const heartbeatRotated = current.accessToken !== tokenBeforeRead
+        const nextToken = heartbeatRotated
+          ? current.accessToken
+          : stored && stored !== activeAccessToken
+            ? stored
+            : current.accessToken
+        if (!nextToken || nextToken === activeAccessToken) throw error
+        activeAccessToken = nextToken
+        this.params = { ...current, accessToken: nextToken }
+        return await this.post(buildLeaseParams(activeAccessToken), action, body, job.leaseId)
+      }
+    }
+
+    const sendHeartbeat = (next: Progress, isLeaseRenewal: boolean): Promise<void> => {
       const prevPhase = progress.phase
       const prevApprovalRef = progress.platformApprovalRef
       if (typeof next.acceptedAtMs === 'number' && Number.isFinite(next.acceptedAtMs) && latchedAcceptedAtMs === undefined) {
@@ -693,6 +789,7 @@ export class LocalRelayWorker {
       }
       const nowMs = (params.now ?? Date.now)()
       const isPureStreamingUpdate =
+        !isLeaseRenewal &&
         next.phase === 'streaming' &&
         prevPhase === 'streaming' &&
         !next.platformApprovalRef &&
@@ -706,10 +803,11 @@ export class LocalRelayWorker {
       }
       progress = { ...next, acceptedAtMs: latchedAcceptedAtMs ?? next.acceptedAtMs }
       pending = pending.then(async () => {
-        if (controller.signal.aborted) return
+        if (controller.signal.aborted || !isSamePinnedTarget()) return
         const { phase, platformApprovalRef, progressPreview, progressPhase } = next
         if (platformApprovalRef && containsLocalSecret(platformApprovalRef)) {
-          throw new Error('Rejected approval reference')
+          controller.abort('secret_rejected')
+          return
         }
         const safePreview =
           typeof progressPreview === 'string' && progressPreview.trim() && !containsLocalSecret(progressPreview)
@@ -724,22 +822,48 @@ export class LocalRelayWorker {
             ? { progressPhase: progressPhase.trim().slice(0, 64) }
             : {})
         }
-        const res = await this.post(params, 'heartbeat', body, job.leaseId)
-        if (res['revoked'] || res['cancelRequested']) {
-          revoked = Boolean(res['revoked'])
-          cancelled = !res['revoked']
-          controller.abort()
+        try {
+          const res = await postWithTokenRefresh('heartbeat', body)
+          consecutiveRenewalFailures = 0
+          resetLeaseExpiryTimer(RELAY_LEASE_TTL_MS)
+          if (res['revoked'] || res['cancelRequested']) {
+            revoked = Boolean(res['revoked'])
+            cancelled = !res['revoked']
+            controller.abort()
+          }
+        } catch (error: unknown) {
+          if (controller.signal.aborted) return
+          const isTerminalRejection =
+            error instanceof DesktopHubTransportError &&
+            (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 409)
+          if (isTerminalRejection) {
+            controller.abort()
+            return
+          }
+          // Only count authoritative lease-renewal heartbeats toward the consecutive failure
+          // budget so 500ms streaming updates cannot abort an active turn during a ~1-2s blip (RHEA-902 P2-1).
+          if (isLeaseRenewal) {
+            consecutiveRenewalFailures += 1
+            if (consecutiveRenewalFailures >= MAX_CONSECUTIVE_HEARTBEAT_FAILURES) {
+              controller.abort()
+            }
+          }
         }
-      }).catch(() => controller.abort())
+      })
       return pending
     }
 
+    const beat = (next: Progress): Promise<void> => sendHeartbeat(next, false)
+
     const renewal = setInterval(() => {
-      void beat({
-        phase: progress.phase,
-        acceptedAtMs: latchedAcceptedAtMs ?? progress.acceptedAtMs,
-        platformApprovalRef: progress.platformApprovalRef
-      })
+      void sendHeartbeat(
+        {
+          phase: progress.phase,
+          acceptedAtMs: latchedAcceptedAtMs ?? progress.acceptedAtMs,
+          platformApprovalRef: progress.platformApprovalRef
+        },
+        true
+      )
     }, 10_000)
     const timeout = setTimeout(() => {
       timedOut = true
@@ -748,7 +872,7 @@ export class LocalRelayWorker {
 
     let result: RelayResult
     try {
-      await beat(progress)
+      await sendHeartbeat(progress, true)
       if (controller.signal.aborted) {
         result = timedOut
           ? { outcome: 'timeout', acceptedAtMs: latchedAcceptedAtMs }
@@ -761,20 +885,19 @@ export class LocalRelayWorker {
     } finally {
       clearInterval(renewal)
       clearTimeout(timeout)
+      if (leaseExpiryTimer) {
+        clearTimeout(leaseExpiryTimer)
+        leaseExpiryTimer = null
+      }
     }
 
     await pending
-    if (revoked) return
+    if (revoked || !isSamePinnedTarget()) return
     if (timedOut) {
-      await this.post(
-        params,
-        'complete',
-        {
-          outcome: 'timeout',
-          ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
-        },
-        job.leaseId
-      )
+      await postWithTokenRefresh('complete', {
+        outcome: 'timeout',
+        ...(latchedAcceptedAtMs !== undefined ? { acceptedAtMs: latchedAcceptedAtMs } : {})
+      })
       return
     }
     if (controller.signal.aborted && !cancelled) return
@@ -782,12 +905,20 @@ export class LocalRelayWorker {
       result = { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
     }
     if (result.outcome === 'completed' && (containsLocalSecret(result.replyText) || containsLocalSecret(result.providerSessionId))) {
-      result = { outcome: 'failed' }
+      result = { outcome: 'failed', errorMessage: 'RELAY_SECRET_BLOCKED' }
     }
     const finalAcceptedAtMs =
       (result.outcome === 'completed' || result.outcome === 'timeout' || result.outcome === 'failed' || result.outcome === 'auth_expired')
         ? (result.acceptedAtMs ?? latchedAcceptedAtMs)
         : latchedAcceptedAtMs
+    const whitelistedErrorMessage =
+      result.outcome === 'failed' || result.outcome === 'auth_expired' || result.outcome === 'timeout'
+        ? sanitizeRelayFailureReason(result.errorMessage)
+        : undefined
+    const safeErrorMessage =
+      whitelistedErrorMessage && !containsLocalSecret(whitelistedErrorMessage)
+        ? whitelistedErrorMessage
+        : undefined
     const body = result.outcome === 'completed'
       ? {
           outcome: result.outcome,
@@ -799,8 +930,9 @@ export class LocalRelayWorker {
         ? { outcome: result.outcome, cancellationOutcome: result.cancellationOutcome }
         : {
             outcome: result.outcome,
-            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {})
+            ...(finalAcceptedAtMs !== undefined ? { acceptedAtMs: finalAcceptedAtMs } : {}),
+            ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {})
           }
-    await this.post(params, 'complete', body, job.leaseId)
+    await postWithTokenRefresh('complete', body)
   }
 }
