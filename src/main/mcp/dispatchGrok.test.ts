@@ -26,70 +26,30 @@ describe('dispatchGrok', () => {
     vi.clearAllMocks()
   })
 
-  it('starts a fresh Grok conversation, sends only the task text, and waits for the reply', async () => {
-    mocks.runGrokRpc.mockImplementation(async (req: { op: string; method?: string }) => {
-      if (req.op === 'listTranscriptEntries') return ok({ currentUpdatedSeq: '42' })
-      if (req.op === 'call' && req.method === 'StartFreshGrokBotConversation') return ok({})
-      if (req.op === 'sendUserMessage') return ok({ delivery: 1 })
-      if (req.op === 'watchUntilReply') {
-        return ok({
-          text: 'Latest reply',
-          messages: [{ text: 'Part one.' }, { text: 'Part two.' }]
-        })
-      }
-      throw new Error(`Unexpected op ${req.op}`)
+  it('RHEA-919 P1-9 / Gap 1: rejects BEFORE calling StartFreshGrokBotConversation or sendUserMessage (zero upstream RPCs)', async () => {
+    mocks.runGrokRpc.mockImplementation(async () => {
+      throw new Error('runGrokRpc must NEVER be called by runDelegatedGrokTask')
     })
 
     const controller = new AbortController()
-    const result = await runDelegatedGrokTask(
-      { accountId: 'acc-1', agentId: 'agent-1' },
-      'Summarize today’s AI news in Chinese',
-      controller.signal
-    )
-    expect(result).toBe('Part one.\n\nPart two.')
+    await expect(
+      runDelegatedGrokTask(
+        { accountId: 'acc-1', agentId: 'agent-1' },
+        'Summarize today’s AI news in Chinese',
+        controller.signal
+      )
+    ).rejects.toThrow(/does not support isolated fresh sessions/i)
 
-    const ops = mocks.runGrokRpc.mock.calls.map(([req]) => req)
-    expect(ops[0]).toMatchObject({ op: 'listTranscriptEntries', accountId: 'acc-1', agentId: 'agent-1', watermarkOnly: true })
-    expect(ops[1]).toEqual({
-      accountId: 'acc-1',
-      op: 'call',
-      method: 'StartFreshGrokBotConversation',
-      params: { agent_id: 'agent-1' }
-    })
-    expect(ops[2]).toMatchObject({
-      op: 'sendUserMessage',
-      accountId: 'acc-1',
-      agentId: 'agent-1',
-      text: 'Summarize today’s AI news in Chinese'
-    })
-    expect(ops[2].attachments).toBeUndefined()
-    expect(ops[3]).toMatchObject({
-      op: 'watchUntilReply',
-      accountId: 'acc-1',
-      agentId: 'agent-1',
-      afterMessageId: ops[2].messageId,
-      afterUpdatedSeq: '42'
-    })
+    expect(mocks.runGrokRpc).not.toHaveBeenCalled()
   })
 
-  it('surfaces Grok send refusals and failed turns as errors', async () => {
-    mocks.runGrokRpc.mockImplementation(async (req: { op: string }) => {
-      if (req.op === 'listTranscriptEntries') return ok({})
-      if (req.op === 'call') return ok({})
-      if (req.op === 'sendUserMessage') return { ok: false, status: 422, message: 'Message refused' }
-      return ok({})
-    })
+  it('aborts immediately when signal is already aborted with zero upstream RPCs', async () => {
+    const controller = new AbortController()
+    controller.abort()
     await expect(
-      runDelegatedGrokTask({ accountId: 'a', agentId: 'b' }, 'hi', new AbortController().signal)
-    ).rejects.toThrow('Message refused')
-
-    mocks.runGrokRpc.mockImplementation(async (req: { op: string }) => {
-      if (req.op === 'watchUntilReply') return ok({ text: '', messages: [], turnFailed: { code: 'TURN_FAILED', summary: 'Agent crashed' } })
-      return ok({})
-    })
-    await expect(
-      runDelegatedGrokTask({ accountId: 'a', agentId: 'b' }, 'hi', new AbortController().signal)
-    ).rejects.toThrow('Agent crashed')
+      runDelegatedGrokTask({ accountId: 'a', agentId: 'b' }, 'hi', controller.signal)
+    ).rejects.toThrow()
+    expect(mocks.runGrokRpc).not.toHaveBeenCalled()
   })
 
   it('lists agents per signed-in account without exposing credentials', async () => {

@@ -75,17 +75,14 @@
 
 ### 3.3 `grok`（Grok Bot / xAI Sand）
 - **私聊 / 群聊**：均支持（`model.ts:435`、`roomStore.ts:1167-1176`）。
-- **会话持久性**：协议层面为 `stateful`（支持 `StartFreshGrokBotConversation` 返回 `sessionId`，见 `src/main/mcp/dispatchGrok.ts:78-89` 与 `src/main/grok/connectClient.ts:531`），但存在 **P0 实证实现缺口**：
-  - `GrokBotAdapter.sendMessage()` 在 `src/adapters/grokbot/GrokBotAdapter.ts:590,695` 仅传入 `message.sessionId ?? ''`，且 `SendReceipt` **未返回 `sessionId`**；
-  - `roomStore.ts:1231-1262` 也未为 Grok 调用 `StartFreshGrokBotConversation`；
-  - 结果：`roomStore.ts:1723-1727` 的 `hasSession` 为 `false`，导致 Grok 在群聊中每轮 `cursor` 被重置为 `0`。修复该缺口前，能力注册表中 `returnsStableSessionId: false`、`supportsStatefulCursor('grok') === false`。
+- **会话持久性（RHEA-914 / RHEA-919 / RHEA-937 实证更正）**：协议层面为 `stateful`，但真机已证实上游 `StartFreshGrokBotConversation` 返回 `HTTP 400 failed_precondition`（`"Reset is not available for this conversation."`），且 `ListGrokBotAgentSessions` 对主会话返回 `{}`，因此 Grok **不支持独立隔离会话或会话轮转**（`canRotateSession: false`、`isolatedDelegation: 'none'`、`returnsStableSessionId: false`、`supportsStatefulCursor('grok') === false`）。
 - **流式 / 取消 / 引用 / 附件 / 工具审批**：
   - 流式：`⚠️` 主进程通过 ConnectRPC `WatchGrokBotTranscripts` 推送 `grok.onEvent` 流式帧，`roomStore.ts:1167-1176` 直接监听 IPC；但 `GrokBotAdapter` 本身未向 `AdapterEvent` 转发 `message_delta`（`GrokBotAdapter.ts:293-301`）。
-  - 取消：`AbortSignal` 中断 watch 等待，`platformCancel.ts:7-19` 调用 `InterruptGrokBotAgentRun`（`GrokBotAdapter.ts:601-603`）。
-  - 引用：`✅` **全部 14 个平台中唯一原生支持 `replyToId` / `replyQuote` 的适配器**（`GrokBotAdapter.ts:639`、`grokRpc.ts:784-785`、`connectClient.ts:516-528`）。
+  - 取消：`AbortSignal` 中断 watch 等待，`platformCancel.ts:7-19` 调用 `InterruptGrokBotAgentRun`（`GrokBotAdapter.ts:601-603`）；主会话跨端直聊取消时需告知用户 Grok 可能仍会完成并保留该条消息。
+  - 引用：`✅` 本地直聊原生支持 `replyToId` / `replyQuote`（`GrokBotAdapter.ts:639`、`grokRpc.ts:784-785`、`connectClient.ts:516-528`）；Hub 主会话跨端直聊为遵守零静默注入不将引用摘录写入官方对话。
   - 附件：`✅` 支持 `dataBase64` 附件列表（`GrokBotAdapter.ts:633-639`）。
   - 工具/审批：`✅` 完整实现 `listApprovals` / `decideApproval` / `selectOptionWidget` / `grok_form`（`GrokBotAdapter.ts:709-825`）。
-  - 隔离执行：PeerSync `isolatedRun` 显式拒绝（`isolated-adapters.ts:21`），但 `dispatchGrok.ts:78-115` 已实证支持每次委派调用 `StartFreshGrokBotConversation` 开新会话（`fresh-session`，且已接线 `dispatchServer.ts`）。
+  - 隔离执行：PeerSync `isolatedRun` 显式拒绝（`isolated-adapters.ts:21`）；`dispatchGrok.ts` 与 `grokRelay.ts` 已对隔离新会话/自动化 MCP 委派 fail-closed 拒绝（零 `StartFresh` 调用）。跨端直聊仅支持按方案 B 逐 Bot 显式授权后的本人官方主会话直聊（`sessionKind: 'main'`、`owner_only`、仅本人手动发送）。
 - **原生 MCP 客户端**：`✅` Grok Bot 协议原生支持自定义 MCP 服务器、OAuth 回调与 MCP Elicitation 表单（`connectClient.ts:506,536` `renders_mcp_elicitation_forms: true`；`docs/grokbot-protocol/protocol.md:75,125-128`；`docs/grokbot-protocol/samples/grokbot_service_methods_full.json:663-1200` `GetGrokBotAgentCustomMcp` / `UpdateGrokBotAgentCustomMcp`）。
 - **认证与合规边界**：官方 Sand OAuth PKCE 登录与 `/oauth/token` 刷新（`src/main/grok/grokSandAuth.ts:3,65,598-612`），凭据加密存本地 `safeStorage`，渲染进程不接触明文 Bearer Token（`GrokBotAdapter.ts:386`）。
 
@@ -231,7 +228,7 @@
 | 平台 | 作为**发起方**（原生调外部 MCP） | 作为**被委派目标方**（独立隔离会话） | 现状结论 |
 | :--- | :--- | :--- | :--- |
 | **Dot** | ✅ **已验证支持**（ChatGPT / Dot Developer Mode Custom MCP Connector，Streamable HTTP + Bearer/OAuth，`docs/dispatch-mcp/README.md:77-83`） | ❌ Calpico 默认单房间，无低成本无历史隔离调用；仅原生 Codex 模式有 `thread/start` | **最适合作为外部 MCP 发起方**；作为被委派方需显式会话隔离设计 |
-| **Grok Bot** | ✅ 协议原生支持 Custom MCP（`GetGrokBotAgentCustomMcp` / `UpdateGrokBotAgentCustomMcp`，但 BotArk UI 尚未接线配置） | ✅ **已验证支持且已接线**：`dispatchGrok.ts:78-115` 每次调用 `StartFreshGrokBotConversation` 开新对话 | **`Dot → Grok` 已闭环打通** |
+| **Grok Bot** | ✅ 协议原生支持 Custom MCP（`GetGrokBotAgentCustomMcp` / `UpdateGrokBotAgentCustomMcp`，但 BotArk UI 尚未接线配置） | ❌ **不支持独立隔离会话（RHEA-914 / RHEA-919 实证更正）**：上游 `StartFreshGrokBotConversation` 返回 `400 failed_precondition`，`dispatchGrok.ts` 已在调用前 fail-closed 拒绝（零 `StartFresh`），不可作为自动/MCP 隔离委派目标 | **仅支持逐 Bot 显式授权的本人主会话跨端直聊，不作为后台/MCP 被委派目标** |
 | **Meta Muse** | ❌ **不支持 / 未验证**（仅有私有 `connectors.list`，无标准外部 MCP 客户端） | ⚠️ **需显式桥接**：支持 `session.start` + `chat.stream` 开独立会话（`museSessionManager.ts:2053`），但需补齐主进程无渲染器直调路径并处理 `egress.approvals` | **`Dot → Muse` 可行，需扩展 `dispatchServer` 执行器** |
 | **Gemini (API Key)** | ❌ **不支持**（纯无状态 REST API，非 MCP 宿主） | ✅ **最洁净的隔离目标**：已有 `isolatedGeminiComplete`（零历史、零工具、零附件、`AbortSignal` 可取消，`geminiClient.ts:159-172`） | **`Dot → Gemini` 改造成本最低，立即可桥接** |
 | **Gemini Web** | ❌ **不支持**（消费级网页 UI，仅支持 Gems 与 Google 关联服务） | ⚠️ **需显式桥接**：主进程 `geminiWebClient.ts` 传 `sessionId: undefined` 可开新云端对话，但依赖有效 Google Cookie 且取消仅中止本地流、无远端中断 RPC | **`Dot → Gemini Web` 可降级支持，需明确登录态失效与无远端取消限制** |
@@ -251,7 +248,7 @@
 
 1. **扩展目标标识与能力查询**：将 `DispatchAgentTarget` 升级为 `{ platformId: PlatformId; accountId: string; agentId?: string }`（向后兼容旧数据默认 `platformId: 'grok'`），并用 `src/adapters/capabilities.ts` 的 `supportsDelegationTarget(platformId)` 过滤可暴露给外部委派的平台（自动排除 `orca`、`today`、`ds-bot`、`cue`、Calpico `dot` 等不具备隔离会话能力的平台）。
 2. **在 `dispatchIpc.ts` 引入按 `platformId` 路由的 `DispatchExecutorRegistry`**：
-   - **`grok`**：保留现有 `runDelegatedGrokTask`（`StartFreshGrokBotConversation` → `sendUserMessage` → `watchUntilReply`）。
+   - **`grok`**：`runDelegatedGrokTask` 已按 RHEA-919 P1-9 fail-closed 禁用（上游 `StartFreshGrokBotConversation` 不可用，`isolatedDelegation: 'none'`），不接入自动/MCP 委派目标；跨端直聊走方案 B 逐 Bot 显式授权的官方主会话（`sessionKind: 'main'`）。
    - **`gemini`（以及 `qwen` / `doubao`）**：直接复用 `isolatedGeminiComplete(accountId, task, signal)`（`src/main/gemini/geminiClient.ts:159-167`）。**零渲染器依赖、零历史泄露、原生支持 `AbortSignal`、支持并行调用**，是最小改造样板。
    - **`meta-muse`**：主进程直接复用 `MuseSessionManager`（`session.start` 开独立会话 → `chat.stream` 收集回复 → 取消时调用 `chat.stop_turn`）。**必须处理的边界**：若 Muse 在委派期间触发 `egress.approvals`，需把审批卡片路由到 BotArk Decision Inbox，未获批准前不放行高风险外联；若账号离线/未登录，返回可恢复错误而非伪造结果。
    - **`gemini-web`**：主进程复用 `geminiWebClient.ts` 发送 `sessionId: undefined` 创建独立云端对话并返回文本结果。**必须声明的降级边界**：(a) Cookie 过期时明确返回 `not_authenticated` 并引导重登；(b) `AbortSignal` 仅中止本地流接收，无法保证远端立即停止生成；(c) 并发受限于同一账号的 Google 会话速率限制。

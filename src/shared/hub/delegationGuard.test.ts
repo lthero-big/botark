@@ -398,14 +398,27 @@ describe('delegationGuard — sealing all 4 bypass vectors (budget, fan-out, sco
     )
     expect(withExcerpt.decision).toBe('require_approval')
 
-    // 3. Target with write/tool capability (`bot_grok_work`, isReadOnly: false) NEVER bypasses approval via lease!
-    const writeTargetLease: DelegationScopedLease = { ...validLease, targetBotId: 'bot_grok_work' }
-    const writeTarget = evaluateDelegationGuard(
+    // 3. Grok (`isolatedDelegation: 'none'`, RHEA-919 Gap 2) is denied as an isolated delegation target;
+    //    a write/tool-capable target with fresh-session isolation (`isReadOnly: false`) NEVER bypasses approval via lease!
+    const grokDenied = evaluateDelegationGuard(
       makeRequest({ targetBotId: 'bot_grok_work' }),
       {
         directory: dir,
         verifiedHumanTurnTrigger: true,
-        scopedLeases: [writeTargetLease]
+        scopedLeases: [{ ...validLease, targetBotId: 'bot_grok_work' }]
+      }
+    )
+    expect(grokDenied.decision).toBe('deny')
+
+    const writeMuseDir = dir.map((b) =>
+      b.botId === 'bot_muse_design' ? { ...b, isReadOnly: false } : b
+    )
+    const writeTarget = evaluateDelegationGuard(
+      makeRequest({ targetBotId: 'bot_muse_design' }),
+      {
+        directory: writeMuseDir,
+        verifiedHumanTurnTrigger: true,
+        scopedLeases: [validLease]
       }
     )
     expect(writeTarget.decision).toBe('require_approval')

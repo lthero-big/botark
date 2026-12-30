@@ -2494,7 +2494,7 @@ export const useBotStore = create<BotHubState>()(
         return
       }
       if (!isCurrentSession(bot, selection)) return
-      if (!result.ok) throw new Error(result.message)
+      if (!result.ok) throw new Error(result.message || 'Grok does not support starting a fresh conversation here.')
       setFreshSession(bot, undefined)
       get().setSelectedAgent(botId, bot.selectedAgentId)
     },

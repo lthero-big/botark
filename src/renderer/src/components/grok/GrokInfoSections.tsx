@@ -8,8 +8,10 @@ import { Button } from '@/components/ui/Button'
 import { TextInput } from '@/components/ui/Field'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
+import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
 import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { t } from '@/lib/i18n'
 
 async function callGrok(
@@ -718,11 +720,14 @@ function GrokSessionsInspector({
 }) {
   useDesktopLocale()
   const setSelectedAgent = useBotStore((s) => s.setSelectedAgent)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const mainSessionAuthorized = isLocalBotMainSessionAuthorized(botId, hubScope)
   const [sessions, setSessions] = useState<
     Array<{ sessionId: string; kind: string; updatedAtMs: number }>
   >([])
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [confirmFresh, setConfirmFresh] = useState(false)
   const [error, setError] = useState<string>()
   const [hint, setHint] = useState<string>()
 
@@ -757,7 +762,12 @@ function GrokSessionsInspector({
 
   const startFresh = async () => {
     if (!agentId) return
+    if (mainSessionAuthorized && !confirmFresh) {
+      setConfirmFresh(true)
+      return
+    }
     setBusy(true)
+    setConfirmFresh(false)
     setError(undefined)
     setHint(undefined)
     try {
@@ -797,13 +807,43 @@ function GrokSessionsInspector({
       <div className="flex flex-col gap-2 text-[12px]">
         {error && <p className="text-status-error">{desktopNotice(error)}</p>}
         {hint && <p className="text-ink-secondary">{desktopNotice(hint)}</p>}
+        {confirmFresh && mainSessionAuthorized && (
+          <div
+            data-testid="grok-start-fresh-strong-confirm"
+            className="rounded-lg border border-line bg-canvas p-2 text-[11.5px] text-ink-secondary"
+          >
+            <p>
+              {desktopCopy(
+                '当前 Bot 已开启主会话跨端直聊，且上游 Grok 通常不支持重置主会话。确定仍要尝试开启新对话吗？',
+                'This bot has cross-device main-session direct DM enabled, and upstream Grok usually rejects resets. Continue anyway?'
+              )}
+            </p>
+            <div className="mt-1.5 flex gap-1.5">
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => void startFresh()}>
+                {desktopCopy('仍要尝试', 'Continue anyway')}
+              </Button>
+              <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmFresh(false)}>
+                {desktopCopy('取消', 'Cancel')}
+              </Button>
+            </div>
+          </div>
+        )}
         <div className="flex flex-wrap gap-1.5">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={busy || !agentId}
-            onClick={() => void startFresh()}
-          >{desktopCopy("+ 开启新对话", "+ Start a new conversation")}</Button>
+          {!mainSessionAuthorized ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || !agentId}
+              onClick={() => void startFresh()}
+            >{desktopCopy("+ 开启新对话", "+ Start a new conversation")}</Button>
+          ) : !confirmFresh ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy || !agentId}
+              onClick={() => setConfirmFresh(true)}
+            >{desktopCopy("尝试开启新对话（主会话受保护）", "Try new conversation (main session protected)")}</Button>
+          ) : null}
           <Button
             size="sm"
             variant="ghost"

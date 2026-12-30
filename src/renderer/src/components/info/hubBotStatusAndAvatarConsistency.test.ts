@@ -407,7 +407,7 @@ describe('WorkspaceCanvas & sidebar cloud Bot status/avatar consistency', () => 
     expect(avatarBeta?.getAttribute('data-avatar-color')).toBe('blue')
     expect(avatarBeta?.getAttribute('data-avatar-status')).toBe('online')
 
-    // Error cloud bot preserves 'error' dot tone; offline local node preserves 'attention' dot tone
+    // Error cloud bot preserves 'error' dot tone; unauthorized Grok shows 'offline' dot tone below
     expect(cardErr?.textContent).toContain('连接异常')
     const avatarErr = findByTestId(host, `mock-bot-avatar-${errorCloudBot.routeKey}`)
     expect(avatarErr?.getAttribute('data-avatar-status')).toBe('error')

@@ -182,24 +182,24 @@ export const ADAPTER_CAPABILITIES: Readonly<Record<PlatformId, AdapterCapabiliti
     refusesRoomFrame: false,
     sessionPersistence: 'stateful',
     returnsStableSessionId: false,
-    canRotateSession: true,
+    canRotateSession: false,
     streaming: true,
     cancellation: true,
     cancellationMode: 'server-interrupt',
     replyQuote: true,
     attachments: 'full',
     toolApprovals: true,
-    isolatedDelegation: 'fresh-session',
+    isolatedDelegation: 'none',
     mcpClientNative: true,
-    wiredInDispatchMcp: true,
+    wiredInDispatchMcp: false,
     autonomousToolCalling: 'mcp_native',
     autonomousToolCallingReason:
       'Grok Bot supports Custom MCP client configuration and Connect-RPC tool calls, allowing autonomous invocation of botark.friends.* MCP tools when authorized.',
     authMode: 'oauth-pkce',
     degradationNotes: Object.freeze([
-      'P0 gap: GrokBotAdapter.sendMessage omits sessionId from SendReceipt and roomStore does not pre-call StartFreshGrokBotConversation, causing room cursor resets to 0 until fixed.',
-      'Live streaming arrives via window.electron.grok.onEvent rather than AdapterEvent message_delta.',
-      'Already wired in dispatchServer.ts via StartFreshGrokBotConversation; Custom MCP client RPCs exist in protocol samples but are not yet wired in BotArk UI.'
+      'Upstream StartFreshGrokBotConversation returns 400 failed_precondition ("Reset is not available for this conversation."); Grok does not support isolated fresh sessions or background/MCP delegation targets.',
+      'Cross-device direct DM is supported only via per-bot explicit user authorization on the official main session (sessionKind="main", owner_only, manual human sends only).',
+      'Live streaming arrives via window.electron.grok.onEvent rather than AdapterEvent message_delta.'
     ])
   }),
 

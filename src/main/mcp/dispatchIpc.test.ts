@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   handle: vi.fn(),
   userDataDir: '',
   runGrokRpc: vi.fn(),
+  runDelegatedGrokTask: vi.fn(),
   startTunnel: vi.fn()
 }))
 
@@ -29,6 +30,13 @@ vi.mock('electron', () => ({
 }))
 
 vi.mock('../grok/grokRpc', () => ({ runGrokRpc: mocks.runGrokRpc }))
+vi.mock('./dispatchGrok', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./dispatchGrok')>()
+  return {
+    ...actual,
+    runDelegatedGrokTask: mocks.runDelegatedGrokTask
+  }
+})
 vi.mock('../grok/grokSandAuth', () => ({
   listGrokAccountIds: () => ['acc-1'],
   loadGrokCredential: async () => ({ tokens: { accessToken: 'tok', selectedTeamId: 'team-1' } }),
@@ -73,6 +81,7 @@ describe('dispatch MCP IPC controller', () => {
     mocks.confirm.mockReset()
     mocks.confirm.mockResolvedValue({ response: 1 })
     mocks.runGrokRpc.mockReset()
+    mocks.runDelegatedGrokTask.mockResolvedValue('Completed task reply')
     mocks.runGrokRpc.mockImplementation(async (req: { op: string; method?: string }) => {
       if (req.op === 'listAgents') {
         return {
@@ -710,23 +719,21 @@ describe('dispatch MCP IPC controller', () => {
     const defaultToken = started.token!
 
     const observedSignals: AbortSignal[] = []
-    mocks.runGrokRpc.mockImplementation(async (req: { op: string; method?: string }, signal?: AbortSignal) => {
+    mocks.runGrokRpc.mockImplementation(async (req: { op: string }) => {
       if (req.op === 'listAgents') return { ok: true, data: { agents: [{ agentId: 'agent-1', name: 'Research Bot' }] } }
-      if (req.method === 'StartFreshGrokBotConversation') return { ok: true, data: { sessionId: 'sess_abort' } }
-      if (req.op === 'sendUserMessage') return { ok: true }
-      if (req.op === 'watchUntilReply') {
-        if (signal) observedSignals.push(signal)
-        return new Promise((resolve) => {
-          const timer = setTimeout(() => {
-            resolve({ ok: true, data: { messages: [{ text: 'LATE_RESULT_SHOULD_NOT_RETURN' }] } })
-          }, 500)
-          signal?.addEventListener('abort', () => {
-            clearTimeout(timer)
-            resolve({ ok: false, message: 'aborted' })
-          }, { once: true })
-        })
-      }
       return { ok: true, data: {} }
+    })
+    mocks.runDelegatedGrokTask.mockImplementation(async (_target: unknown, _task: string, signal?: AbortSignal) => {
+      if (signal) observedSignals.push(signal)
+      return new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve('LATE_RESULT_SHOULD_NOT_RETURN')
+        }, 500)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(new DOMException('aborted', 'AbortError'))
+        }, { once: true })
+      })
     })
 
     const delegate = (bearer: string) =>
@@ -781,6 +788,7 @@ describe('dispatch MCP IPC controller', () => {
   })
 
   it('rotates or reissues the default slot on a running connector and serves real tools/call with the new token while rejecting the old', async () => {
+    mocks.runDelegatedGrokTask.mockResolvedValue('Completed task reply')
     await ipc({ op: 'setAllowlist', targets: [{ accountId: 'acc-1', agentId: 'agent-1' }] })
     await ipc({ op: 'setCategoryPolicy', category: 'send', policy: 'allow' })
     const started = await ipc({ op: 'start' })

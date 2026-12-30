@@ -1,4 +1,6 @@
 import { belongsToSelectedSession } from './sessionEvents'
+import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
+import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import {
   clearFailedMediaForAccount,
   createMobileSnapshotBuilder,
@@ -759,6 +761,10 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
       else if (bot.platformId === 'gemini') void store.startNewGeminiSession(bot.id)
       else if (bot.platformId === 'gemini-web') store.startNewGeminiWebSession(bot.id)
       else if (bot.platformId === 'grok' && bot.activeAccountId && bot.selectedAgentId) {
+        // RHEA-919 Gap 3: Never ignore `ok: false`, and never invoke StartFresh when main-session
+        // cross-device direct DM is authorized for this Grok bot.
+        const hubScope = useHubConnectionStore.getState().getActiveScopedData()
+        if (isLocalBotMainSessionAuthorized(bot.id, hubScope)) return
         void getBridge()
           ?.grok?.rpc({
             accountId: bot.activeAccountId,
@@ -766,7 +772,10 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
             method: 'StartFreshGrokBotConversation',
             params: { agent_id: bot.selectedAgentId }
           })
-          .then(() => store.setSelectedAgent(bot.id, bot.selectedAgentId!))
+          .then((res) => {
+            if (!res?.ok) return
+            store.setSelectedAgent(bot.id, bot.selectedAgentId!)
+          })
           .catch(() => undefined)
       }
     } else if (cmd.kind === 'decideApproval') {
