@@ -341,7 +341,8 @@ impl Env {
         let inner = self.hub().inner.read().unwrap();
         let mut used: Vec<&String> = inner.event_log.messages_by_conversation.values().flatten()
             .flat_map(|m| m.revisions.iter().map(|r| &r.content_slot_id).chain([&m.current_content_slot_id])).collect();
-        let mut held: Vec<&String> = inner.content_slots.slots.keys().collect();
+        let mut held: Vec<&String> = inner.content_slots.slots.keys().filter(|k| !k.ends_with("#card")).collect();
+        assert!(inner.content_slots.slots.keys().filter_map(|k| k.strip_suffix("#card")).all(|k| used.iter().any(|u| *u == k)));
         (used.sort(), used.dedup(), held.sort());
         assert_eq!(used, held);
     }
@@ -400,7 +401,7 @@ impl Env {
 
     async fn get(&self, token: &str, path: &str) -> Value {
         let r = self.client.get(format!("{}/api/hub/v1{path}", self.base)).bearer_auth(token);
-        r.send().await.unwrap().json().await.unwrap()
+        r.send().await.unwrap().json().await.unwrap_or_else(|e| panic!("{path}: {e}"))
     }
 
     /// Grok talks to its owner in the main session only.
@@ -617,6 +618,17 @@ impl Env {
     async fn confirm(&self, card: &Value) -> (u16, Value) {
         self.decide(&self.web, card, "approved", &consult(card)["binding"]).await
     }
+}
+
+/// Changes the stored content of a card, as if somebody wrote to the file.
+fn tamper(env: &Env, card: &Value, field: &str, value: Value) {
+    let mut inner = env.hub().inner.write().unwrap();
+    let slot = inner.event_log.messages_by_conversation.values().flatten()
+        .find(|m| card["messageId"] == m.message_id.as_str()).unwrap().current_content_slot_id.clone();
+    let stored = inner.content_slots.slots.get_mut(&format!("{slot}#card")).unwrap();
+    let mut meta: Value = serde_json::from_str(stored).unwrap();
+    meta["hubConsult"][field] = value;
+    *stored = meta.to_string();
 }
 
 async fn drain(ws: &mut Ws, ms: u64) -> Vec<Value> {
@@ -1240,11 +1252,7 @@ async fn cards_and_requests_cannot_be_forged() {
         assert_eq!(st, 403, "{v}");
     }
     // Content that was changed in the stored log does not match its signature.
-    {
-        let mut inner = env.hub().inner.write().unwrap();
-        let rec = inner.event_log.messages_by_conversation.values_mut().flatten().find(|m| m.message_id == id).unwrap();
-        rec.metadata.as_mut().unwrap()["hubConsult"]["question"] = json!("别的问题");
-    }
+    tamper(&env, &card, "question", json!("别的问题"));
     let (st, v) = env.confirm(&card).await;
     assert_eq!((st, consult(&v["message"])["stage"].as_str()), (200, Some("not_sent")), "{v}");
 
@@ -1449,13 +1457,10 @@ async fn a_queued_question_needs_its_unchanged_card_and_used_ticket() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(env.calls(), 4, "nothing may start above the limit");
+    tamper(&env, &ended, "stage", json!("declined"));
+    tamper(&env, &unbound, "binding", json!("00"));
     {
         let mut inner = env.hub().inner.write().unwrap();
-        for (card, field, value) in [(&ended, "stage", "declined"), (&unbound, "binding", "00")] {
-            let m = inner.event_log.messages_by_conversation.values_mut().flatten()
-                .find(|m| card["messageId"] == m.message_id.as_str()).unwrap();
-            m.metadata.as_mut().unwrap()["hubConsult"][field] = json!(value);
-        }
         let id = consult(&no_ticket)["approvalId"].as_str().unwrap();
         inner.security_state.delegation_approvals.iter_mut().find(|t| t.approval_id == id).unwrap().status = "revoked".into();
     }
@@ -1577,4 +1582,415 @@ async fn a_desktop_bot_is_asked_through_its_own_lease() {
     assert!(done["text"].as_str().unwrap().contains("SIDE_861 是 2"), "{done}");
     assert!(env.jobs().is_empty() && claim().await.1["leases"] == json!([]));
     env.assert_log_is_durable();
+}
+
+// ---------------------------------------------------------------------------------------------
+// What stays true when something is deleted, repeated or changed.
+
+impl Env {
+    /// The bot of this chat must not get a message that was for the Hub, by either way in.
+    async fn assert_grok_never_gets(&self, msg: &str, text: &str) {
+        for (key, prompt) in [("messageId", text), ("sourceMessageId", text), ("messageId", "")] {
+            let (st, v) = self.post(&self.web, "/connector-runs", json!({
+                "providerId": "grok", "accountId": ACCT, "botId": "grok-main", "conversationId": self.conv,
+                "prompt": prompt, key: msg
+            })).await;
+            assert_eq!((st, v["code"].as_str()), (409, Some("HUB_CONSULT_MESSAGE")), "{key} {prompt}: {v}");
+        }
+        let (st, v) = self.retry(msg).await;
+        assert_eq!((st, v["code"].as_str()), (409, Some("HUB_CONSULT_MESSAGE")), "{v}");
+        assert!(self.jobs().is_empty() && self.claim(0).await.is_empty(), "no main session job");
+    }
+
+    async fn delete(&self, conv: &str, id: &Value) {
+        let url = format!("{}/api/hub/v1/conversations/{conv}/messages/{}", self.base, id.as_str().unwrap());
+        let (st, v) = send_as(&self.client, reqwest::Method::DELETE, url, &self.web, json!({})).await;
+        assert_eq!(st, 200, "{v}");
+    }
+
+    async fn upload(&self, conv: &str, name: &str) -> String {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let (st, v) = self.post(&self.web, &format!("/conversations/{conv}/attachments"), json!({
+            "name": name, "mimeType": "image/png", "dataBase64": png
+        })).await;
+        assert_eq!(st, 201, "{v}");
+        v["attachment"]["attachmentId"].as_str().unwrap().into()
+    }
+
+    fn message_count(&self) -> usize {
+        self.hub().inner.read().unwrap().event_log.messages_by_conversation.values().map(Vec::len).sum()
+    }
+}
+
+/// The user's message stays, the card is gone or was never written. Grok still never gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_consultation_stays_away_from_the_main_session_without_its_card() {
+    let mut env = Env::new().await;
+    let body = |n: u8| json!({
+        "text": format!("普通的话，没有命令 {n}"), "consultTargets": [Env::key("gemini-main")], "messageId": format!("msg_r885_no_card_000{n}")
+    });
+    let path = format!("/conversations/{}/messages", env.conv);
+
+    let (msg, card) = env.ask_with(body(1)).await;
+    env.done(&env.conv, &card).await;
+    env.delete(&env.conv, &card["messageId"]).await;
+    env.assert_grok_never_gets(&msg, "普通的话，没有命令 1").await;
+
+    // The message is saved, its card is not.
+    env.refuse_saves(|s| s.messages_by_conversation.values().flatten().filter(|m| m.author_id == "hub:consult" && m.status == "active").count() > 0);
+    assert_eq!(env.post(&env.web, &path, body(2)).await.0, 500);
+    env.allow_saves();
+    let msg = "msg_r885_no_card_0002";
+    assert!(env.messages(&env.conv).await.iter().any(|m| m["messageId"] == msg));
+    env.assert_grok_never_gets(msg, "普通的话，没有命令 2").await;
+    env.restart().await;
+    env.assert_grok_never_gets(msg, "普通的话，没有命令 2").await;
+    env.assert_grok_never_gets("msg_r885_no_card_0001", "普通的话，没有命令 1").await;
+    assert_eq!(env.calls(), 1);
+
+    // Sending the same request again finishes it. The mark itself is not shown to clients.
+    let (_, card) = env.ask_with(body(2)).await;
+    assert_eq!(consult(&env.done(&env.conv, &card).await)["stage"], "completed");
+    assert_eq!(env.calls(), 2);
+    assert!(!json!(env.messages(&env.conv).await).to_string().contains("consultIntent"));
+    // An ordinary message still reaches Grok.
+    env.say("你好").await;
+    assert_eq!(env.lease().await["prompt"], "你好");
+}
+
+/// Refused before anything is stored: no message, no card, no question, no turn for Grok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contradicting_or_misplaced_requests_are_not_even_stored() {
+    let env = Env::new().await;
+    let (st, v) = env.post(&env.web, "/conversations", json!({
+        "kind": "group", "title": "Group", "participants": [
+            {"participantId": env.grok, "kind": "bot", "displayName": "GrokMain", "route": {"hubId": HUB, "providerId": "grok", "accountId": ACCT, "botId": "grok-main"}},
+            {"participantId": Env::key("gemini-main"), "kind": "bot", "displayName": "Gemini Main", "route": {"hubId": HUB, "providerId": "gemini", "accountId": ACCT, "botId": "gemini-main"}}
+        ]
+    })).await;
+    assert!(st == 200 || st == 201, "{st} {v}");
+    let group = v["data"]["conversationId"].as_str().or(v["conversation"]["conversationId"].as_str()).unwrap_or_else(|| panic!("{v}")).to_string();
+    let g = Env::key("gemini-main");
+    let before = env.message_count();
+    for (conv, body, code) in [
+        (&env.conv, json!({"text": "/ask Gemini Main：1", "consultTargets": [g]}), "CONSULT_INPUT_CONFLICT"),
+        (&env.conv, json!({"text": "/compare a, b：1", "consultTargets": [g]}), "CONSULT_INPUT_CONFLICT"),
+        (&env.conv, json!({"text": " /ask", "consultTargets": []}), "CONSULT_INPUT_CONFLICT"),
+        (&env.conv, json!({"text": "1", "consultTargets": []}), "INVALID_INPUT"),
+        (&env.conv, json!({"text": "1", "consultTargets": g}), "INVALID_INPUT"),
+        (&env.conv, json!({"text": "1", "consultTargets": [1]}), "INVALID_INPUT"),
+        (&group, json!({"text": "/ask Gemini Main：1"}), "CONSULT_DM_ONLY"),
+        (&group, json!({"text": "/compare Gemini Main, GrokMain：1"}), "CONSULT_DM_ONLY"),
+        (&group, json!({"text": "/ask"}), "CONSULT_DM_ONLY"),
+        (&group, json!({"text": "1", "consultTargets": [g]}), "CONSULT_DM_ONLY"),
+    ] {
+        let (st, v) = env.post(&env.web, &format!("/conversations/{conv}/messages"), body.clone()).await;
+        assert_eq!((st, v["code"].as_str()), (400, Some(code)), "{body}: {v}");
+    }
+    // Nor by asking a bot of the group to run it.
+    let (st, v) = env.post(&env.web, "/connector-runs", json!({
+        "providerId": "gemini", "accountId": ACCT, "botId": "gemini-main", "conversationId": group, "prompt": "/ask Gemini Main：1"
+    })).await;
+    assert_eq!(st, 400, "{v}");
+    assert_eq!(env.message_count(), before);
+    // A picked key that is not exact is stored as a request that asked nobody.
+    for wrong in ["Gemini Main", "gemini-main", &g.to_uppercase(), &format!("{g} "), "x::gemini::y::gemini-main"] {
+        let (msg, card) = env.ask_with(json!({"text": "1", "consultTargets": [wrong]})).await;
+        assert_eq!(consult(&card)["stage"], "not_sent", "{wrong}");
+        assert_eq!(env.retry(&msg).await.0, 409);
+    }
+    assert_eq!((env.calls(), env.runs().len(), env.jobs().len()), (0, 0, 0));
+}
+
+/// One messageId is one request: the same words with another choice or another file are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_id_is_bound_to_its_targets_files_and_purpose() {
+    let env = Env::new().await;
+    env.add_friends().await;
+    let (a, b) = (env.upload(&env.conv, "a.png").await, env.upload(&env.conv, "b.png").await);
+    let path = format!("/conversations/{}/messages", env.conv);
+    let (gem, alfa) = (Env::key("gemini-main"), Env::key("gemini-alfa"));
+    for by_key in [false, true] {
+        let id = if by_key { "idempotencyKey" } else { "messageId" };
+        let file = if by_key { &b } else { &a };
+        let name = format!("msg_r885_bound_{by_key}");
+        let first = json!({id: name, "text": "图里是什么", "consultTargets": [gem], "attachmentIds": [file]});
+        let (_, card) = env.ask_with(first.clone()).await;
+        env.done(&env.conv, &card).await;
+        let calls = env.calls();
+        for other in [
+            json!({"consultTargets": [alfa]}), json!({"consultTargets": [gem, alfa]}), json!({"consultTargets": null}),
+            json!({"attachmentIds": []}), json!({"attachmentIds": [a, b]}), json!({"text": "别的"}),
+        ] {
+            let mut body = first.clone();
+            body.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
+            let (st, v) = env.post(&env.web, &path, body).await;
+            assert_eq!((st, v["code"].as_str()), (409, Some("IDEMPOTENCY_CONFLICT")), "{id} {other}: {v}");
+        }
+        assert_eq!(env.ask_with(first).await.1["messageId"], card["messageId"]);
+        assert_eq!((env.calls(), env.jobs().len()), (calls, 0));
+    }
+    // An ordinary message does not turn into a consultation either.
+    let plain = json!({"messageId": "msg_r885_bound_plain", "text": "你好"});
+    assert_eq!(env.post(&env.web, &path, plain.clone()).await.0, 201);
+    let mut asked = plain.clone();
+    asked["consultTargets"] = json!([gem]);
+    let calls = env.calls();
+    assert_eq!(env.post(&env.web, &path, asked).await.0, 409);
+    assert_eq!(env.post(&env.web, &path, plain).await.0, 200);
+    assert_eq!(env.calls(), calls);
+}
+
+/// "Only the above is sent": the second question knows nothing of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_consultation_carries_nothing_of_the_first() {
+    let env = Env::new().await;
+    let keys = add_desktop_bots_for_provider(&env, "meta-muse", &["SideBot"]).await;
+    for n in 1..=2 {
+        let (_, card) = env.ask(&format!("/ask Gemini Main：QUESTION_{n}")).await;
+        assert_eq!(consult(&env.done(&env.conv, &card).await)["stage"], "completed");
+    }
+    let sent = env.gemini.requests.lock().unwrap().clone();
+    assert_eq!((sent.len(), sent[1]["contents"].as_array().map(Vec::len)), (2, Some(1)), "{}", sent[1]);
+    let raw = sent[1].to_string();
+    assert!(raw.contains("QUESTION_2") && !raw.contains("QUESTION_1") && !raw.contains(&env.gemini.marker), "{raw}");
+    assert!(!raw.contains("Thread Memory") && sent[1]["systemInstruction"].is_null() && sent[1]["system_instruction"].is_null(), "{raw}");
+
+    // The same for a bot that could continue its session.
+    for n in 1..=2 {
+        let (_, card) = env.ask(&format!("/ask SideBot：QUESTION_{n}")).await;
+        env.wait_until("the run", |e| e.runs().last().is_some_and(|r| r.state == FriendCollabRunState::CompilingContext)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (_, v) = env.post(&env.mac, "/nodes/node-r861-mac/collab-jobs/claim", json!({
+            "waitMs": 0, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys
+        })).await;
+        let l = v["leases"][0].clone();
+        let raw = l.to_string();
+        assert!(raw.contains(&format!("QUESTION_{n}")), "{v}");
+        assert!(n == 1 || !(raw.contains("QUESTION_1") || raw.contains("SIDE_FIRST") || raw.contains("side-session")), "{raw}");
+        assert!(l["collabProviderSessionId"].is_null() && l["systemPrefix"] == "", "{raw}");
+        for phase in ["accepted_by_platform", "streaming"] {
+            assert_eq!(env.update(&l, "heartbeat", json!({"phase": phase})).await.0, 200);
+        }
+        let (st, v) = env.update(&l, "complete", json!({
+            "outcome": "completed", "replyText": "SIDE_FIRST", "providerSessionId": format!("side-session-{n}")
+        })).await;
+        assert_eq!(st, 200, "{v}");
+        env.done(&env.conv, &card).await;
+    }
+    let runs = env.runs();
+    let threads: std::collections::HashSet<&str> = runs.iter().map(|r| r.collab_thread_id.as_str()).collect();
+    assert_eq!((runs.len(), threads.len()), (4, 4), "every consultation has its own thread");
+    // And no other collaboration can join one of them.
+    let r = &runs[0];
+    let ctx = env.ctx();
+    let err = env.hub().prepare_collab_run_submission(
+        &ctx, &env.conv, &r.source_message_id, &r.caller_route, None, &r.target_route, Some(&r.topic_key), None, None, "corr_r885",
+        "idem_r885_join", "1", "1", vec![], vec![], vec![], vec![], None, None,
+    ).err().unwrap();
+    assert_eq!(err.code, "INVALID_INPUT");
+}
+
+impl Env {
+    /// The web login, as the engine sees it.
+    fn ctx(&self) -> botark_hub::models::RequestContext {
+        let inner = self.hub().inner.read().unwrap();
+        let r = inner.event_log.collab_runs.last();
+        let msg = inner.event_log.messages_by_conversation.values().flatten().filter(|m| m.author_kind == "human").last().unwrap();
+        assert!(r.is_none_or(|r| r.initiated_by_actor_id == msg.author_id));
+        botark_hub::models::RequestContext {
+            tenant_id: msg.tenant_id.clone(), account_id: ACCT.into(), actor_id: msg.author_id.clone(),
+            device_id: msg.author_device_id.clone(), peer_id: None,
+        }
+    }
+}
+
+/// The files that go out are compared with the signed list, when a run is made and when it is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_signed_files_can_be_sent() {
+    let env = Env::new().await;
+    env.add_friends().await;
+    let (a, b) = (env.upload(&env.conv, "a.png").await, env.upload(&env.conv, "b.png").await);
+    env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+    env.ask("/compare Alfa, Bravo, Carol, Delta：1+1").await;
+    env.wait_until("four calls", |e| e.calls() == 4).await;
+    // Waits in the queue, so that this test can play its executor.
+    let (msg, card) = env.ask_with(json!({"text": "/ask Gemini Main：图里是什么", "attachmentIds": [a]})).await;
+    let c = consult(&card).clone();
+    let route = |v: &Value| serde_json::from_value(v.clone()).unwrap();
+    let topic = format!("hub-consult:{}", c["consultId"].as_str().unwrap());
+    let key = format!("hub-consult:{}", c["consultId"].as_str().unwrap());
+    let ctx = env.ctx();
+    let prepare = |files: Vec<String>, artifacts: Vec<String>, excerpts: Vec<Value>| {
+        env.hub().prepare_collab_run_submission(
+            &ctx, &env.conv, &msg, &route(&c["chatRoute"]), Some("BotArk Hub"), &route(&c["targets"][0]["route"]), Some(&topic), None, None,
+            "corr_r885", &key, "图里是什么", "图里是什么", excerpts, vec![], artifacts, files, None, None,
+        )
+    };
+    let excerpt = json!({"messageId": "m", "author": "x", "text": "旧消息"});
+    for (files, artifacts, excerpts) in [
+        (vec![], vec![], vec![]), (vec![b.clone()], vec![], vec![]), (vec![a.clone(), b.clone()], vec![], vec![]),
+        (vec![a.clone(), a.clone()], vec![], vec![]), (vec![a.clone()], vec![b.clone()], vec![]), (vec![a.clone()], vec![], vec![excerpt.clone()]),
+    ] {
+        let err = prepare(files.clone(), artifacts, excerpts).err().unwrap_or_else(|| panic!("{files:?}"));
+        assert_eq!(err.code, "CONSULT_NOT_ACTIVE", "{files:?}");
+    }
+    let run = prepare(vec![a.clone()], vec![], vec![]).unwrap().run;
+    let good = env.runs().pop().unwrap();
+    assert_eq!((run.run_id.as_str(), good.forwarded_attachments.len()), (good.run_id.as_str(), 1));
+    let mut other = good.forwarded_attachments.clone();
+    other[0].attachment_id = Some(b.clone());
+    let both = [good.forwarded_attachments.clone(), other.clone()].concat();
+    for (case, files, excerpts) in [
+        ("other file", other, vec![]), ("one more", both, vec![]), ("none", vec![], vec![]),
+        ("old message", good.forwarded_attachments.clone(), vec![excerpt]), ("as signed", good.forwarded_attachments.clone(), vec![]),
+    ] {
+        {
+            let mut inner = env.hub().inner.write().unwrap();
+            let r = inner.event_log.collab_runs.iter_mut().find(|r| r.run_id == run.run_id).unwrap();
+            *r = good.clone();
+            r.state = FriendCollabRunState::CompilingContext;
+            r.forwarded_attachments = files;
+            inner.event_log.collab_run_internals.get_mut(&run.run_id).unwrap().excerpts = excerpts;
+        }
+        let sent = env.hub().commit_collab_run_dispatch(&ctx, &run.run_id, "图里是什么").unwrap();
+        let state = env.runs().pop().unwrap().state;
+        if case == "as signed" {
+            assert!(sent.is_some() && state == FriendCollabRunState::Dispatching);
+        } else {
+            assert!(sent.is_none() && state == FriendCollabRunState::RevokedCancelled, "{case}");
+        }
+    }
+}
+
+/// Deleting a card erases what was asked and answered, wherever the Hub kept it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_card_leaves_no_content_behind() {
+    let mut env = Env::new().await;
+    let h = env.helper().await;
+    let words = ["ERASEDQ", "ERASEDF", "ERASEDA", "ERASEDLATE"];
+    // Made by a bot, so no message of the user has the question.
+    let file = env.upload(&h.conv, "ERASEDF.png").await;
+    let (st, v) = {
+        let answer = json!({"targets": ["Gemini Main"], "question": "ERASEDQ 是什么", "attachmentIds": [file]});
+        *h.bot.script.lock().unwrap() = Some(format!("[[BOTARK_FRIEND_DM]]\n{answer}\n[[/BOTARK_FRIEND_DM]]"));
+        let (_, m) = env.post(&env.web, &format!("/conversations/{}/messages", h.conv), json!({"text": "看看这张", "attachmentIds": [file]})).await;
+        env.post(&env.web, "/connector-runs", json!({
+            "providerId": "gemini", "accountId": ACCT, "botId": "helper", "conversationId": h.conv,
+            "prompt": "看看这张", "messageId": m["data"]["messageId"], "requestId": "req_r885_erase"
+        })).await
+    };
+    assert!(st < 300, "{v}");
+    let card = env.messages(&h.conv).await.pop().unwrap();
+    assert_eq!(consult(&card)["attachments"][0]["name"], "ERASEDF.png", "{card}");
+    *env.gemini.script.lock().unwrap() = Some("ERASEDA 回答".into());
+    assert_eq!(env.confirm(&card).await.0, 200);
+    assert!(env.done(&h.conv, &card).await["text"].as_str().unwrap().contains("ERASEDA"));
+    let (st, quote) = env.post(&env.web, &format!("/conversations/{}/messages", h.conv), json!({
+        "text": "引用", "mentions": [], "references": [{
+            "refType": "message", "sourceHubId": HUB, "sourceConversationId": h.conv, "sourceMessageId": card["messageId"],
+            "selection": {"version": 1, "start": 0, "end": 7, "exact": "ERASEDA"}
+        }]
+    })).await;
+    assert_eq!(st, 201, "{quote}");
+
+    // One more is deleted while its answer is still on the way.
+    let late = env.suggestion(&h, "ERASEDLATE 是什么").await;
+    env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+    *env.gemini.script.lock().unwrap() = Some("ERASEDLATE 回答".into());
+    assert_eq!(env.confirm(&late).await.0, 200);
+    env.wait_until("the call", |e| e.calls() == 2).await;
+
+    let source = card["replyToMessageId"].as_str().unwrap().to_string();
+    // The user's own message keeps its own file. Everything else has to be clean.
+    let clean = async |env: &Env, when: &str| {
+        let mut seen = Vec::new();
+        for path in [
+            format!("/conversations/{}/events?limit=500", h.conv), "/events?limit=500".into(),
+            format!("/conversations/{}/messages", h.conv), "/conversations/previews".into(), "/audit?limit=500".into(), format!("/conversations/{}/snapshot", h.conv),
+            format!("/conversations/{}/messages/{}/context", h.conv, quote["data"]["messageId"].as_str().unwrap()),
+            format!("/conversations/{}/messages/{}/context", h.conv, card["messageId"].as_str().unwrap()),
+            "/messages/search?q=ERASED".into(), "/collab/runs".into(), "/collab/threads".into(),
+            format!("/conversations/{}/export?format=json", h.conv),
+        ] {
+            seen.push((path.clone(), env.get(&env.web, &path).await));
+        }
+        let files = EncryptedFileStorageBackend::new(&env.dir, &env.master, HUB).unwrap();
+        seen.push(("log".into(), json!(files.load_event_log().unwrap())));
+        seen.push(("slots".into(), json!(files.load_content_slots().unwrap())));
+        seen.push(("security".into(), json!(files.load_security_state().unwrap())));
+        for (path, v) in seen {
+            // Only the deleted card itself is no longer found.
+            assert!(v["error"].is_null() || path.contains(card["messageId"].as_str().unwrap()), "{path}: {v}");
+            let raw = v.to_string().replace(&format!("\"attachmentId\":\"{file}\""), "");
+            for word in words.iter().filter(|w| **w != "ERASEDF") {
+                assert!(!raw.contains(word), "{when}: {word} in {path}: {raw}");
+            }
+            // The file's name is left only with the user's own message and upload.
+            if path.contains("/export") {
+                assert_eq!(raw.matches("ERASEDF").count(), 1, "{when}: {raw}");
+                continue;
+            }
+            find(&v, &mut |o| if o.values().any(|x| x.as_str().is_some_and(|s| s.contains("ERASEDF"))) {
+                assert!(o.get("attachmentId").is_some_and(|x| *x == file.as_str()) && o.get("collabRunId").is_none(), "{when}: {path}: {o:?}");
+            });
+            for m in v["messages"].as_array().into_iter().flatten().chain(v["events"].as_array().into_iter().flatten()) {
+                let id = m["messageId"].as_str().or(m["payload"]["messageId"].as_str());
+                assert!(id == Some(source.as_str()) || !m.to_string().contains("ERASEDF"), "{when}: {path}: {m}");
+            }
+        }
+    };
+    env.delete(&h.conv, &card["messageId"]).await;
+    env.delete(&h.conv, &late["messageId"]).await;
+    env.gemini.delay_ms.store(0, Ordering::SeqCst);
+    env.wait_until("the end", |e| e.runs().iter().all(|r| r.state.is_terminal())).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    clean(&env, "after deletion").await;
+    // Asking for the finished turn again shows nothing either, and asks nobody.
+    let (_, v) = env.post(&env.web, "/connector-runs", json!({
+        "providerId": "gemini", "accountId": ACCT, "botId": "helper", "conversationId": h.conv,
+        "prompt": "看看这张", "messageId": source
+    })).await;
+    assert!(!v.to_string().contains("ERASED"), "{v}");
+    env.restart().await;
+    clean(&env, "after a cold start").await;
+    // The record of what happened is still there.
+    assert_eq!((env.calls(), env.runs().len()), (2, 2));
+    assert!(env.runs().iter().all(|r| r.idempotency_key.starts_with("hub-consult:")));
+}
+
+/// The Hub stopped after the card was deleted and before its answer was cleaned up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_start_finishes_an_interrupted_deletion() {
+    let mut env = Env::new().await;
+    let (_, kept) = env.ask("/ask Gemini Main：KEPT").await;
+    env.done(&env.conv, &kept).await;
+    env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+    let (_, card) = env.ask_with(json!({"text": "HALFWAY", "consultTargets": [Env::key("gemini-main")]})).await;
+    env.wait_until("the call", |e| e.calls() == 2).await;
+    env.delete(&env.conv, &card["messageId"]).await;
+    let run = env.runs().pop().unwrap().run_id;
+    env.restart_after(|e| {
+        let files = EncryptedFileStorageBackend::new(&e.dir, &e.master, HUB).unwrap();
+        let mut log = files.load_event_log().unwrap().unwrap();
+        let r = log.collab_runs.iter_mut().find(|r| r.run_id == run).unwrap();
+        r.core_question = "HALFWAY".into();
+        r.reply_summary = Some("HALFWAY".into());
+        files.save_event_log(&log).unwrap();
+    }).await;
+    let runs = env.runs();
+    assert!(runs[1].core_question.is_empty() && runs[1].reply_summary.is_none());
+    assert_eq!(runs[0].core_question, "KEPT", "other consultations are left alone");
+    assert_eq!(consult(&env.card(&env.conv, &kept["messageId"]).await)["question"], "KEPT");
+}
+
+fn find(v: &Value, f: &mut impl FnMut(&serde_json::Map<String, Value>)) {
+    match v {
+        Value::Object(o) => {
+            f(o);
+            o.values().for_each(|x| find(x, f));
+        }
+        Value::Array(a) => a.iter().for_each(|x| find(x, f)),
+        _ => {}
+    }
 }

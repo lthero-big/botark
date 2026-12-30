@@ -748,7 +748,12 @@ impl HubEngine {
             storage.save_event_log(&event_log)?;
         }
         let mut content_slots = storage.load_content_slots()?.unwrap_or_default();
-        if consult::reconcile_on_startup(&mut event_log, &mut content_slots.slots, startup_now) > 0 {
+        let (consults_changed, erased_files) =
+            consult::reconcile_on_startup(&mut event_log, &mut content_slots.slots, startup_now);
+        if consults_changed > 0 {
+            for id in &erased_files {
+                let _ = storage.delete_attachment_blob(id);
+            }
             storage.save_content_slots(&content_slots)?;
             storage.save_event_log(&event_log)?;
         }
@@ -5571,7 +5576,11 @@ impl HubEngine {
             version: rec.version,
             status: rec.status.clone(),
             visibility: rec.visibility.clone(),
-            metadata: rec.metadata.clone(),
+            metadata: if consult::is_card(rec) {
+                consult::shown_metadata(&inner.content_slots.slots, &rec.current_content_slot_id, rec.metadata.clone())
+            } else {
+                rec.metadata.clone()
+            },
             created_at_ms: rec.created_at_ms,
             updated_at_ms: rec.updated_at_ms,
             deleted_at_ms: rec.deleted_at_ms,
@@ -5770,6 +5779,9 @@ impl HubEngine {
                     .cloned()
                     .unwrap_or_default();
                 safe_payload.insert("text".to_string(), Value::String(text));
+                if let Some(meta) = consult::shown_metadata(&inner.content_slots.slots, slot_id, None) {
+                    safe_payload.insert("metadata".to_string(), meta);
+                }
             }
         }
         ProjectedHubEvent {
@@ -6953,6 +6965,7 @@ impl HubEngine {
             None,
             OfflineQueuePolicy::FailClosed,
             None,
+            None,
         )
     }
 
@@ -6987,6 +7000,7 @@ impl HubEngine {
             idempotency_key,
             None,
             OfflineQueuePolicy::FailClosed,
+            None,
             None,
         )
     }
@@ -7058,6 +7072,7 @@ impl HubEngine {
             None,
             OfflineQueuePolicy::FailClosed,
             None,
+            None,
         )
     }
 
@@ -7079,6 +7094,7 @@ impl HubEngine {
         idempotency_key: Option<&str>,
         offline_queue_policy: OfflineQueuePolicy,
         offline_queue_ttl_ms: Option<i64>,
+        consult_intent: Option<String>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         self.post_message_with_id_internal(
             ctx,
@@ -7097,6 +7113,7 @@ impl HubEngine {
             None,
             offline_queue_policy,
             offline_queue_ttl_ms,
+            consult_intent,
         )
     }
 
@@ -7151,6 +7168,7 @@ impl HubEngine {
             Some(bot_author),
             OfflineQueuePolicy::FailClosed,
             None,
+            None,
         )
     }
 
@@ -7173,6 +7191,7 @@ impl HubEngine {
         bot_author: Option<&InternalBotAuthor>,
         offline_queue_policy: OfflineQueuePolicy,
         offline_queue_ttl_ms: Option<i64>,
+        consult_intent: Option<String>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         let mut clean_references: Vec<MessageReference> = match references_opt {
             Some(ref raw_refs) if !raw_refs.is_empty() => {
@@ -7358,22 +7377,24 @@ impl HubEngine {
             }
             None => None,
         };
-        let payload_hash = sha256_hex(
-            &json!({
-                "tenantId": ctx.tenant_id,
-                "conversationId": conversation_id,
-                "text": text,
-                "authorId": effective_author_id,
-                "authorKind": effective_author_kind,
-                "threadId": thread_id,
-                "parentMessageId": parent_message_id,
-                "replyToMessageId": reply_to_message_id,
-                "mentions": mentions,
-                "attachmentIds": clean_attachment_ids,
-                "references": clean_references
-            })
-            .to_string(),
-        );
+        let mut bound_payload = json!({
+            "tenantId": ctx.tenant_id,
+            "conversationId": conversation_id,
+            "text": text,
+            "authorId": effective_author_id,
+            "authorKind": effective_author_kind,
+            "threadId": thread_id,
+            "parentMessageId": parent_message_id,
+            "replyToMessageId": reply_to_message_id,
+            "mentions": mentions,
+            "attachmentIds": clean_attachment_ids,
+            "references": clean_references
+        });
+        // Only when set, so that keys stored before an upgrade keep their hash.
+        if let Some(intent) = &consult_intent {
+            bound_payload["consultIntent"] = json!(intent);
+        }
+        let payload_hash = sha256_hex(&bound_payload.to_string());
         if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
             if let Ok(mut msg) = serde_json::from_value::<HubMessage>(cached) {
                 if msg.references.iter().any(MessageReference::is_selection) {
@@ -7551,6 +7572,9 @@ impl HubEngine {
                         && existing.thread_id == thread_id
                         && existing.parent_message_id == parent_message_id
                         && existing.reply_to_message_id == reply_to_message_id
+                        && existing.consult_intent == consult_intent
+                        && existing.attachments.len() == clean_attachment_ids.len()
+                        && existing.attachments.iter().all(|a| clean_attachment_ids.contains(&a.attachment_id))
                         && existing.references.len() == clean_references.len()
                         && existing.references.iter().zip(&clean_references)
                             .all(|(stored, retry)| stored.matches_retry(retry));
@@ -7853,6 +7877,7 @@ impl HubEngine {
             external_ref: None,
             attachments: bound_attachments,
             references: clean_references,
+            consult_intent,
         };
 
         let cached = Self::hydrate_message(&inner, &record);
@@ -8341,14 +8366,37 @@ impl HubEngine {
                 .map(|r| r.content_slot_id.clone())
                 .collect();
             ids.push(rec.current_content_slot_id.clone());
+            if consult::is_card(rec) {
+                ids.extend(ids.clone().iter().map(|id| consult::card_slot(id)));
+            }
             (ids, rec.message_id.clone(), rec.visibility.clone())
         };
+        let consult_id =
+            consult::consult_id_of(&inner.event_log.messages_by_conversation[&key][msg_idx]).map(String::from);
         let mut blob_ids_to_shred: Vec<String> = Vec::new();
         for att in &mut inner.event_log.attachments {
             if att.tenant_id == ctx.tenant_id && att.parent_message_id == msg_id_owned {
                 slot_ids.push(att.content_slot_id.clone());
                 att.status = Some("shredded".to_string());
                 blob_ids_to_shred.push(att.attachment_id.clone());
+            }
+        }
+        if let Some(id) = &consult_id {
+            let state = &mut *inner;
+            blob_ids_to_shred.extend(consult::erase_runs(
+                &mut state.event_log, &mut state.content_slots.slots, &ctx.tenant_id, id, now,
+            ));
+            // A suggestion is also the stored answer of the turn that made it.
+            for e in state.event_log.connector_run_dedup_ledger.values_mut().filter(|e| {
+                e.tenant_id == ctx.tenant_id && e.message_id.as_deref() == Some(message_id)
+            }) {
+                if let Some(chunk) = &e.chunk_id {
+                    state.run_chunks.remove(&format!("{}:{chunk}", e.request_id));
+                }
+                e.final_text = e.final_text.take().map(|_| String::new());
+                if let Some(p) = e.response_payload.as_mut() {
+                    p["finalText"] = json!("");
+                }
             }
         }
         for slot in slot_ids {
@@ -8402,6 +8450,9 @@ impl HubEngine {
             rec.deleted_by = Some(ctx.actor_id.clone());
             rec.updated_at_ms = now;
             rec.references.clear();
+            if consult_id.is_some() {
+                rec.attachments.clear();
+            }
             rec.audit.last_event_id = event.event_id.clone();
             rec.audit.deleted_audit_reason = reason.map(String::from);
             rec.clone()
@@ -15885,15 +15936,8 @@ impl HubEngine {
                         HubError::not_found(format!("sourceMessageId not found: {}", src_mid))
                     })?;
                 let hydrated = Self::hydrate_message(&inner, msg_rec);
-                if conv_snap.kind == "dm"
-                    && (consult::is_command(&hydrated.text)
-                        || Self::explicit_card_locked(&inner, &ctx.tenant_id, conversation_id, src_mid)
-                            .is_some())
-                {
-                    return Err(HubError::conflict(
-                        "HUB_CONSULT_MESSAGE",
-                        "This message was a consultation for the Hub and is not sent to the chat's bot",
-                    ));
+                if msg_rec.consult_intent.is_some() || consult::is_command(&hydrated.text) {
+                    return Err(consult::not_for_the_bot());
                 }
                 let p = prompt_opt
                     .map(str::trim)
@@ -21447,8 +21491,12 @@ impl HubEngine {
             ctx,
             source_conversation_id,
             idempotency_key,
-            &target_route.route_key(),
-            clean_q,
+            consult::Outgoing {
+                target_route_key: &target_route.route_key(),
+                question: clean_q,
+                attachment_ids: authorized_attachment_ids.iter().map(String::as_str).collect(),
+                extras: excerpts.len() + authorized_excerpt_ids.len() + authorized_artifact_ids.len(),
+            },
         ) {
             return Err(HubError::conflict(
                 "CONSULT_NOT_ACTIVE",
@@ -21504,6 +21552,9 @@ impl HubEngine {
             )?;
 
         let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
+        if consult::topic_is_reserved(&requested_topic, idempotency_key) {
+            return Err(HubError::invalid_input("This topicKey is reserved for consultations run by the Hub"));
+        }
         let (_, dedup_key) = compute_collab_dedup_key(
             &ctx.tenant_id,
             source_conversation_id,
@@ -22126,6 +22177,7 @@ impl HubEngine {
             external_ref: None,
             attachments: Vec::new(),
             references: Vec::new(),
+            consult_intent: None,
         };
         let key = conv_composite_key(tenant_id, backing_conversation_id);
         inner
@@ -22225,8 +22277,19 @@ impl HubEngine {
                 ctx,
                 &run_snap.source_conversation_id,
                 &run_snap.idempotency_key,
-                &run_snap.target_route_key,
-                &run_snap.core_question,
+                consult::Outgoing {
+                    target_route_key: &run_snap.target_route_key,
+                    question: &run_snap.core_question,
+                    // The files that were really read for this send, not the ones that were asked for.
+                    attachment_ids: run_snap
+                        .forwarded_attachments
+                        .iter()
+                        .map(|a| a.attachment_id.as_deref().unwrap_or(""))
+                        .collect(),
+                    extras: inner.event_log.collab_run_internals.get(run_id).map_or(1, |m| {
+                        m.excerpts.len() + m.authorized_excerpt_ids.len() + m.authorized_artifact_ids.len()
+                    }),
+                },
             );
 
         if !valid_boundary {

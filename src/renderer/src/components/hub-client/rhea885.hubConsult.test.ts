@@ -275,10 +275,26 @@ describe('sending a consultation', () => {
     expect(useHubConnectionStore.getState().scopedData[scopeKey]!.offlineOutbox).toHaveLength(0)
   })
 
+  it('sends nothing when a command and picked bots contradict, or outside a private chat', async () => {
+    await act(async () => {
+      expect((await send('/ask Gemini Main：1', { consultTargets: [keyOf(gemini)] })).ok).toBe(false)
+      useHubConnectionStore.setState((s) => {
+        const data = s.scopedData[scopeKey]!
+        const conv = data.conversationsById[convId]!
+        const group = { ...conv, kind: 'group' as const }
+        return { scopedData: { ...s.scopedData, [scopeKey]: { ...data, conversationsById: { [convId]: group } } } }
+      })
+      expect((await send('/compare Gemini Main, Hermes：1')).ok).toBe(false)
+    })
+    expect(requests).toHaveLength(0)
+    expect(useHubConnectionStore.getState().scopedData[scopeKey]!.offlineOutbox).toHaveLength(0)
+  })
+
   it('offers no retry for a consultation', () => {
     const run = { state: 'failed', retryable: true, topicKey: 'other' } as const
     expect(canRetryCollabRun(run)).toBe(true)
-    expect(canRetryCollabRun({ ...run, topicKey: HUB_CONSULT_TOPIC })).toBe(false)
+    expect(canRetryCollabRun({ ...run, topicKey: 'hub-consulting' })).toBe(true)
+    expect(canRetryCollabRun({ ...run, topicKey: `${HUB_CONSULT_TOPIC}:hcs_1` })).toBe(false)
   })
 
   it('offers the picker only where the Hub supports it', () => {

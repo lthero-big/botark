@@ -57,7 +57,7 @@ import {
   resolveHubBotAvailability
 } from '@shared/hub/botAvailability'
 import {
-  HUB_CONSULT_TOPIC,
+  isHubConsultTopic,
   isFriendCollabRunActive,
   type FriendCollabRun,
   type FriendCollabThread
@@ -935,7 +935,7 @@ export function LunaChatPane({
       for (const item of items) if (item.collabRunId) coveredRunIds.add(item.collabRunId)
     }
     for (const run of conversationCollabRuns) {
-      if (run.topicKey === HUB_CONSULT_TOPIC) coveredRunIds.add(run.runId)
+      if (isHubConsultTopic(run.topicKey)) coveredRunIds.add(run.runId)
     }
     const coveredEvents = new Set<string>()
     const byMsg = new Map<string, FriendCollabRun>()

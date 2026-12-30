@@ -3492,16 +3492,24 @@ async fn handle_post_message(
             .map_err(|_| HubError::invalid_input("consultTargets must be an array of routeKeys"))?,
     };
     // A consultation is for the Hub. An empty mention list keeps it away from the chat's own bot.
-    let consult_chat = if picked.is_empty() && !consult::is_command(text) {
-        None
-    } else {
-        state.hub.consult_chat_bot(&ctx, &conversation_id)
-    };
-    if consult_chat.is_none() && !picked.is_empty() {
-        return Err(HubError::invalid_input(
-            "consultTargets only works in your own private chat with a bot",
-        ));
+    // Whatever cannot be one is refused here and stored nowhere, so it never becomes an ordinary message.
+    let has_picker = obj.get("consultTargets").is_some_and(|v| !v.is_null());
+    let is_command = consult::is_command(text);
+    let refuse = |code: &str, why: &str| HubError::new(code, why, StatusCode::BAD_REQUEST);
+    if has_picker && is_command {
+        return Err(refuse("CONSULT_INPUT_CONFLICT", consult::CONFLICT));
     }
+    if has_picker && picked.is_empty() {
+        return Err(HubError::invalid_input("consultTargets must name at least one bot"));
+    }
+    let consult_chat = if has_picker || is_command {
+        state.hub.get_conversation_snapshot(&ctx, &conversation_id)?;
+        let bot = state.hub.consult_chat_bot(&ctx, &conversation_id);
+        Some(bot.ok_or_else(|| refuse("CONSULT_DM_ONLY", consult::DM_ONLY))?)
+    } else {
+        None
+    };
+    let consult_intent = consult_chat.is_some().then(|| consult::intent_of(&picked));
     let mentions = if consult_chat.is_some() { Some(Vec::new()) } else { mentions };
     let (msg, dup, receipts) = state.hub.post_message_with_relay_options(
         &ctx,
@@ -3523,6 +3531,7 @@ async fn handle_post_message(
         idem.as_deref(),
         offline_queue_policy,
         offline_queue_ttl_ms,
+        consult_intent,
     )?;
     let mut resp = json!({ "ok": true, "data": msg, "deduplicated": dup });
     if let Some(chat_route) = consult_chat {
@@ -5597,29 +5606,31 @@ async fn handle_connector_run(
     let conv_snap = state
         .hub
         .get_conversation_snapshot(&ctx, conversation_id)?;
-    if conv_snap.conversation.kind == "dm" {
-        // Clients that do not know consultations also ask the chat's bot to answer the command.
-        let card = trigger_msg_for_att
-            .and_then(|id| state.hub.explicit_card(&ctx, conversation_id, id));
-        if let Some(card) = card {
-            return Ok(json_ok(
-                StatusCode::ACCEPTED,
-                json!({
-                    "ok": true,
-                    "handledBy": "hub_consult",
-                    "requestId": obj.get("requestId"),
-                    "state": "completed",
-                    "deduplicated": true,
-                    "messageId": card.message_id,
-                    "finalText": card.text
-                }),
-            ));
-        }
-        if consult::is_command(prompt) {
-            return Err(HubError::invalid_input(
-                "Consultation commands have to be posted as a message in the private chat",
-            ));
-        }
+    // Clients that do not know consultations also ask the chat's bot to answer the command.
+    let card = trigger_msg_for_att
+        .and_then(|id| state.hub.explicit_card(&ctx, conversation_id, id));
+    if let Some(card) = card {
+        return Ok(json_ok(
+            StatusCode::ACCEPTED,
+            json!({
+                "ok": true,
+                "handledBy": "hub_consult",
+                "requestId": obj.get("requestId"),
+                "state": "completed",
+                "deduplicated": true,
+                "messageId": card.message_id,
+                "finalText": card.text
+            }),
+        ));
+    }
+    let sources = ["messageId", "sourceMessageId"].map(|k| obj.get(k).and_then(|v| v.as_str()).map(str::trim));
+    if sources.into_iter().flatten().any(|id| state.hub.is_consult_request(&ctx, conversation_id, id)) {
+        return Err(consult::not_for_the_bot());
+    }
+    if consult::is_command(prompt) {
+        return Err(HubError::invalid_input(
+            "Consultation commands have to be posted as a message in the private chat",
+        ));
     }
 
     let run_attachments = state.hub.resolve_attachments_for_connector_run(

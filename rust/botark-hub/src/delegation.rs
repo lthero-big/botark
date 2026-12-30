@@ -2997,7 +2997,14 @@ impl DelegationEngine {
             return Ok((latest, None));
         }
 
-        let ctx_inputs = hub.get_collab_thread_context_inputs(&tenant_id, &thread_id)?;
+        let mut ctx_inputs = hub.get_collab_thread_context_inputs(&tenant_id, &thread_id)?;
+        // The user approved one question. Nothing remembered from before goes with it.
+        let only_the_question = crate::hub_state::consult::is_consult_run(&prepared.run);
+        if only_the_question {
+            ctx_inputs.memory = None;
+            ctx_inputs.backing_messages.clear();
+            ctx_inputs.thread.collab_provider_session_id = None;
+        }
         let excerpt_inputs: Vec<CollabContextExcerptInput> = prepared
             .excerpts
             .iter()
@@ -3048,6 +3055,10 @@ impl DelegationEngine {
                 return Ok((updated, None));
             }
         };
+
+        if only_the_question {
+            compiled.system_prefix = None;
+        }
 
         // 2.5 Resolve explicitly authorized attachments/artifacts in-place (8-layer fail-closed, ZERO blob copy)
         let resolved_media = match hub
@@ -3107,7 +3118,7 @@ impl DelegationEngine {
                 .find(|r| r.tenant_id == tenant_id && r.run_id == run_id)
             {
                 r.context_audit = Some(compiled.audit.clone());
-                if !resolved_media.summaries.is_empty() {
+                if only_the_question || !resolved_media.summaries.is_empty() {
                     r.forwarded_attachment_count = Some(resolved_media.summaries.len());
                     r.forwarded_attachments = resolved_media.summaries.clone();
                 }
@@ -4916,6 +4927,10 @@ pub(crate) fn exact_friend_matches<'a>(name: &str, friends: &'a [Value]) -> Vec<
     let by_key: Vec<&Value> = friends.iter().filter(|f| f["routeKey"].as_str() == Some(clean)).collect();
     if !by_key.is_empty() {
         return by_key;
+    }
+    // A key that fits nobody names nobody. It must not become the name of another bot.
+    if clean.contains("::") {
+        return Vec::new();
     }
     let plain = |s: &str| s.to_lowercase().split_whitespace().collect::<String>();
     let wanted = plain(clean);

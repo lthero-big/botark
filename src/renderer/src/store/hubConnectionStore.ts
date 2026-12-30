@@ -7504,14 +7504,19 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         }
       }
 
-      const consulting =
-        scoped.conversationsById[conversationId]?.kind === 'dm' &&
-        (Boolean(consultTargets?.length) ||
-          (profile.capabilities?.includes(HUB_CONSULT_CAPABILITY) === true && isHubConsultCommand(cleanText)))
-      if (consulting) {
+      const picked = Boolean(consultTargets?.length)
+      const isCommand =
+        profile.capabilities?.includes(HUB_CONSULT_CAPABILITY) === true && isHubConsultCommand(cleanText)
+      if (picked || isCommand) {
         const refuse = (error: string, code?: string) => {
           pushNotice('warning', error)
           return { ok: false as const, error, ...(code ? { code } : {}) }
+        }
+        if (scoped.conversationsById[conversationId]?.kind !== 'dm') {
+          return refuse('/ask 和 /compare 只能在你和 Bot 的私聊里使用，这条消息没有发送')
+        }
+        if (picked && isCommand) {
+          return refuse('已经选择了要咨询的 Bot，就不要再写 /ask 或 /compare。请去掉其中一种后再发送')
         }
         if (profile.connectionState === 'offline') return refuse('咨询其他 Bot 需要在线发送，请连接后再试')
         if (!cleanText) return refuse('请写明要问的问题')

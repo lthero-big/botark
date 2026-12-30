@@ -746,7 +746,7 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
             let inner = hub.inner.read().unwrap();
             let rec = inner.event_log.messages_by_conversation.values().flatten()
                 .filter(|m| m.author_id == "hub:consult" && id.is_none_or(|id| m.message_id == id)).last().unwrap();
-            (rec.message_id.clone(), rec.metadata.clone().unwrap())
+            (rec.message_id.clone(), serde_json::from_str::<Value>(&inner.content_slots.slots[&format!("{}#card", rec.current_content_slot_id)]).unwrap())
         };
         let before = beta_reqs.lock().unwrap().len();
         let (id, meta) = card(None);
@@ -1397,7 +1397,8 @@ async fn a_cloud_bot_dm_never_asks_against_the_users_message() {
         assert_eq!(counts(), (0, 0), "{text}");
         let inner = hub.inner.read().unwrap();
         let card = inner.event_log.messages_by_conversation.values().flatten().filter(|m| m.author_id == "hub:consult").last().unwrap();
-        let card = &card.metadata.as_ref().unwrap()["hubConsult"];
+        let card: Value = serde_json::from_str(&inner.content_slots.slots[&format!("{}#card", card.current_content_slot_id)]).unwrap();
+        let card = &card["hubConsult"];
         assert_eq!((card["stage"].as_str(), card["targets"].as_array().map(Vec::len)), (Some("awaiting_confirmation"), Some(1)));
     }
 }

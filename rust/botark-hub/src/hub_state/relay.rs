@@ -164,6 +164,7 @@ impl RelayUndo {
             if let Some(list) = log.messages_by_conversation.get_mut(&c.key) {
                 for added in list.drain(c.messages.unwrap_or(0)..) {
                     inner.content_slots.slots.remove(&added.current_content_slot_id);
+                    inner.content_slots.slots.remove(&consult::card_slot(&added.current_content_slot_id));
                 }
             }
             if c.messages.is_none() {
@@ -2006,6 +2007,11 @@ impl HubEngine {
         let clean_prompt = prompt.trim();
         if clean_prompt.is_empty() {
             return Err(HubError::invalid_input("Group relay prompt cannot be empty"));
+        }
+        if source_message_id
+            .is_some_and(|id| Self::is_consult_request_locked(inner, &ctx.tenant_id, conversation_id, id))
+        {
+            return Err(consult::not_for_the_bot());
         }
         assert_no_secrets(clean_prompt, None)?;
         let is_main_session = job_purpose == RelayJobPurpose::DirectDm

@@ -8,8 +8,12 @@
 //!   and nothing is sent until they confirm that card.
 //!
 //! One consultation is one message by "BotArk Hub" in the original chat, updated in place. Its
-//! metadata holds the whole state, so an older Hub can still load the log. Right before every send,
-//! `consult_may_send_locked` checks that state again under the state lock.
+//! content lives in content slots only, one per revision; the log keeps the id and the stage. So
+//! deleting the card erases the content everywhere, including from events that are replayed later.
+//! Right before every send, `consult_may_send_locked` checks that state again under the state lock.
+//!
+//! The user's message that asked is marked in the same save that stores it (`consult_intent`). The
+//! mark outlives the card and keeps the message away from the chat's own bot for good.
 use super::*;
 use crate::delegation::{
     exact_friend_matches, friend_names, name_list_end, refuses_friend_consultation,
@@ -25,17 +29,64 @@ const AUTHOR_NAME: &str = "BotArk Hub";
 const DEVICE_ID: &str = "hub-consult";
 const RUN_KEY_PREFIX: &str = "hub-consult:";
 
-pub(super) fn is_consult_run(run: &FriendCollabRun) -> bool {
+pub(crate) fn is_consult_run(run: &FriendCollabRun) -> bool {
     run.idempotency_key.starts_with(RUN_KEY_PREFIX)
+}
+
+/// Threads of consultations are not open to other collaborations.
+pub(super) fn topic_is_reserved(topic: &str, run_key: &str) -> bool {
+    topic.starts_with(TOPIC) && !run_key.starts_with(RUN_KEY_PREFIX)
+}
+
+/// Where the content of a card's revision is stored, next to its text.
+pub(super) fn card_slot(text_slot: &str) -> String {
+    format!("{text_slot}#card")
+}
+
+/// All that the log itself says about a card.
+fn marker(c: &HubConsult) -> Value {
+    json!({ META: { "consultId": c.consult_id, "stage": c.stage } })
+}
+
+/// The metadata that clients get for a card's revision, or `stored` when its content is erased.
+pub(super) fn shown_metadata(slots: &HashMap<String, String>, text_slot: &str, stored: Option<Value>) -> Option<Value> {
+    slots.get(&card_slot(text_slot)).and_then(|s| serde_json::from_str(s).ok()).or(stored)
+}
+
+/// What a message asks the Hub to do. Repeating its id with something else is a conflict.
+pub(crate) fn intent_of(picked: &[String]) -> String {
+    let mut keys = picked.to_vec();
+    keys.sort();
+    sha256_hex(&json!([META, if picked.is_empty() { "command" } else { "picked" }, keys]).to_string())
+}
+
+pub(crate) fn not_for_the_bot() -> HubError {
+    HubError::conflict(
+        "HUB_CONSULT_MESSAGE",
+        "This message was a consultation for the Hub and is not sent to the chat's bot",
+    )
+}
+
+/// What is about to be sent, as opposed to what the user approved.
+pub(super) struct Outgoing<'a> {
+    pub target_route_key: &'a str,
+    pub question: &'a str,
+    pub attachment_ids: Vec<&'a str>,
+    /// Excerpts and artifacts. A consultation never has any.
+    pub extras: usize,
 }
 const TICKET_REASON: &str = "HUB_CONSULT_PROPOSAL";
 const RESULT_UNKNOWN: &str = "CONSULT_RESULT_UNKNOWN";
+/// Every consultation has its own thread, named after this and its id.
 const TOPIC: &str = "hub-consult";
 const MAX_TARGETS: usize = crate::delegation::HARD_MAX_PARALLEL_CONCURRENCY;
 const MAX_QUESTION_CHARS: usize = 8_000;
 const MAX_REPLY_CHARS: usize = 12_000;
 const REFUSED: &str =
     "这条消息里有“不要问、不要外发”一类的限制。如果确实要咨询，请换个说法再发一次。";
+pub(crate) const CONFLICT: &str =
+    "已经选择了要咨询的 Bot，就不要再写 /ask 或 /compare。请去掉其中一种后再发送。";
+pub(crate) const DM_ONLY: &str = "/ask 和 /compare 只能在你和 Bot 的私聊里使用，这条消息没有发送。";
 const USAGE: &str =
     "请发送“/ask 名称：问题”咨询一个 Bot，或“/compare 名称1, 名称2：问题”同时咨询几个（最多 4 个）。";
 
@@ -167,6 +218,9 @@ pub(crate) fn read_request(text: &str, picked: &[String], friends: &[Value]) -> 
     if refuses_friend_consultation(text, friend_names(friends)) {
         return Err(REFUSED.into());
     }
+    if !picked.is_empty() && is_command(text) {
+        return Err(CONFLICT.into());
+    }
     let (names, question, wanted) = if !picked.is_empty() {
         (picked.to_vec(), text, 1..=MAX_TARGETS)
     } else {
@@ -195,7 +249,12 @@ pub(crate) fn read_request(text: &str, picked: &[String], friends: &[Value]) -> 
     }
     let mut targets: Vec<Target> = Vec::new();
     for name in &names {
-        let found = exact_friend_matches(name, friends);
+        // A picked bot is one routeKey, byte for byte. It is never read as a name.
+        let found = if picked.is_empty() {
+            exact_friend_matches(name, friends)
+        } else {
+            friends.iter().filter(|f| f["routeKey"].as_str() == Some(name)).collect()
+        };
         let friend = match found[..] {
             [f] => f,
             [] => {
@@ -271,11 +330,78 @@ pub(super) fn is_card(rec: &HubMessageRecord) -> bool {
     rec.author_id == AUTHOR_ID && rec.author_kind == "bot"
 }
 
-fn read_card(rec: &HubMessageRecord) -> Option<HubConsult> {
+fn read_card(rec: &HubMessageRecord, slots: &HashMap<String, String>) -> Option<HubConsult> {
     if !is_card(rec) || rec.status != "active" {
         return None;
     }
-    serde_json::from_value(rec.metadata.as_ref()?.get(META)?.clone()).ok()
+    let meta: Value = serde_json::from_str(slots.get(&card_slot(&rec.current_content_slot_id))?).ok()?;
+    serde_json::from_value(meta.get(META)?.clone()).ok()
+}
+
+/// The consultation of a card, also after its content was erased.
+pub(super) fn consult_id_of(rec: &HubMessageRecord) -> Option<&str> {
+    is_card(rec).then(|| rec.metadata.as_ref()?[META]["consultId"].as_str()).flatten()
+}
+
+/// Erases what was asked and answered in a consultation whose card is gone: runs, thread, memory and
+/// result files. Ids, states and times stay for the audit and so that nothing is asked twice.
+/// Returns the files whose blobs have to be deleted.
+pub(super) fn erase_runs(
+    log: &mut EventLogSnapshot,
+    slots: &mut HashMap<String, String>,
+    tenant: &str,
+    consult_id: &str,
+    now: i64,
+) -> Vec<String> {
+    let key = format!("{RUN_KEY_PREFIX}{consult_id}");
+    let mut runs = HashSet::new();
+    let mut threads = HashSet::new();
+    for r in log.collab_runs.iter_mut().filter(|r| r.tenant_id == tenant && r.idempotency_key == key) {
+        r.core_question.clear();
+        r.reply_summary = None;
+        r.error_message = None;
+        r.unsupported_media_reason = None;
+        r.forwarded_attachments.clear();
+        r.output_artifacts.clear();
+        if let Some(m) = log.collab_run_internals.get_mut(&r.run_id) {
+            m.prompt_for_friend = None;
+            m.excerpts.clear();
+        }
+        runs.insert(r.run_id.clone());
+        threads.insert(r.collab_thread_id.clone());
+    }
+    for t in log.collab_threads.iter_mut().filter(|t| t.tenant_id == tenant && threads.contains(&t.collab_thread_id)) {
+        t.collab_provider_session_id = None;
+        log.collab_thread_memories.remove(&format!("{tenant}::{}", t.collab_thread_id));
+        let backing = conv_composite_key(tenant, &t.backing_conversation_id);
+        for m in log.messages_by_conversation.get_mut(&backing).into_iter().flatten() {
+            for r in &m.revisions {
+                slots.remove(&r.content_slot_id);
+            }
+            slots.remove(&m.current_content_slot_id);
+            m.attachments.clear();
+            m.status = "deleted".into();
+            m.deleted_at_ms.get_or_insert(now);
+        }
+    }
+    let mut files = Vec::new();
+    for a in log.attachments.iter_mut().filter(|a| {
+        a.tenant_id == tenant && a.collab_run_id.as_ref().is_some_and(|id| runs.contains(id))
+    }) {
+        slots.remove(&a.content_slot_id);
+        a.status = Some("shredded".into());
+        a.name = "已删除".into();
+        files.push(a.attachment_id.clone());
+    }
+    for e in log.events.iter_mut().filter(|e| e.tenant_id == tenant) {
+        let is = |k: &str| e.payload.get(k).and_then(Value::as_str);
+        if is("runId").is_some_and(|id| runs.contains(id)) {
+            e.payload.remove("unsupportedMediaReason");
+        } else if is("attachmentId").is_some_and(|id| files.iter().any(|f| f == id)) {
+            e.payload.remove("name");
+        }
+    }
+    files
 }
 
 /// True when the run was never accepted by the target.
@@ -333,12 +459,12 @@ pub(super) fn reconcile_on_startup(
     log: &mut EventLogSnapshot,
     slots: &mut HashMap<String, String>,
     now: i64,
-) -> usize {
+) -> (usize, Vec<String>) {
     let mut count = 0;
     let mut events = Vec::new();
     for list in log.messages_by_conversation.values_mut() {
         for rec in list.iter_mut() {
-            let Some(mut consult) = read_card(rec).filter(|c| c.stage == Stage::Running) else { continue };
+            let Some(mut consult) = read_card(rec, slots).filter(|c| c.stage == Stage::Running) else { continue };
             consult.stage = Stage::Failed;
             consult.reason = Some(
                 "咨询时 Hub 重启，结果未知。Hub 没有重新发送，需要时请再问一次。".to_string(),
@@ -347,10 +473,9 @@ pub(super) fn reconcile_on_startup(
             let slot = format!("slot_msg_{}", generate_uuid_v7(now));
             rec.current_content_slot_id = slot.clone();
             rec.audit.content_sha256 = sha256_hex(&text);
+            slots.insert(card_slot(&slot), json!({ META: consult }).to_string());
             slots.insert(slot, text);
-            if let Some(meta) = rec.metadata.as_mut() {
-                meta[META] = json!(consult);
-            }
+            rec.metadata = Some(marker(&consult));
             rec.version += 1;
             rec.updated_at_ms = now;
             rec.revisions.push(MessageRevisionMeta {
@@ -390,7 +515,27 @@ pub(super) fn reconcile_on_startup(
             payload: edit_payload(&rec),
         });
     }
-    count
+    // The Hub stopped between the deletion of a card and the end of its consultation.
+    let kept: HashSet<&str> = log
+        .messages_by_conversation
+        .values()
+        .flatten()
+        .filter(|m| m.status == "active")
+        .filter_map(consult_id_of)
+        .collect();
+    let gone: HashSet<(String, String)> = log
+        .collab_runs
+        .iter()
+        .filter(|r| !r.core_question.is_empty() || r.reply_summary.is_some())
+        .filter_map(|r| Some((r.tenant_id.clone(), r.idempotency_key.strip_prefix(RUN_KEY_PREFIX)?)))
+        .filter(|(_, id)| !kept.contains(id))
+        .map(|(tenant, id)| (tenant, id.to_string()))
+        .collect();
+    let mut files = Vec::new();
+    for (tenant, id) in &gone {
+        files.extend(erase_runs(log, slots, tenant, id, now));
+    }
+    (count + gone.len(), files)
 }
 
 fn edit_payload(rec: &HubMessageRecord) -> serde_json::Map<String, Value> {
@@ -400,9 +545,6 @@ fn edit_payload(rec: &HubMessageRecord) -> serde_json::Map<String, Value> {
     p.insert("version".into(), json!(rec.version));
     p.insert("contentSha256".into(), json!(rec.audit.content_sha256));
     p.insert("metadata".into(), json!(rec.metadata));
-    if !rec.attachments.is_empty() {
-        p.insert("attachments".into(), json!(rec.attachments));
-    }
     p
 }
 
@@ -457,7 +599,7 @@ impl HubEngine {
             .get(&conv_composite_key(tenant, conv))
             .into_iter()
             .flat_map(|list| list.iter().enumerate().rev())
-            .filter_map(|(i, m)| Some((i, read_card(m)?)))
+            .filter_map(|(i, m)| Some((i, read_card(m, &inner.content_slots.slots)?)))
     }
 
     /// The card of a message that the Hub already handled instead of the chat's bot.
@@ -475,6 +617,19 @@ impl HubEngine {
 
     pub(crate) fn explicit_card(&self, ctx: &RequestContext, conv: &str, source: &str) -> Option<HubMessage> {
         Self::explicit_card_locked(&self.inner.read().unwrap(), &ctx.tenant_id, conv, source)
+    }
+
+    /// The message was for the Hub, even if its card was deleted or never written.
+    pub(crate) fn is_consult_request_locked(inner: &HubInner, tenant: &str, conv: &str, id: &str) -> bool {
+        inner
+            .event_log
+            .messages_by_conversation
+            .get(&conv_composite_key(tenant, conv))
+            .is_some_and(|list| list.iter().any(|m| m.message_id == id && m.consult_intent.is_some()))
+    }
+
+    pub(crate) fn is_consult_request(&self, ctx: &RequestContext, conv: &str, id: &str) -> bool {
+        Self::is_consult_request_locked(&self.inner.read().unwrap(), &ctx.tenant_id, conv, id)
     }
 
     fn own_message_locked(inner: &HubInner, ctx: &RequestContext, conv: &str, id: &str) -> bool {
@@ -726,8 +881,7 @@ impl HubEngine {
         ctx: &RequestContext,
         conv: &str,
         run_key: &str,
-        target_route_key: &str,
-        question: &str,
+        out: Outgoing<'_>,
     ) -> bool {
         let Some(id) = run_key.strip_prefix(RUN_KEY_PREFIX) else { return true };
         let Some((_, c)) = Self::cards(inner, &ctx.tenant_id, conv).find(|(_, c)| c.consult_id == id) else {
@@ -749,8 +903,11 @@ impl HubEngine {
             && c.requested_by == ctx.actor_id
             && source_ok
             && authorised
-            && c.question == question
-            && c.targets.iter().any(|t| t.route_key == target_route_key)
+            && c.question == out.question
+            && c.targets.iter().any(|t| t.route_key == out.target_route_key)
+            && out.extras == 0
+            && out.attachment_ids.len() == c.attachments.len()
+            && c.attachments.iter().all(|a| out.attachment_ids.contains(&a.attachment_id.as_str()))
             && Self::consult_actor_locked(inner, ctx, conv).is_ok()
             && self.consult_binding(inner, ctx, conv, &c).is_ok_and(|b| safe_equal_str(&b, &c.binding))
     }
@@ -771,7 +928,7 @@ impl HubEngine {
             author_route: consult.chat_route.clone(),
         };
         let text = consult.text();
-        let metadata = json!({ META: consult });
+        let metadata = marker(consult);
         let (id, seq) = Self::append_internal_backing_bot_message_locked(
             inner, &ctx.tenant_id, conv, &author, &text, consult.source_message_id.clone(), metadata.clone(), now,
         );
@@ -789,6 +946,7 @@ impl HubEngine {
         let key = conv_composite_key(&ctx.tenant_id, conv);
         let at = inner.event_log.messages_by_conversation[&key].len() - 1;
         let slot = inner.event_log.messages_by_conversation[&key][at].current_content_slot_id.clone();
+        inner.content_slots.slots.insert(card_slot(&slot), json!({ META: consult }).to_string());
         let event = Self::append_event_locked(
             inner, &ctx.tenant_id, conv, seq, "message.created", AUTHOR_ID, DEVICE_ID, now, None,
             MessageVisibility::All, Some(slot), payload,
@@ -845,10 +1003,11 @@ impl HubEngine {
         }
         let slot = format!("slot_msg_{}", generate_uuid_v7(now));
         inner.content_slots.slots.insert(slot.clone(), text.clone());
+        inner.content_slots.slots.insert(card_slot(&slot), metadata.to_string());
         rec.current_content_slot_id = slot.clone();
         rec.version += 1;
         rec.updated_at_ms = now;
-        rec.metadata = Some(metadata);
+        rec.metadata = Some(marker(consult));
         rec.audit.content_sha256 = sha256_hex(&text);
         rec.revisions.push(MessageRevisionMeta {
             version: rec.version,
@@ -877,6 +1036,7 @@ impl HubEngine {
         if let Err(e) = self.commit_relay_locked(inner, undo, &[event]) {
             inner.event_log.messages_by_conversation.get_mut(&key).unwrap()[at] = old;
             inner.content_slots.slots.remove(&slot);
+            inner.content_slots.slots.remove(&card_slot(&slot));
             for i in bound {
                 inner.event_log.attachments[i].parent_message_id.clear();
             }
@@ -976,14 +1136,25 @@ impl HubEngine {
         let text = redact_secrets_in_text(&result_text(&exchanges, &rejected)).0;
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
-        // Deleted by the user meanwhile: there is nothing left to update.
-        let Some((at, _)) = Self::cards(&inner, &ctx.tenant_id, conv)
-            .find(|(_, c)| c.consult_id == consult.consult_id && c.stage == Stage::Running)
-        else {
-            return Ok(());
+        let card = Self::cards(&inner, &ctx.tenant_id, conv).find(|(_, c)| c.consult_id == consult.consult_id);
+        let at = match card {
+            Some((at, c)) if c.stage == Stage::Running => at,
+            Some(_) => return Ok(()),
+            // Deleted by the user meanwhile, so an answer that still came in goes as well.
+            None => return self.erase_consult_locked(&mut inner, &ctx.tenant_id, &consult.consult_id),
         };
         self.save_card_locked(&mut inner, ctx, conv, at, &done, text, Some((summary, files)), now)?;
         Ok(())
+    }
+
+    fn erase_consult_locked(&self, inner: &mut HubInner, tenant: &str, consult_id: &str) -> HubResult<()> {
+        let files = erase_runs(&mut inner.event_log, &mut inner.content_slots.slots, tenant, consult_id, now_ms());
+        for id in &files {
+            let _ = self.storage.delete_attachment_blob(id);
+        }
+        self.invalidate_relay_grants_for_attachments(tenant, &files);
+        self.persist_content_slots(inner)?;
+        self.persist_event_log(inner)
     }
 
     fn consult_exchange(&self, run: &FriendCollabRun) -> FriendDmExchangeRecord {
@@ -1080,7 +1251,7 @@ async fn ask_all(
         max_retries: None,
         post_raw_batch_summary_message: Some(false),
         trigger_mode_override: Some(TOPIC.to_string()),
-        topic_key: Some(TOPIC.to_string()),
+        topic_key: Some(format!("{TOPIC}:{}", consult.consult_id)),
         topic_label: None,
         idempotency_key: None,
         correlation_id: Some(format!("corr_{}", consult.consult_id)),
@@ -1178,9 +1349,13 @@ mod tests {
     fn picked_bots_get_the_whole_text() {
         let f = friends();
         let (g, q) = ("h::gemini::a::g1", "h::qwen::a::q1");
-        assert_eq!(read("/ask 小青：1", &[g], &f), Some((vec!["g1".into()], "/ask 小青：1".into())));
+        for text in ["/ask 小青：1", "/ask Gemini Main：1", " /compare Gemini Main, 术语库：1", "/ask"] {
+            assert_eq!(read(text, &[g], &f), None, "two ways to choose at once: {text}");
+        }
         assert_eq!(read("1+1", &[g, q], &f).unwrap().0, ["g1", "q1"]);
-        for (text, picked) in [("1", vec![g, g]), ("1", vec!["h::x::a::none"]), ("1", vec![""]), (" ", vec![g]), ("不要外发：1+1", vec![g]), ("1", vec!["h::dot::a::d1"])] {
+        for (text, picked) in [("1", vec![g, g]), ("1", vec!["h::x::a::none"]), ("1", vec![""]), (" ", vec![g]), ("不要外发：1+1", vec![g]), ("1", vec!["h::dot::a::d1"]),
+            // Only the exact key, never a name, an id or a key that is almost right.
+            ("1", vec!["Gemini Main"]), ("1", vec!["g1"]), ("1", vec!["h::gemini::a::G1"]), ("1", vec![" h::gemini::a::g1"]), ("1", vec!["@h::gemini::a::g1"])] {
             assert_eq!(read(text, &picked, &f), None, "{text} {picked:?}");
         }
     }

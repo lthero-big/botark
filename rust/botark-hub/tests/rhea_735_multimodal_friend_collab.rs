@@ -409,7 +409,8 @@ async fn upload_attachment(
 fn last_consult_card(hub: &Arc<HubEngine>) -> Value {
     let inner = hub.inner.read().unwrap();
     let cards = inner.event_log.messages_by_conversation.values().flatten().filter(|m| m.author_id == "hub:consult");
-    cards.max_by_key(|m| m.created_at_ms).unwrap().metadata.clone().unwrap()
+    let card = cards.max_by_key(|m| m.created_at_ms).unwrap();
+    serde_json::from_str(&inner.content_slots.slots[&format!("{}#card", card.current_content_slot_id)]).unwrap()
 }
 
 async fn finished_consult_card(hub: &Arc<HubEngine>) -> Value {

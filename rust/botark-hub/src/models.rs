@@ -1099,6 +1099,10 @@ pub struct HubMessageRecord {
     pub attachments: Vec<HubAttachmentSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<MessageReference>,
+    /// Set when the message asked the Hub for a consultation (RHEA-885), as a hash of the choice.
+    /// Saved with the message, never shown to clients, and kept after the card is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_intent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
