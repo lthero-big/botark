@@ -496,9 +496,24 @@ internal fun desktopBotId(nodeId: String, accountId: String, botId: String): Str
 }
 
 /** One row on the home screen: on the Hub, on this phone's desktop snapshot, or both. */
-internal data class HomeBot(val hub: HubBot?, val local: SyncedBot?, val chat: HubChat? = null) {
+internal data class HomeBot(
+    val hub: HubBot?,
+    val local: SyncedBot?,
+    val chat: HubChat? = null,
+    val canonicalDirectDmRoom: String? = null
+) {
     val key get() = hub?.route?.key ?: "local:${local!!.id}"
     val provider get() = hub?.route?.provider ?: local!!.platformId.wireId
+
+    /**
+     * Authorized local main-session Bots (e.g. Grok) MUST enter via idempotent `POST /conversations/direct`
+     * whenever the authoritative canonical DM ID is not yet confirmed or differs from `chat.room`
+     * (e.g. legacy non-canonical DM or pinned/recent `readChats` mismatch, `RHEA-947` P1).
+     */
+    fun needsCanonicalDirectDmUpgrade(): Boolean =
+        hub?.isLocalMainSessionBot() == true &&
+            hub.isMainSessionAuthorized() &&
+            (canonicalDirectDmRoom == null || chat?.room != canonicalDirectDmRoom)
 }
 
 internal data class HomeGroup(val id: String, val name: String?, val bots: List<HomeBot>)
@@ -536,7 +551,9 @@ internal fun hubHome(hub: HubState, local: List<SyncedBot>): HubHome? {
                 desktopBotId(node, bot.activeAccountId, bot.id))]
         }.singleOrNull()?.let { it.route.key to bot }
     }.toMap()
-    val rows = list.bots.map { HomeBot(it, matched[it.route.key], chats[it.route.key]) }
+    val rows = list.bots.map {
+        HomeBot(it, matched[it.route.key], chats[it.route.key], hub.canonicalDirectDmRooms[it.route.key])
+    }
     val (pinned, rest) = rows.partition { it.chat?.pinned == true }
     val known = list.groups.map { it.id }.toSet()
     val first = list.groups.firstOrNull()?.id
@@ -566,6 +583,7 @@ internal fun HomeBot.target(canSend: Boolean): HomeTarget = when {
         if (local != null) HomeTarget.LOCAL else HomeTarget.MAIN_SESSION_AUTH_REQUIRED
     local != null && (chat != null || hub?.canOpenDirectDm() == true) -> HomeTarget.ASK
     local != null -> HomeTarget.LOCAL
+    needsCanonicalDirectDmUpgrade() -> HomeTarget.OPEN_DM
     chat != null -> HomeTarget.HUB
     hub != null -> when (hub.directDmStatus()) {
         DirectDmStatus.READY, DirectDmStatus.OFFLINE_QUEUEABLE -> HomeTarget.OPEN_DM

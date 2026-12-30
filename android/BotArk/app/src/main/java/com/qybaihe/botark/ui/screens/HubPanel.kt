@@ -109,18 +109,24 @@ internal fun isMainSessionDmComposerBlocked(
 }
 
 /**
- * Group mention picker guard (`RHEA-946` P2-1):
- * Excludes local main-session Grok Bots AND unverified cold-start Grok routes (`knownBot == null`)
- * until `botList` confirms `cloud_bot`.
+ * Group mention picker guard (`RHEA-946` P2-1 / `RHEA-947` N4):
+ * - Excludes confirmed local main-session Grok Bots;
+ * - Excludes unknown Grok routes on cold start (`botListLoaded == false`) or for own-account routes;
+ * - When `botList` is loaded, allows foreign members' unknown Grok routes in shared groups to be
+ *   evaluated by the Hub instead of misblocking colleagues' cloud Grok bots.
  */
 internal fun isGroupMentionExcludedForMainSession(
     isGroupRoom: Boolean,
     route: BotRoute,
-    knownBot: HubBot?
-): Boolean = isGroupRoom && (
-    knownBot?.isLocalMainSessionBot() == true ||
-        (knownBot == null && requiresMainSessionForDirectDm(route.provider))
-)
+    knownBot: HubBot?,
+    botListLoaded: Boolean = false,
+    ownAccountId: String? = null
+): Boolean {
+    if (!isGroupRoom) return false
+    if (knownBot != null) return knownBot.isLocalMainSessionBot()
+    if (!requiresMainSessionForDirectDm(route.provider)) return false
+    return !botListLoaded || ownAccountId == null || route.account == ownAccountId
+}
 
 /**
  * Runs a secondary Hub refresh (relay jobs / bot list) without swallowing fatal security or
@@ -1243,9 +1249,16 @@ internal fun HubPanel(
                             val route = runCatching { Json.decodeFromJsonElement<BotRoute>(member.getValue("route")) }
                                 .getOrNull() ?: return@mapNotNull null
                             if (route.hub != state.profile.hubId) return@mapNotNull null
-                            // Main-session local Grok Bots (and unverified cold-start Grok routes before botList confirms cloud_bot)
+                            // Main-session local Grok Bots (and unverified cold-start / own-account Grok routes)
                             // are strictly excluded from group auto-collab mentions.
-                            if (isGroupMentionExcludedForMainSession(isGroupRoom, route, knownBotsByRoute[route])) {
+                            if (isGroupMentionExcludedForMainSession(
+                                    isGroupRoom = isGroupRoom,
+                                    route = route,
+                                    knownBot = knownBotsByRoute[route],
+                                    botListLoaded = state.botList != null,
+                                    ownAccountId = state.profile.accountId
+                                )
+                            ) {
                                 return@mapNotNull null
                             }
                             route to (member["displayName"] as? JsonPrimitive)?.content.orEmpty()
@@ -1420,6 +1433,13 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
+                            current.consumeRejectedDraft(target)?.let { restored ->
+                                androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
+                                    if (draft.text.isBlank()) {
+                                        draft = TextFieldValue(restored, TextRange(restored.length))
+                                    }
+                                }
+                            }
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
                             if (current.state.blocked) tr("需升级，保留待发")

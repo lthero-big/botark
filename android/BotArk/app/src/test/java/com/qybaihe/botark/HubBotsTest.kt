@@ -261,6 +261,10 @@ class HubBotsTest {
                         val routeKey = reqBody.id("targetRouteKey")
                         val targetRoute = reqBody.getValue("targetRoute").jsonObject
                         val existing = directConversations[routeKey]
+                            ?: chats.firstOrNull {
+                                it.string("kind") == "dm" &&
+                                    (it["primaryBotRoute"] as? JsonObject)?.botRoute()?.wireKey == routeKey
+                            }?.string("conversationId")?.also { directConversations[routeKey] = it }
                         val convId = existing ?: "dm_${directConversations.size + 1}".also {
                             directConversations[routeKey] = it
                         }

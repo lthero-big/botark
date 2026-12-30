@@ -552,6 +552,8 @@ object UiText {
         "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。" to "この Bot のメインセッション直接チャット認可が取り消されたため、未送信メッセージをキューから削除しました。",
         "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。" to "この送信待ちメッセージはメインセッション直接チャットの権限または会話範囲の制限により送信されず、キューから削除しました（他の会話には影響しません）。",
         "正在核验 Bot 授权状态，暂未发送待发消息。" to "Bot の認可状態を確認中のため、送信待ちメッセージはまだ送信していません。",
+        "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "この Bot のメインセッション直接チャット認可バージョンが変更されたため、旧認可中の未送信メッセージをキューから削除しました。",
+        "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "メッセージに鍵や機密情報と思われる内容が含まれていたためサーバーに拒否されました（他の会話には影響しません）。",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -1156,6 +1158,8 @@ object UiText {
         "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。" to "이 Bot의 메인 세션 직접 채팅 권한이 취소되어 해당 대화의 미전송 대기 메시지를 정리했습니다.",
         "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。" to "이 대기 메시지는 메인 세션 직접 채팅 권한 또는 대화 범위 제한으로 전송되지 않았으며 대기열에서 제거했습니다(다른 대화에는 영향 없음).",
         "正在核验 Bot 授权状态，暂未发送待发消息。" to "Bot 권한 상태를 확인 중이어서 대기 메시지를 아직 전송하지 않았습니다.",
+        "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "이 Bot의 메인 세션 직접 채팅 권한 버전이 변경되어 이전 권한으로 대기 중이던 미전송 메시지를 정리했습니다.",
+        "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "메시지에 키 또는 민감한 자격 증명으로 보이는 내용이 포함되어 서버에서 거부되었습니다(다른 대화에는 영향 없음).",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1757,6 +1761,8 @@ object UiText {
         "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。" to "Main-session direct chat authorization was revoked; cleared unsent queued messages for this chat.",
         "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。" to "Queued message was blocked by main-session direct chat authorization or scope rules and removed from the queue; other chats are unaffected.",
         "正在核验 Bot 授权状态，暂未发送待发消息。" to "Verifying bot authorization status; queued message was not sent yet.",
+        "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "Main-session direct chat authorization version changed; cleared unsent messages queued under the previous grant.",
+        "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "Message appears to contain a secret or credential and was rejected by the server; other chats are unaffected.",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(

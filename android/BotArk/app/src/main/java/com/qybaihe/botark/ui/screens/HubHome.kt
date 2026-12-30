@@ -228,6 +228,23 @@ private class HomeRow(
     val unread: Long, val approvals: Int, val status: ConnectionStatus?
 )
 
+internal fun homeRowIdleSubtitle(item: HomeBot, hub: HubHomeState): String {
+    val hubBot = item.hub
+    val hubStatusText = hubBot?.statusText?.takeIf { it.isNotBlank() }
+    return when {
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED ->
+            if (hubBot.isSharedVisibilityScope()) tr("共享范围不支持主会话直聊")
+            else tr("需在 Mac 端开启主会话直聊授权")
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
+            hubStatusText ?: tr("仅本机/官网")
+        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE ->
+            hubStatusText ?: tr("节点离线 · 可排队")
+        hubBot != null && !hubBot.available && !hub.stale && hubStatusText != null ->
+            hubStatusText
+        else -> item.platform?.displayName ?: item.provider
+    }
+}
+
 @Composable
 private fun homeRow(
     item: HomeBot,
@@ -253,20 +270,7 @@ private fun homeRow(
         item.hub?.available == true -> ConnectionStatus.ONLINE
         else -> ConnectionStatus.OFFLINE
     }
-    val hubBot = item.hub
-    val hubStatusText = hubBot?.statusText?.takeIf { it.isNotBlank() }
-    val idle: String = when {
-        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED ->
-            if (!hubBot.isPrivateVisibilityScope()) tr("共享范围不支持主会话直聊")
-            else tr("需在 Mac 端开启主会话直聊授权")
-        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.MANUAL_BRIDGE ->
-            hubStatusText ?: tr("仅本机/官网")
-        hubBot != null && !hub.stale && hubBot.directDmStatus() == DirectDmStatus.OFFLINE_QUEUEABLE ->
-            hubStatusText ?: tr("节点离线 · 可排队")
-        hubBot != null && !hubBot.available && !hub.stale && hubStatusText != null ->
-            hubStatusText
-        else -> item.platform?.displayName ?: item.provider
-    }
+    val idle = homeRowIdleSubtitle(item, hub)
     return HomeRow(
         item = item,
         title = homeTitle(item, all, state),
@@ -510,7 +514,8 @@ internal fun HubHomeList(
                 TextButton(onClick = {
                     askingKey = null
                     val existing = bot.chat
-                    if (existing != null) onOpenHubRoom(existing.room) else launchDirectDm(bot)
+                    if (existing != null && !bot.needsCanonicalDirectDmUpgrade()) onOpenHubRoom(existing.room)
+                    else launchDirectDm(bot)
                 }) { Text(tr("打开服务器对话")) }
             },
             dismissButton = {

@@ -129,6 +129,8 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         tr("该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_SEND_STATUS_UNKNOWN" ->
         tr("桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "SECRET_REJECTED" ->
+        tr("消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。")
     error is MainSessionAuthRequired ->
         tr("需在 Mac 端开启主会话直聊授权")
     error is HubAuthRejected -> {
