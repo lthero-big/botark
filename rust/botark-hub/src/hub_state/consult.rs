@@ -53,11 +53,12 @@ pub(super) fn shown_metadata(slots: &HashMap<String, String>, text_slot: &str, s
     slots.get(&card_slot(text_slot)).and_then(|s| serde_json::from_str(s).ok()).or(stored)
 }
 
-/// What a message asks the Hub to do. Repeating its id with something else is a conflict.
-pub(crate) fn intent_of(picked: &[String]) -> String {
+/// What a message asked the Hub to do, with its first text. Repeating its id with something else is
+/// a conflict, also after the message was edited.
+pub(crate) fn intent_of(text: &str, picked: &[String]) -> String {
     let mut keys = picked.to_vec();
     keys.sort();
-    sha256_hex(&json!([META, if picked.is_empty() { "command" } else { "picked" }, keys]).to_string())
+    sha256_hex(&json!([META, if picked.is_empty() { "command" } else { "picked" }, keys, text]).to_string())
 }
 
 pub(crate) fn not_for_the_bot() -> HubError {
@@ -345,14 +346,14 @@ pub(super) fn consult_id_of(rec: &HubMessageRecord) -> Option<&str> {
 
 /// Erases what was asked and answered in a consultation whose card is gone: runs, thread, memory and
 /// result files. Ids, states and times stay for the audit and so that nothing is asked twice.
-/// Returns the files whose blobs have to be deleted.
+/// Slots and files are only listed in `left`: they go once this log is saved.
 pub(super) fn erase_runs(
     log: &mut EventLogSnapshot,
-    slots: &mut HashMap<String, String>,
     tenant: &str,
     consult_id: &str,
     now: i64,
-) -> Vec<String> {
+    left: &mut PendingDelete,
+) {
     let key = format!("{RUN_KEY_PREFIX}{consult_id}");
     let mut runs = HashSet::new();
     let mut threads = HashSet::new();
@@ -376,32 +377,34 @@ pub(super) fn erase_runs(
         let backing = conv_composite_key(tenant, &t.backing_conversation_id);
         for m in log.messages_by_conversation.get_mut(&backing).into_iter().flatten() {
             for r in &m.revisions {
-                slots.remove(&r.content_slot_id);
+                left.slot_ids.push(r.content_slot_id.clone());
             }
-            slots.remove(&m.current_content_slot_id);
+            left.slot_ids.push(m.current_content_slot_id.clone());
             m.attachments.clear();
             m.status = "deleted".into();
             m.deleted_at_ms.get_or_insert(now);
         }
     }
-    let mut files = Vec::new();
     for a in log.attachments.iter_mut().filter(|a| {
-        a.tenant_id == tenant && a.collab_run_id.as_ref().is_some_and(|id| runs.contains(id))
+        a.tenant_id == tenant && !is_shredded(a) && a.collab_run_id.as_ref().is_some_and(|id| runs.contains(id))
     }) {
-        slots.remove(&a.content_slot_id);
+        left.slot_ids.push(a.content_slot_id.clone());
         a.status = Some("shredded".into());
         a.name = "已删除".into();
-        files.push(a.attachment_id.clone());
+        left.attachment_ids.push(a.attachment_id.clone());
     }
     for e in log.events.iter_mut().filter(|e| e.tenant_id == tenant) {
         let is = |k: &str| e.payload.get(k).and_then(Value::as_str);
         if is("runId").is_some_and(|id| runs.contains(id)) {
             e.payload.remove("unsupportedMediaReason");
-        } else if is("attachmentId").is_some_and(|id| files.iter().any(|f| f == id)) {
+        } else if is("attachmentId").is_some_and(|id| left.attachment_ids.iter().any(|f| f == id)) {
             e.payload.remove("name");
         }
     }
-    files
+}
+
+pub(super) fn is_shredded(a: &HubAttachmentRecord) -> bool {
+    a.status.as_deref() == Some("shredded")
 }
 
 /// True when the run was never accepted by the target.
@@ -459,7 +462,7 @@ pub(super) fn reconcile_on_startup(
     log: &mut EventLogSnapshot,
     slots: &mut HashMap<String, String>,
     now: i64,
-) -> (usize, Vec<String>) {
+) -> usize {
     let mut count = 0;
     let mut events = Vec::new();
     for list in log.messages_by_conversation.values_mut() {
@@ -526,16 +529,22 @@ pub(super) fn reconcile_on_startup(
     let gone: HashSet<(String, String)> = log
         .collab_runs
         .iter()
-        .filter(|r| !r.core_question.is_empty() || r.reply_summary.is_some())
+        .filter(|r| {
+            !r.core_question.is_empty()
+                || r.reply_summary.is_some()
+                || log.attachments.iter().any(|a| !is_shredded(a) && a.collab_run_id.as_ref() == Some(&r.run_id))
+        })
         .filter_map(|r| Some((r.tenant_id.clone(), r.idempotency_key.strip_prefix(RUN_KEY_PREFIX)?)))
         .filter(|(_, id)| !kept.contains(id))
         .map(|(tenant, id)| (tenant, id.to_string()))
         .collect();
-    let mut files = Vec::new();
-    for (tenant, id) in &gone {
-        files.extend(erase_runs(log, slots, tenant, id, now));
+    let erased = gone.len();
+    for (tenant, id) in gone {
+        let mut left = PendingDelete { tenant_id: tenant.clone(), id: id.clone(), ..Default::default() };
+        erase_runs(log, &tenant, &id, now, &mut left);
+        log.pending_deletes.push(left);
     }
-    (count + gone.len(), files)
+    count + erased
 }
 
 fn edit_payload(rec: &HubMessageRecord) -> serde_json::Map<String, Value> {
@@ -617,6 +626,14 @@ impl HubEngine {
 
     pub(crate) fn explicit_card(&self, ctx: &RequestContext, conv: &str, source: &str) -> Option<HubMessage> {
         Self::explicit_card_locked(&self.inner.read().unwrap(), &ctx.tenant_id, conv, source)
+    }
+
+    pub(crate) fn is_deleted_card_locked(inner: &HubInner, tenant: &str, conv: &str, id: &str) -> bool {
+        inner
+            .event_log
+            .messages_by_conversation
+            .get(&conv_composite_key(tenant, conv))
+            .is_some_and(|list| list.iter().any(|m| m.message_id == id && is_card(m) && m.status != "active"))
     }
 
     /// The message was for the Hub, even if its card was deleted or never written.
@@ -1148,13 +1165,9 @@ impl HubEngine {
     }
 
     fn erase_consult_locked(&self, inner: &mut HubInner, tenant: &str, consult_id: &str) -> HubResult<()> {
-        let files = erase_runs(&mut inner.event_log, &mut inner.content_slots.slots, tenant, consult_id, now_ms());
-        for id in &files {
-            let _ = self.storage.delete_attachment_blob(id);
-        }
-        self.invalidate_relay_grants_for_attachments(tenant, &files);
-        self.persist_content_slots(inner)?;
-        self.persist_event_log(inner)
+        let mut left = PendingDelete { tenant_id: tenant.into(), id: consult_id.into(), ..Default::default() };
+        erase_runs(&mut inner.event_log, tenant, consult_id, now_ms(), &mut left);
+        self.erase_content_locked(inner, left)
     }
 
     fn consult_exchange(&self, run: &FriendCollabRun) -> FriendDmExchangeRecord {

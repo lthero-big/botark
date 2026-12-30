@@ -3509,7 +3509,7 @@ async fn handle_post_message(
     } else {
         None
     };
-    let consult_intent = consult_chat.is_some().then(|| consult::intent_of(&picked));
+    let consult_intent = consult_chat.is_some().then(|| consult::intent_of(text, &picked));
     let mentions = if consult_chat.is_some() { Some(Vec::new()) } else { mentions };
     let (msg, dup, receipts) = state.hub.post_message_with_relay_options(
         &ctx,
@@ -6708,18 +6708,26 @@ async fn handle_connector_run(
             let chunk_id = format!("chk_1_{}", random_hex(3));
             {
                 let mut inner = task_state.hub.inner.write().unwrap();
-                inner.run_chunks.insert(
-                    format!("{}:{}", task_request_id, chunk_id),
-                    ConnectorRunChunk {
-                        request_id: task_request_id.clone(),
-                        chunk_id: chunk_id.clone(),
-                        sequence: 1,
-                        text: final_text.clone(),
-                        owner_id: task_ctx.actor_id.clone(),
-                        tenant_id: task_ctx.tenant_id.clone(),
-                        conversation_id: task_conv_id.clone(),
-                    },
-                );
+                let card_id = suggestion_card.as_ref().map(|c| c.message_id.clone());
+                // The user may have deleted the card already.
+                let gone = card_id.as_deref().is_some_and(|id| {
+                    HubEngine::is_deleted_card_locked(&inner, &task_ctx.tenant_id, &task_conv_id, id)
+                });
+                if !gone {
+                    inner.run_chunks.insert(
+                        format!("{}:{}", task_request_id, chunk_id),
+                        ConnectorRunChunk {
+                            request_id: task_request_id.clone(),
+                            chunk_id: chunk_id.clone(),
+                            sequence: 1,
+                            text: final_text.clone(),
+                            owner_id: task_ctx.actor_id.clone(),
+                            tenant_id: task_ctx.tenant_id.clone(),
+                            conversation_id: task_conv_id.clone(),
+                            card_id,
+                        },
+                    );
+                }
             }
 
             let mut completion_meta = json!({
@@ -6858,13 +6866,17 @@ async fn handle_connector_run(
             }
 
             if let Some(ref ticket) = task_ticket {
-                let _ = task_state.hub.complete_connector_run_slot(
+                let stored = task_state.hub.complete_connector_run_slot(
                     ticket,
                     &msg.message_id,
                     &chunk_id,
                     &final_text,
                     &resp_json,
                 );
+                // Without the text when the card was deleted meanwhile.
+                if let Some(payload) = stored.ok().and_then(|e| e.response_payload) {
+                    resp_json = payload;
+                }
             }
 
             Ok(resp_json)

@@ -748,15 +748,11 @@ impl HubEngine {
             storage.save_event_log(&event_log)?;
         }
         let mut content_slots = storage.load_content_slots()?.unwrap_or_default();
-        let (consults_changed, erased_files) =
-            consult::reconcile_on_startup(&mut event_log, &mut content_slots.slots, startup_now);
-        if consults_changed > 0 {
-            for id in &erased_files {
-                let _ = storage.delete_attachment_blob(id);
-            }
+        if consult::reconcile_on_startup(&mut event_log, &mut content_slots.slots, startup_now) > 0 {
             storage.save_content_slots(&content_slots)?;
             storage.save_event_log(&event_log)?;
         }
+        Self::finish_deletes(storage.as_ref(), &mut event_log, &mut content_slots)?;
         let mut security_state = storage
             .load_security_state()?
             .unwrap_or_else(|| SecurityStateSnapshot::new_with_secret(random_base64url(32)));
@@ -8353,7 +8349,12 @@ impl HubEngine {
                 ));
             }
             if rec.status == "deleted" {
-                return Ok((Self::hydrate_message(&inner, rec), true));
+                let hydrated = Self::hydrate_message(&inner, rec);
+                // An earlier attempt may have stopped halfway.
+                if Self::is_delete_pending(&inner, &ctx.tenant_id, message_id) {
+                    self.finish_deletes_locked(&mut inner, &ctx.tenant_id, message_id)?;
+                }
+                return Ok((hydrated, true));
             }
         }
 
@@ -8373,41 +8374,27 @@ impl HubEngine {
         };
         let consult_id =
             consult::consult_id_of(&inner.event_log.messages_by_conversation[&key][msg_idx]).map(String::from);
-        let mut blob_ids_to_shred: Vec<String> = Vec::new();
-        for att in &mut inner.event_log.attachments {
-            if att.tenant_id == ctx.tenant_id && att.parent_message_id == msg_id_owned {
-                slot_ids.push(att.content_slot_id.clone());
-                att.status = Some("shredded".to_string());
-                blob_ids_to_shred.push(att.attachment_id.clone());
-            }
-        }
+        let mut left =
+            PendingDelete { tenant_id: ctx.tenant_id.clone(), id: message_id.into(), ..Default::default() };
         if let Some(id) = &consult_id {
             let state = &mut *inner;
-            blob_ids_to_shred.extend(consult::erase_runs(
-                &mut state.event_log, &mut state.content_slots.slots, &ctx.tenant_id, id, now,
-            ));
+            consult::erase_runs(&mut state.event_log, &ctx.tenant_id, id, now, &mut left);
             // A suggestion is also the stored answer of the turn that made it.
             for e in state.event_log.connector_run_dedup_ledger.values_mut().filter(|e| {
                 e.tenant_id == ctx.tenant_id && e.message_id.as_deref() == Some(message_id)
             }) {
-                if let Some(chunk) = &e.chunk_id {
-                    state.run_chunks.remove(&format!("{}:{chunk}", e.request_id));
-                }
-                e.final_text = e.final_text.take().map(|_| String::new());
-                if let Some(p) = e.response_payload.as_mut() {
-                    p["finalText"] = json!("");
-                }
+                e.erase_answer();
+            }
+            state.run_chunks.retain(|_, c| c.card_id.as_deref() != Some(message_id));
+        }
+        for att in &mut inner.event_log.attachments {
+            if att.tenant_id == ctx.tenant_id && att.parent_message_id == msg_id_owned && !consult::is_shredded(att) {
+                slot_ids.push(att.content_slot_id.clone());
+                att.status = Some("shredded".to_string());
+                left.attachment_ids.push(att.attachment_id.clone());
             }
         }
-        for slot in slot_ids {
-            inner.content_slots.slots.remove(&slot);
-        }
-        for att_id in &blob_ids_to_shred {
-            let _ = self.storage.delete_attachment_blob(att_id);
-        }
-        if !blob_ids_to_shred.is_empty() {
-            self.invalidate_relay_grants_for_attachments(&ctx.tenant_id, &blob_ids_to_shred);
-        }
+        left.slot_ids.append(&mut slot_ids);
 
         let seq = {
             let conv = inner
@@ -8499,11 +8486,73 @@ impl HubEngine {
             Some(message_id),
             Some("CONTENT_SHREDDED"),
         );
-        self.broadcast_event_locked(&inner, &event);
-        self.persist_content_slots(&inner)?;
-        self.persist_event_log(&inner)?;
+        left.event = Some(event);
+        self.erase_content_locked(&mut inner, left)?;
         self.persist_security_state(&mut inner)?;
         Ok((hydrated, false))
+    }
+
+    /// Nothing can read this content from here on. The deletion and the list of what is left are
+    /// saved before anything is erased from the disk.
+    fn erase_content_locked(&self, inner: &mut HubInner, left: PendingDelete) -> HubResult<()> {
+        for slot in &left.slot_ids {
+            inner.content_slots.slots.remove(slot);
+        }
+        if !left.attachment_ids.is_empty() {
+            self.invalidate_relay_grants_for_attachments(&left.tenant_id, &left.attachment_ids);
+        }
+        let (tenant, id) = (left.tenant_id.clone(), left.id.clone());
+        inner.event_log.pending_deletes.push(left);
+        self.finish_deletes_locked(inner, &tenant, &id)
+    }
+
+    fn is_delete_pending(inner: &HubInner, tenant: &str, id: &str) -> bool {
+        inner.event_log.pending_deletes.iter().any(|p| p.tenant_id == tenant && p.id == id)
+    }
+
+    /// Fails while something of deletion `id` is left. Others that are left do not make it fail.
+    fn finish_deletes_locked(&self, inner: &mut HubInner, tenant: &str, id: &str) -> HubResult<()> {
+        self.persist_event_log(inner)?;
+        let events: Vec<HubEvent> =
+            inner.event_log.pending_deletes.iter_mut().filter_map(|p| p.event.take()).collect();
+        for event in &events {
+            self.broadcast_event_locked(inner, event);
+        }
+        Self::finish_deletes(self.storage.as_ref(), &mut inner.event_log, &mut inner.content_slots)?;
+        if Self::is_delete_pending(inner, tenant, id) {
+            return Err(HubError::internal(
+                "The message is deleted, but a file of it could not be erased yet. Delete it again to retry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Erases what saved deletions left behind. `log` with its list must be on the disk already.
+    /// Whatever cannot be erased stays on the list.
+    fn finish_deletes(
+        storage: &dyn StorageBackend,
+        log: &mut EventLogSnapshot,
+        slots: &mut ContentSlotsSnapshot,
+    ) -> HubResult<()> {
+        if log.pending_deletes.is_empty() {
+            return Ok(());
+        }
+        for slot in log.pending_deletes.iter().flat_map(|p| &p.slot_ids) {
+            slots.slots.remove(slot);
+        }
+        storage.save_content_slots(slots)?;
+        let before = log.pending_deletes.clone();
+        for p in &mut log.pending_deletes {
+            p.slot_ids.clear();
+            p.attachment_ids.retain(|id| {
+                storage
+                    .delete_attachment_blob(id)
+                    .inspect_err(|e| tracing::error!(code = %e.code, "failed to erase a deleted file, will retry"))
+                    .is_err()
+            });
+        }
+        log.pending_deletes.retain(|p| !p.attachment_ids.is_empty());
+        storage.save_event_log(log).inspect_err(|_| log.pending_deletes = before)
     }
 
     pub fn search_messages(

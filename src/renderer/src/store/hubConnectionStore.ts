@@ -555,8 +555,10 @@ export function makeHubScopeKey(hubId: string, accountId: string): string {
 }
 
 function shredDeletedMessage(msg: HubMessageView, deletedAtMs?: number, updatedAtMs?: number): HubMessageView {
+  // The metadata of a consultation card holds its question, file names and results.
+  const { metadata: _erased, ...rest } = msg
   return {
-    ...msg,
+    ...rest,
     status: 'deleted',
     text: '',
     attachments: [],
@@ -564,6 +566,18 @@ function shredDeletedMessage(msg: HubMessageView, deletedAtMs?: number, updatedA
     deletedAtMs: deletedAtMs ?? msg.deletedAtMs,
     updatedAtMs: updatedAtMs !== undefined ? Math.max(msg.updatedAtMs, updatedAtMs) : msg.updatedAtMs
   }
+}
+
+/** The preview line after a deletion: the newest message that is left, or nothing. */
+function withPreviewOfNewestLeft<P extends { lastMessagePreview?: string; lastMessageAuthor?: string }>(
+  preview: P,
+  messages: readonly HubMessageView[]
+): P {
+  const newest = messages.reduce<HubMessageView | undefined>(
+    (best, m) => (m.status !== 'deleted' && (!best || m.seq >= best.seq) ? m : best),
+    undefined
+  )
+  return { ...preview, lastMessagePreview: newest?.text.slice(0, 120) ?? '', lastMessageAuthor: newest?.authorId ?? '' }
 }
 
 function reconcileSnapshotWithExistingMessage(
@@ -583,16 +597,11 @@ function reconcileSnapshotWithExistingMessage(
     )
   }
   if (existing.status === 'deleted') {
-    return {
-      ...snap,
-      version: Math.max(snap.version, existing.version),
-      status: 'deleted',
-      text: '',
-      attachments: [],
-      references: [],
-      deletedAtMs: existing.deletedAtMs,
-      updatedAtMs: Math.max(snap.updatedAtMs, existing.updatedAtMs)
-    }
+    return shredDeletedMessage(
+      { ...snap, version: Math.max(snap.version, existing.version) },
+      existing.deletedAtMs,
+      existing.updatedAtMs
+    )
   }
 
   // Authoritative monotonic version wins for active messages (protects newer WS edits from stale snapshots).
@@ -3788,17 +3797,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const messageId = String(ev.payload['messageId'] ?? '')
         nextMsgs = existingMsgs.map((m) =>
           m.messageId === messageId
-            ? {
-                ...m,
-                text: '',
-                status: 'deleted',
-                attachments: [],
-                references: [],
-                deletedAtMs: m.deletedAtMs ?? ev.occurredAtMs,
-                updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
-              }
+            ? shredDeletedMessage(m, m.deletedAtMs ?? ev.occurredAtMs, ev.occurredAtMs)
             : m
         )
+        // The Hub knows the right preview also when the messages of this chat are not loaded.
+        needsConversationSync = true
         // Immediately scrub any cached cross-conversation reference preview pointing to the deleted message
         if (messageId) {
           get().invalidateResolvedReferencesForMessage(frame.conversationId, messageId)
@@ -3811,6 +3814,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
       const nextPreviews = prev.previews.map((p) => {
         if (p.conversationId !== frame.conversationId) return p
+        if (ev.type === 'message.deleted') return withPreviewOfNewestLeft(p, nextMsgs)
         if (ev.type === 'message.created') {
           const isOtherConversation = prev.activeConversationId !== frame.conversationId
           const isFromOtherActor = Boolean(activeOwnerId && ev.actorId !== activeOwnerId)
@@ -8317,15 +8321,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       if (!profile?.hubId || !accountId) return false
       try {
         const res = await runAuthed((auth) => deleteHubMessage(auth, conversationId, messageId))
-        updateScopeData(profile.hubId, accountId, (prev) => ({
-          ...prev,
-          messagesByConversationId: {
-            ...prev.messagesByConversationId,
-            [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
-              m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
-            )
+        updateScopeData(profile.hubId, accountId, (prev) => {
+          const left = (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
+            m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
+          )
+          return {
+            ...prev,
+            previews: prev.previews.map((p) =>
+              p.conversationId === conversationId ? withPreviewOfNewestLeft(p, left) : p
+            ),
+            messagesByConversationId: { ...prev.messagesByConversationId, [conversationId]: left }
           }
-        }))
+        })
         get().invalidateResolvedReferencesForMessage(conversationId, messageId)
         pushNotice('info', '消息已撤回并执行服务端物理擦除。')
         return true

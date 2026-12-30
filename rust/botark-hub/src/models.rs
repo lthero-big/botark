@@ -1220,6 +1220,21 @@ pub struct HubAttachmentSummary {
     pub created_by: String,
 }
 
+/// What is left to erase after a deletion. Saved together with the deletion itself, so that an
+/// interrupted deletion is continued by a retry, by the next deletion or by the next start.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDelete {
+    pub tenant_id: String,
+    /// The message, or the consultation whose answer came in after its card was deleted.
+    pub id: String,
+    pub slot_ids: Vec<String>,
+    pub attachment_ids: Vec<String>,
+    /// Sent to clients once the deletion is saved.
+    #[serde(skip)]
+    pub event: Option<HubEvent>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HubAttachmentRecord {
@@ -3135,6 +3150,18 @@ pub struct PersistedConnectorRunDedupEntry {
     pub expires_at_ms: i64,
 }
 
+impl PersistedConnectorRunDedupEntry {
+    /// Keeps that the turn was answered, and by which message, but not what was said.
+    pub fn erase_answer(&mut self) {
+        self.final_text = self.final_text.take().map(|_| String::new());
+        if let Some(p) = self.response_payload.as_mut().and_then(Value::as_object_mut) {
+            p.insert("finalText".into(), "".into());
+            p.remove("thought");
+            p.remove("autonomousFriendCollaboration");
+        }
+    }
+}
+
 /// Internal server-only execution & revocation tracking metadata for a `FriendCollabRun`
 /// (persisted in EventLogSnapshot for retry/revocation checks; never exposed on WS).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3302,6 +3329,9 @@ pub struct EventLogSnapshot {
     pub bot_cursors: HashMap<String, BotConversationCursor>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub room_memories: HashMap<String, PersistedHubRoomMemory>,
+    /// Content of deleted messages that may still be on the disk. See `HubEngine::finish_deletes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_deletes: Vec<PendingDelete>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collab_threads: Vec<FriendCollabThread>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3374,6 +3404,7 @@ impl Default for EventLogSnapshot {
             delegation_guard_state: PersistedDelegationGuardState::default(),
             bot_cursors: HashMap::new(),
             room_memories: HashMap::new(),
+            pending_deletes: Vec::new(),
             collab_threads: Vec::new(),
             collab_runs: Vec::new(),
             group_relay_jobs: Vec::new(),

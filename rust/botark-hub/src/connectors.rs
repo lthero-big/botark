@@ -244,6 +244,9 @@ pub struct ConnectorRunChunk {
     pub owner_id: String,
     pub tenant_id: String,
     pub conversation_id: String,
+    /// Set when the text is that of a consultation card, whose deletion erases it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
 }
 
 pub fn list_connector_catalog() -> &'static [PlatformConnectorCatalogEntry] {

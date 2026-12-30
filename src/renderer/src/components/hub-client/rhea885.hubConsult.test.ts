@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { LunaChatPane, clearLunaChatDraftsForTests } from '@/components/hub-client/LunaChatPane'
 import { hubConsultCandidates, isHubConsultCommand, parseHubConsultCard } from '@/lib/hubConsult'
-import { createEmptyScopedHubData, makeHubScopeKey, useHubConnectionStore } from '@/store/hubConnectionStore'
+import { createEmptyScopedHubData, makeHubScopeKey, mergeSnapshotMessages, useHubConnectionStore } from '@/store/hubConnectionStore'
 import { canRetryCollabRun, HUB_CONSULT_TOPIC } from '@shared/hub/friendCollab'
 import type { HubBotDirectoryItem } from '@shared/hub/types'
 
@@ -229,6 +229,71 @@ describe('the card in the chat', () => {
     expect(messages()[0]!.attachments).toHaveLength(1)
     edited(1, 'awaiting_confirmation')
     expect(card()?.attributes?.['data-consult-stage']).toBe('failed')
+  })
+})
+
+describe('deleting a card', () => {
+  const live = (type: string, payload: Record<string, unknown>, visibleSeq: number) =>
+    act(() =>
+      useHubConnectionStore.getState().applyLiveWsEventForTest(hubId, accountId, {
+        conversationId: convId, opaqueCursor: `cur-${visibleSeq}`,
+        event: { eventId: `ev-${visibleSeq}`, conversationId: convId, visibleSeq, type, actorId: 'u-owner', occurredAtMs: now + visibleSeq, payload }
+      } as never)
+    )
+  const preview = () =>
+    useHubConnectionStore.getState().scopedData[scopeKey]!.previews.find((p) => p.conversationId === convId)!
+  const secret = /1\+1|图\.png|给旧客户端的文字/
+  const older = message(undefined, { messageId: 'msg-0', seq: 1, authorId: 'u-owner', authorKind: 'human', text: '早先的话', metadata: undefined })
+  const load = (msgs: unknown[]) =>
+    act(() =>
+      useHubConnectionStore.setState((s) => ({
+        scopedData: {
+          ...s.scopedData,
+          [scopeKey]: {
+            ...s.scopedData[scopeKey]!,
+            messagesByConversationId: { [convId]: msgs as never },
+            previews: [{
+              conversationId: convId, kind: 'dm', title: 'Grok', lastVisibleSeq: 2, lastMessagePreview: '给旧客户端的文字',
+              lastMessageAuthor: 'hub:consult', lastActivityAtMs: now, unreadCount: 0, pinned: false
+            }] as never
+          }
+        }
+      }))
+    )
+
+  it('leaves nothing of it when another device deletes it, also not from an older snapshot', () => {
+    const before = message(consult())
+    load([older, before])
+    live('message.deleted', { messageId: 'msg-card' }, 3)
+    expect(messages()[1]).toMatchObject({ status: 'deleted', text: '' })
+    expect(JSON.stringify(messages())).not.toMatch(secret)
+    expect(preview()).toMatchObject({ lastMessagePreview: '早先的话', lastMessageAuthor: 'u-owner' })
+    expect(card()).toBeUndefined()
+
+    // A page that was read before the deletion, and a late edit.
+    const merged = mergeSnapshotMessages([older, before] as never, messages())
+    expect(merged[1]!.status).toBe('deleted')
+    expect(JSON.stringify(merged)).not.toMatch(secret)
+    live('message.edited', { messageId: 'msg-card', version: 9, text: '1+1', metadata: { hubConsult: consult() } }, 4)
+    expect(JSON.stringify(messages())).not.toMatch(secret)
+  })
+
+  it('clears the preview when the messages are not loaded or the card was the only one', () => {
+    for (const msgs of [[], [message(consult())]]) {
+      load(msgs)
+      live('message.deleted', { messageId: 'msg-card' }, 3)
+      expect(preview().lastMessagePreview).toBe('')
+    }
+  })
+
+  it('does the same on the device that deletes it', async () => {
+    load([older, message(consult())])
+    answer = () => ({ body: { ok: true, data: message(consult(), { status: 'deleted', text: '', deletedAtMs: now }) } })
+    await act(async () => {
+      expect(await useHubConnectionStore.getState().deleteMessage(convId, 'msg-card')).toBe(true)
+    })
+    expect(JSON.stringify(messages())).not.toMatch(secret)
+    expect(preview().lastMessagePreview).toBe('早先的话')
   })
 })
 

@@ -86,7 +86,11 @@ async fn spawn_gemini() -> Stub {
                     let text = sc.lock().unwrap().clone().unwrap_or_else(|| format!("Gemini says {m}"));
                     (
                         http::StatusCode::OK,
-                        Json(json!({"candidates":[{"content":{"parts":[{"text": text}]}}]})),
+                        Json(if text.starts_with("PNG") {
+                            json!({"candidates":[{"content":{"parts":[{"text": text}, {"inlineData": {"mimeType": "image/png", "data": PNG}}]}}]})
+                        } else {
+                            json!({"candidates":[{"content":{"parts":[{"text": text}]}}]})
+                        }),
                     )
                 }
             }),
@@ -97,6 +101,8 @@ async fn spawn_gemini() -> Stub {
     Stub { url, requests, delay_ms, load, fail, marker, script }
 }
 
+const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 type Hook = Box<dyn Fn(&EventLogSnapshot) -> bool + Send + Sync>;
 
 #[derive(Default)]
@@ -105,6 +111,8 @@ struct Faults {
     log: Mutex<Option<Hook>>,
     /// Refuses message texts, which are saved before the log.
     texts: AtomicBool,
+    /// Refuses to delete files.
+    files: AtomicBool,
 }
 
 /// The real encrypted file storage, except that it may refuse to save.
@@ -141,7 +149,12 @@ impl StorageBackend for FaultyStorage {
     fn save_connectors_vault(&self, s: &VaultSnapshotFile) -> R<()> { self.files.save_connectors_vault(s) }
     fn put_attachment_blob(&self, id: &str, aad: &str, b: &[u8]) -> R<()> { self.files.put_attachment_blob(id, aad, b) }
     fn get_attachment_blob(&self, id: &str, aad: &str) -> R<Option<Vec<u8>>> { self.files.get_attachment_blob(id, aad) }
-    fn delete_attachment_blob(&self, id: &str) -> R<()> { self.files.delete_attachment_blob(id) }
+    fn delete_attachment_blob(&self, id: &str) -> R<()> {
+        if self.refuse.files.load(Ordering::SeqCst) {
+            return Err(botark_hub::error::HubError::internal("injected file deletion failure"));
+        }
+        self.files.delete_attachment_blob(id)
+    }
     fn list_attachment_blob_ids(&self) -> R<Vec<String>> { self.files.list_attachment_blob_ids() }
     fn export_attachment_envelope(&self, id: &str) -> R<Option<String>> { self.files.export_attachment_envelope(id) }
     fn import_attachment_envelope(&self, id: &str, e: &str) -> R<()> { self.files.import_attachment_envelope(id, e) }
@@ -308,6 +321,7 @@ impl Env {
     fn allow_saves(&self) {
         *self.refuse.log.lock().unwrap() = None;
         self.refuse.texts.store(false, Ordering::SeqCst);
+        self.refuse.files.store(false, Ordering::SeqCst);
     }
 
     fn log(&self) -> Value {
@@ -1508,11 +1522,10 @@ async fn a_queued_question_is_checked_again_when_its_turn_comes() {
 async fn files_are_named_and_never_added() {
     let env = Env::new().await;
     let h = env.helper().await;
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let mut ids = Vec::new();
     for name in ["one.png", "two.png"] {
         let (st, v) = env.post(&env.web, &format!("/conversations/{}/attachments", env.conv), json!({
-            "name": name, "mimeType": "image/png", "dataBase64": png
+            "name": name, "mimeType": "image/png", "dataBase64": PNG
         })).await;
         assert_eq!(st, 201, "{v}");
         ids.push(v["attachment"]["attachmentId"].as_str().unwrap().to_string());
@@ -1602,16 +1615,30 @@ impl Env {
         assert!(self.jobs().is_empty() && self.claim(0).await.is_empty(), "no main session job");
     }
 
-    async fn delete(&self, conv: &str, id: &Value) {
+    async fn try_delete(&self, conv: &str, id: &Value) -> (u16, Value) {
         let url = format!("{}/api/hub/v1/conversations/{conv}/messages/{}", self.base, id.as_str().unwrap());
-        let (st, v) = send_as(&self.client, reqwest::Method::DELETE, url, &self.web, json!({})).await;
+        send_as(&self.client, reqwest::Method::DELETE, url, &self.web, json!({})).await
+    }
+
+    async fn delete(&self, conv: &str, id: &Value) {
+        let (st, v) = self.try_delete(conv, id).await;
         assert_eq!(st, 200, "{v}");
     }
 
+    async fn edit(&self, id: &str, version: u64, text: &str) {
+        let url = format!("{}/api/hub/v1/conversations/{}/messages/{id}", self.base, self.conv);
+        let body = json!({"text": text, "expectedVersion": version});
+        let (st, v) = send_as(&self.client, reqwest::Method::PATCH, url, &self.web, body).await;
+        assert_eq!(st, 200, "{v}");
+    }
+
+    fn disk(&self) -> EncryptedFileStorageBackend {
+        EncryptedFileStorageBackend::new(&self.dir, &self.master, HUB).unwrap()
+    }
+
     async fn upload(&self, conv: &str, name: &str) -> String {
-        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         let (st, v) = self.post(&self.web, &format!("/conversations/{conv}/attachments"), json!({
-            "name": name, "mimeType": "image/png", "dataBase64": png
+            "name": name, "mimeType": "image/png", "dataBase64": PNG
         })).await;
         assert_eq!(st, 201, "{v}");
         v["attachment"]["attachmentId"].as_str().unwrap().into()
@@ -1993,4 +2020,196 @@ fn find(v: &Value, f: &mut impl FnMut(&serde_json::Map<String, Value>)) {
         Value::Array(a) => a.iter().for_each(|x| find(x, f)),
         _ => {}
     }
+}
+
+/// A deletion that stops halfway hides everything at once, and is finished by a retry or a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_deletion_is_hidden_at_once_and_finished_later() {
+    let mut env = Env::new().await;
+    let h = env.helper().await;
+    let mut n = 0;
+    for fault in ["log, first", "texts", "log, after texts", "file"] {
+        for restart in [false, true] {
+            n += 1;
+            let case = format!("{fault}, restart: {restart}");
+            let (question, answer) = (format!("HALFQ{n} 是什么"), format!("PNG HALFA{n}"));
+            *env.gemini.script.lock().unwrap() = Some(answer);
+            let card = env.suggestion(&h, &question).await;
+            assert_eq!(env.confirm(&card).await.0, 200);
+            let done = env.done(&h.conv, &card).await;
+            let file = done["attachments"][0]["attachmentId"].as_str().unwrap_or_else(|| panic!("{done}")).to_string();
+            let id = card["messageId"].as_str().unwrap().to_string();
+            let source = card["replyToMessageId"].as_str().unwrap().to_string();
+            let words = [format!("HALFQ{n}"), format!("HALFA{n}")];
+            let has = |v: &Value| words.iter().any(|w| v.to_string().contains(w));
+            assert!(has(&json!(env.disk().load_event_log().unwrap())) && env.disk().list_attachment_blob_ids().unwrap().contains(&file));
+
+            match fault {
+                "log, first" => env.refuse_saves(|_| true),
+                "texts" => env.refuse.texts.store(true, Ordering::SeqCst),
+                "log, after texts" => {
+                    let id = id.clone();
+                    env.refuse_saves(move |s| {
+                        s.pending_deletes.is_empty()
+                            && s.messages_by_conversation.values().flatten().any(|m| m.message_id == id && m.status == "deleted")
+                    })
+                }
+                _ => env.refuse.files.store(true, Ordering::SeqCst),
+            }
+            for _ in 0..2 {
+                let (st, v) = env.try_delete(&h.conv, &card["messageId"]).await;
+                assert_eq!(st, 500, "{case}: a deletion that is not finished is not reported as done: {v}");
+            }
+            if fault != "log, first" {
+                let log = env.disk().load_event_log().unwrap().unwrap();
+                assert_eq!(log.pending_deletes.len(), 1, "{case}");
+                assert_eq!(log.pending_deletes[0].attachment_ids, [file.clone()], "{case}");
+                assert!(!has(&json!(log)), "{case}: runs and stored answers are erased with the mark");
+                assert_eq!(has(&json!(env.disk().load_content_slots().unwrap())), fault == "texts", "{case}");
+            }
+
+            let hidden = async |env: &Env, when: &str| {
+                for path in [
+                    format!("/conversations/{}/messages?limit=100", h.conv), format!("/conversations/{}/events?limit=500", h.conv),
+                    format!("/conversations/{}/snapshot", h.conv), format!("/conversations/{}/export?format=json", h.conv),
+                    "/messages/search?q=HALF".into(), "/collab/runs".into(), "/collab/threads".into(), "/conversations/previews".into(),
+                ] {
+                    let v = env.get(&env.web, &path).await;
+                    assert!(v["error"].is_null() && !has(&v), "{case}, {when}: {path}: {v}");
+                }
+                let v = env.get(&env.web, &format!("/conversations/{}/attachments/{file}", h.conv)).await;
+                assert!(!v["error"].is_null() || v["ok"] == false, "{case}, {when}: {v}");
+                let (_, v) = env.post(&env.web, "/connector-runs", json!({
+                    "providerId": "gemini", "accountId": ACCT, "botId": "helper", "conversationId": h.conv,
+                    "prompt": "帮忙核实一下", "messageId": source
+                })).await;
+                assert!(!has(&v), "{case}, {when}: {v}");
+            };
+            hidden(&env, "before the retry").await;
+            if restart {
+                env.restart_after(|e| e.allow_saves()).await;
+                if fault == "log, first" {
+                    // Nothing was saved and the user was told so. The card is whole, not half erased.
+                    assert_eq!(env.card(&h.conv, &card["messageId"]).await["text"], done["text"]);
+                    env.delete(&h.conv, &card["messageId"]).await;
+                }
+            } else {
+                env.allow_saves();
+                env.delete(&h.conv, &card["messageId"]).await;
+            }
+            hidden(&env, "afterwards").await;
+            let log = env.disk().load_event_log().unwrap().unwrap();
+            assert!(log.pending_deletes.is_empty() && !has(&json!(log)), "{case}");
+            assert!(!has(&json!(env.disk().load_content_slots().unwrap())), "{case}");
+            assert!(!env.disk().list_attachment_blob_ids().unwrap().contains(&file), "{case}: the file is gone");
+            assert!(log.connector_run_dedup_ledger.values().any(|e| e.message_id.as_ref() == Some(&id)), "{case}: the mark stays");
+            env.delete(&h.conv, &card["messageId"]).await;
+        }
+    }
+    assert_eq!(env.calls(), n);
+
+    // The file of an answer that came in after the deletion is not forgotten either.
+    env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+    let card = env.suggestion(&h, "LATE").await;
+    assert_eq!(env.confirm(&card).await.0, 200);
+    env.wait_until("the call", |e| e.calls() == n + 1).await;
+    env.delete(&h.conv, &card["messageId"]).await;
+    env.refuse.files.store(true, Ordering::SeqCst);
+    env.gemini.delay_ms.store(0, Ordering::SeqCst);
+    let left = |e: &Env| e.hub().inner.read().unwrap().event_log.pending_deletes.len();
+    env.wait_until("the late file", |e| left(e) == 1).await;
+    env.restart_after(|e| {
+        assert_eq!(e.disk().list_attachment_blob_ids().unwrap().len(), 1);
+        e.allow_saves();
+    }).await;
+    assert_eq!(left(&env), 0);
+    assert!(env.disk().list_attachment_blob_ids().unwrap().is_empty());
+}
+
+/// An edit changes what the message says, not what was asked with its id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edited_message_cannot_ask_again_under_its_id() {
+    let env = Env::new().await;
+    let path = format!("/conversations/{}/messages", env.conv);
+    for (n, with_card) in [true, false].into_iter().enumerate() {
+        let id = format!("msg_r885_edited_{n}");
+        for (a, b, picked) in [("问题 A", "问题 B", json!([Env::key("gemini-main")])), ("/ask Gemini Main：A", "/ask Gemini Main：B", Value::Null)] {
+            let id = format!("{id}_{}", picked.is_null());
+            let body = |text: &str| json!({"messageId": id, "text": text, "consultTargets": picked});
+            if with_card {
+                let (_, card) = env.ask_with(body(a)).await;
+                env.done(&env.conv, &card).await;
+            } else {
+                let m = id.clone();
+                env.refuse_saves(move |s| s.messages_by_conversation.values().flatten()
+                    .any(|c| c.author_id == "hub:consult" && c.reply_to_message_id.as_ref() == Some(&m)));
+                assert_eq!(env.post(&env.web, &path, body(a)).await.0, 500);
+                env.allow_saves();
+            }
+            let calls = env.calls();
+            env.edit(&id, 1, b).await;
+            for key in [Value::Null, json!(format!("idem_r885_{id}"))] {
+                let mut again = body(b);
+                again["idempotencyKey"] = key;
+                let (st, v) = env.post(&env.web, &path, again).await;
+                assert_eq!((st, v["code"].as_str()), (409, Some("IDEMPOTENCY_CONFLICT")), "card: {with_card}, {b}: {v}");
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!((env.calls(), env.jobs().len()), (calls, 0));
+        }
+    }
+    // An ordinary message may still be repeated with its current text.
+    let plain = |text: &str| json!({"messageId": "msg_r885_plain_edit", "text": text, "mentions": []});
+    assert_eq!(env.post(&env.web, &path, plain("一")).await.0, 201);
+    env.edit("msg_r885_plain_edit", 1, "二").await;
+    assert_eq!(env.post(&env.web, &path, plain("二")).await.0, 200);
+    assert_eq!(env.post(&env.web, &path, plain("三")).await.0, 409);
+}
+
+/// The card is deleted before the turn that made it has stored its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_does_not_store_a_card_that_is_already_deleted() {
+    let mut env = Env::new().await;
+    let h = env.helper().await;
+    h.bot.delay_ms.store(60_000, Ordering::SeqCst);
+    let words = |v: &Value| v.to_string().contains("EARLYQ");
+    let play = async {
+        let before = env.messages(&h.conv).await.len();
+        env.wait_until("the turn", |_| h.bot.requests.lock().unwrap().len() == 1).await;
+        // The turn cannot store its answer while this is held.
+        let flights = env.hub().connector_run_flights.lock().unwrap();
+        h.bot.delay_ms.store(0, Ordering::SeqCst);
+        let card = loop {
+            let all = env.messages(&h.conv).await;
+            if all.len() > before && all.last().unwrap()["authorId"] == "hub:consult" {
+                break all.last().unwrap().clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        env.delete(&h.conv, &card["messageId"]).await;
+        drop(flights);
+        card
+    };
+    let (card, (st, v)) = tokio::join!(play, env.turn(&h, "帮忙核实一下", json!({"targets": ["Gemini Main"], "question": "EARLYQ 是什么"})));
+    assert!(st < 300 && !words(&v), "{v}");
+    let check = |env: &Env| {
+        let hub = env.hub();
+        let inner = hub.inner.read().unwrap();
+        let ledger = &inner.event_log.connector_run_dedup_ledger;
+        let entry = ledger.values().find(|e| e.message_id.as_deref() == card["messageId"].as_str()).unwrap();
+        assert_eq!(entry.final_text.as_deref(), Some(""), "that it was answered is kept");
+        assert!(!words(&json!(inner.event_log)) && !words(&json!(inner.run_chunks)) && !words(&json!(inner.content_slots)));
+        assert!(!words(&json!(env.disk().load_event_log().unwrap())));
+    };
+    check(&env);
+    env.restart().await;
+    let before = h.bot.requests.lock().unwrap().len();
+    let (st, v) = env.post(&env.web, "/connector-runs", json!({
+        "providerId": "gemini", "accountId": ACCT, "botId": "helper", "conversationId": h.conv,
+        "prompt": "帮忙核实一下", "messageId": card["replyToMessageId"]
+    })).await;
+    assert!(st < 300 && v["deduplicated"] == true && !words(&v), "{v}");
+    assert_eq!(h.bot.requests.lock().unwrap().len(), before, "nobody is asked again");
+    check(&env);
 }
