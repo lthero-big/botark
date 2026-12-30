@@ -158,6 +158,20 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
 }
 
 /**
+ * User-facing copy for main-session authorization revocation failures (`RHEA-946` P2-4).
+ * On network `IOException`, never falsely claim the message outbox was kept; state honestly
+ * that revocation status could not be confirmed and ask the user to refresh and retry.
+ */
+internal fun describeMainSessionRevokeFailure(
+    error: Exception,
+    client: HubClient? = null
+): String = when {
+    error is CancellationException -> throw error
+    error is java.io.IOException -> tr("未能确认是否已撤销，请刷新后重试。")
+    else -> describeHubFailure(error, client)
+}
+
+/**
  * Strict whitelist user-facing copy for Bot pin/unpin failures.
  * Never leaks internal routes (`::`), account/device/conversation IDs, or raw exception/server messages.
  */

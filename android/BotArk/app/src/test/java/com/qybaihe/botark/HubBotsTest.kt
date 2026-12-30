@@ -371,14 +371,25 @@ class HubBotsTest {
     private fun route(bot: String, account: String = "u", provider: String = "grok", hub: String = "h") =
         BotRoute(hub, provider, account, bot)
 
-    private fun bot(route: BotRoute, name: String, group: String? = null, node: String? = null,
-        enabled: Boolean = true, online: Boolean = true, configVersion: Long = 1L) = buildJsonObject {
+    private fun bot(
+        route: BotRoute,
+        name: String,
+        group: String? = null,
+        node: String? = null,
+        enabled: Boolean = true,
+        online: Boolean = true,
+        configVersion: Long = 1L,
+        visibilityScope: String? = null,
+        mainSessionDirectDmAuthorized: Boolean? = null
+    ) = buildJsonObject {
         put("route", Json.encodeToJsonElement(route)); put("displayName", name); put("enabled", enabled)
         put("onlineStatus", if (online) "online" else "offline")
         put("locality", if (node == null) "cloud" else "desktop_local_node")
         put("configVersion", configVersion)
         node?.let { put("executionNodeId", it) }
         group?.let { put("groupId", it) }
+        visibilityScope?.let { put("visibilityScope", it) }
+        mainSessionDirectDmAuthorized?.let { put("mainSessionDirectDmAuthorized", it) }
         putJsonObject("avatar") { put("kind", "preset"); put("value", "star"); put("color", "red") }
     }
 
@@ -421,7 +432,10 @@ class HubBotsTest {
 
     @Test fun theSameBotAppearsOnceAndDesktopOnlyBotsStay() {
         val shared = route(desktopBotId("node-a", "acc-1", "bot-1"))
-        bots += bot(shared, "Hub name", "g2", node = "node-a")
+        bots += bot(
+            shared, "Hub name", "g2", node = "node-a",
+            visibilityScope = "owner_only", mainSessionDirectDmAuthorized = true
+        )
         chats += chat("room", shared)
         val client = client()
         client.refreshBots()
@@ -604,7 +618,10 @@ class HubBotsTest {
         val legacyOnline = route("legacy-on", provider = "claude")
         val legacyOffline = route("legacy-off", provider = "gemini")
         bots += listOf(
-            bot(grokDirect, "Grok", node = "node-a", online = true),
+            bot(
+                grokDirect, "Grok", node = "node-a", online = true,
+                visibilityScope = "owner_only", mainSessionDirectDmAuthorized = true
+            ),
             bot(museDirect, "Muse", node = "node-a", online = true),
             bot(dotManual, "Dot", node = "node-a", online = true),
             bot(legacyOnline, "LegacyOn", online = true),
@@ -791,7 +808,10 @@ class HubBotsTest {
         val legacyDot = route("legacy-dot", provider = "dot")
         bots += listOf(
             bot(cloudReady, "Gemini", online = true),
-            bot(localOnline, "Grok", node = "node-a", online = true),
+            bot(
+                localOnline, "Grok", node = "node-a", online = true,
+                visibilityScope = "owner_only", mainSessionDirectDmAuthorized = true
+            ),
             bot(localOffline, "Muse", node = "node-a", online = false),
             bot(dotManual, "Dot", node = "node-a", online = true),
             bot(legacyDot, "LegacyDot", node = "node-a", online = true)
@@ -856,7 +876,10 @@ class HubBotsTest {
         val localGrok = route("local-grok", provider = "grok")
         bots += listOf(
             bot(cloud, "Gemini", "g1", online = true),
-            bot(localGrok, "Grok", "g1", node = "node-a", online = true)
+            bot(
+                localGrok, "Grok", "g1", node = "node-a", online = true,
+                visibilityScope = "owner_only", mainSessionDirectDmAuthorized = true
+            )
         )
         availabilityOverrides[cloud.key] = buildJsonObject {
             put("directDmAvailable", true)
@@ -928,7 +951,10 @@ class HubBotsTest {
 
     @Test fun offlineQueuePolicyFailClosedPromptsThenQueueCancellableAndCancel() {
         val localGrok = route("local-grok", provider = "grok")
-        bots += bot(localGrok, "Grok", node = "node-a", online = false)
+        bots += bot(
+            localGrok, "Grok", node = "node-a", online = false,
+            visibilityScope = "owner_only", mainSessionDirectDmAuthorized = true
+        )
         availabilityOverrides[localGrok.key] = buildJsonObject {
             put("directDmAvailable", false)
             put("directDmExecutionCapability", "remote_isolated_relay")
@@ -1162,7 +1188,10 @@ class HubBotsTest {
 
         // relay_enqueue_failed and capability_restricted receipts sanitize errorMessage and never expose route_key.
         val localGrok = route("local-grok", provider = "grok")
-        bots += bot(localGrok, "Grok", node = "node-a", online = true)
+        bots += bot(
+            localGrok, "Grok", node = "node-a", online = true,
+            visibilityScope = "owner_only", mainSessionDirectDmAuthorized = true
+        )
         chats += chat("room-sanitize", localGrok)
         val client = client()
         client.refreshBots()

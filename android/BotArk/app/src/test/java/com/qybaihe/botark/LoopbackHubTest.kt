@@ -383,6 +383,7 @@ class LoopbackHubTest {
         a.post("nodes/status", buildJsonObject {
             put("nodeId", "desktop"); put("displayName", "Desktop"); put("platform", "mac"); put("status", "offline")
         })
+        a.refreshBots()
         fun route(bot: BotRoute) = a.post("conversations/room/dispatch", buildJsonObject {
             put("targetRoutes", Json.encodeToJsonElement(listOf(bot))); put("text", "test")
         })
@@ -411,6 +412,8 @@ class LoopbackHubTest {
             put("providerId", localGrokRoute.provider); put("botId", localGrokRoute.bot)
             put("displayName", "Grok Mac"); put("locality", "desktop_local_node")
             put("executionNodeId", "mac-1"); put("acceptsDelegation", false)
+            put("visibilityScope", "owner_only"); put("mainSessionDirectDmAuthorized", true)
+            put("mainSessionAuthVersion", 1)
         })
         owner.post("directory/bots", buildJsonObject {
             put("providerId", localDotRoute.provider); put("botId", localDotRoute.bot)

@@ -73,6 +73,10 @@ internal data class HubHomeState(
 internal fun hubHomeVisibilityTransition(current: HubHomeState, visible: Boolean): HubHomeState =
     if (!visible && current.hub != null) HubHomeState() else current
 
+internal fun mainSessionAuthDialogTitle(bot: HubBot): String =
+    if (bot.isSharedVisibilityScope()) tr("共享范围不支持主会话直聊")
+    else tr("需在 Mac 端开启主会话直聊授权")
+
 /**
  * Follows the selected server account while the home screen is in front.
  * Read-only: it never sends the outbox and never moves a read position.
@@ -517,10 +521,10 @@ internal fun HubHomeList(
     mainSessionAuthBot?.let { row ->
         val bot = row.hub
         if (bot != null) {
-            val sharedBlocked = !bot.isPrivateVisibilityScope()
+            val sharedBlocked = bot.isSharedVisibilityScope()
             AlertDialog(
                 onDismissRequest = { mainSessionAuthBot = null },
-                title = { Text(tr("需在 Mac 端开启主会话直聊授权")) },
+                title = { Text(mainSessionAuthDialogTitle(bot)) },
                 text = {
                     Text(
                         if (sharedBlocked) {

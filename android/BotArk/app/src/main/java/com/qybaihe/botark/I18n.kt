@@ -548,6 +548,10 @@ object UiText {
         "消息已提交，但该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。" to "メッセージは送信されましたが、この Bot のメインセッション直接チャット認可は取り消されたため停止しました。",
         "消息已提交，但该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。" to "メッセージは送信されましたが、この Grok Bot の公式メインセッションが処理中のため重複送信しませんでした。",
         "消息已提交，但桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。" to "メッセージは送信されましたが、デスクトップ再起動前の送信状態が不明なため重複送信を防止して停止しました。",
+        "未能确认是否已撤销，请刷新后重试。" to "取り消しが完了したか確認できませんでした。更新してから再試行してください。",
+        "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。" to "この Bot のメインセッション直接チャット認可が取り消されたため、未送信メッセージをキューから削除しました。",
+        "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。" to "この送信待ちメッセージはメインセッション直接チャットの権限または会話範囲の制限により送信されず、キューから削除しました（他の会話には影響しません）。",
+        "正在核验 Bot 授权状态，暂未发送待发消息。" to "Bot の認可状態を確認中のため、送信待ちメッセージはまだ送信していません。",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -1148,6 +1152,10 @@ object UiText {
         "消息已提交，但该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。" to "메시지는 제출되었지만 이 Bot의 메인 세션 직접 채팅 승인이 철회되어 중지되었습니다.",
         "消息已提交，但该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。" to "메시지는 제출되었지만 이 Grok Bot 공식 메인 세션이 처리 중이어서 중복 전송하지 않았습니다.",
         "消息已提交，但桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。" to "메시지는 제출되었지만 데스크톱 재시작 전 전송 상태가 불분명해 중복 전송을 막기 위해 중지했습니다.",
+        "未能确认是否已撤销，请刷新后重试。" to "권한 취소가 반영되었는지 확인하지 못했습니다. 새로고침 후 다시 시도하세요.",
+        "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。" to "이 Bot의 메인 세션 직접 채팅 권한이 취소되어 해당 대화의 미전송 대기 메시지를 정리했습니다.",
+        "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。" to "이 대기 메시지는 메인 세션 직접 채팅 권한 또는 대화 범위 제한으로 전송되지 않았으며 대기열에서 제거했습니다(다른 대화에는 영향 없음).",
+        "正在核验 Bot 授权状态，暂未发送待发消息。" to "Bot 권한 상태를 확인 중이어서 대기 메시지를 아직 전송하지 않았습니다.",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1745,6 +1753,10 @@ object UiText {
         "消息已提交，但该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。" to "Message submitted, but main-session direct chat authorization was revoked; current task stopped.",
         "消息已提交，但该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。" to "Message submitted, but this Grok bot's official main session is busy; didn't resend.",
         "消息已提交，但桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发。" to "Message submitted, but delivery status before desktop restart was uncertain; stopped to prevent duplicates.",
+        "未能确认是否已撤销，请刷新后重试。" to "Couldn't confirm whether revocation succeeded. Refresh and try again.",
+        "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。" to "Main-session direct chat authorization was revoked; cleared unsent queued messages for this chat.",
+        "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。" to "Queued message was blocked by main-session direct chat authorization or scope rules and removed from the queue; other chats are unaffected.",
+        "正在核验 Bot 授权状态，暂未发送待发消息。" to "Verifying bot authorization status; queued message was not sent yet.",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(

@@ -689,8 +689,8 @@ class AndroidLoopbackHubInstance {
           const cap = !isLocal ? 'cloud_direct' : (verifiedLocal ? 'remote_isolated_relay' : 'catalog_only_manual_bridge')
           const node = isLocal ? this.state.nodes[`${bot.route.accountId}::${bot.executionNodeId}`] : null
           const nodeOnline = !isLocal || (node && node.status === 'online')
-          const isMainTracked = isLocal && bot.route.providerId === 'grok' && typeof bot.mainSessionDirectDmAuthorized === 'boolean'
-          const mainAuthRequired = isMainTracked && (!bot.mainSessionDirectDmAuthorized || bot.visibilityScope !== 'owner_only')
+          const isMainTracked = isLocal && bot.route.providerId === 'grok'
+          const mainAuthRequired = isMainTracked && (bot.mainSessionDirectDmAuthorized !== true || bot.visibilityScope !== 'owner_only')
           const directAvailable = bot.enabled !== false && cap !== 'catalog_only_manual_bridge' && !mainAuthRequired && Boolean(nodeOnline)
           const directState = cap === 'catalog_only_manual_bridge'
             ? 'catalog_only_manual_bridge'

@@ -1,10 +1,17 @@
 package com.qybaihe.botark
 
 import com.qybaihe.botark.service.*
+import com.qybaihe.botark.ui.screens.StreamSyncAction
+import com.qybaihe.botark.ui.screens.consumeStreamSyncAction
 import com.qybaihe.botark.ui.screens.describeBotCapabilityStatus
 import com.qybaihe.botark.ui.screens.describeHubFailure
+import com.qybaihe.botark.ui.screens.describeMainSessionRevokeFailure
 import com.qybaihe.botark.ui.screens.describeMainSessionStatus
+import com.qybaihe.botark.ui.screens.isGroupMentionExcludedForMainSession
+import com.qybaihe.botark.ui.screens.isMainSessionDmComposerBlocked
+import com.qybaihe.botark.ui.screens.mainSessionAuthDialogTitle
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
 import okhttp3.Protocol
@@ -34,6 +41,9 @@ class MainSessionDirectDmTest {
     private var cancelOverride: ((String, String) -> JsonObject)? = null
     private var relayJobsOverride: ((String) -> JsonObject)? = null
     private var messageReceiptOverride: ((JsonObject) -> JsonObject)? = null
+    private var messageSendOverride: ((String, JsonObject) -> JsonObject?)? = null
+    private var availabilityMissing = false
+    private val sentMessages = mutableListOf<Pair<String, String>>()
     private var patchOverride: ((String, JsonObject) -> JsonObject)? = null
     private var configSeq = 20L
     private var saved: HubState? = null
@@ -69,24 +79,31 @@ class MainSessionDirectDmTest {
                         put("requiresFullRefresh", false)
                         putJsonArray("events") {}
                     }
-                    path == "conversations/previews" -> put("previews", JsonArray(chats))
-                    path == "directory/bots/availability" -> put("bots", JsonArray(bots.map { bot ->
-                        val route = bot.getValue("route").jsonObject.botRoute()
-                        buildJsonObject {
-                            put("routeKey", route.wireKey)
-                            put("bot", bot)
-                            put("availability", availabilityOverrides[route.key] ?: buildJsonObject {
-                                put("directDmAvailable", false)
-                                put("directDmExecutionCapability", "remote_isolated_relay")
-                                put("directDmState", "main_session_auth_required")
-                                put("mainSessionDirectDmAuthorized", false)
-                                put("mainSessionAuthVersion", 0)
-                                put("isolatedFreshSessionSupported", false)
-                                put("isAvailable", false)
-                                put("compactLabel", "未开启主会话跨端直聊")
-                            })
-                        }
-                    }))
+                    path == "conversations/previews" -> put(
+                        "previews",
+                        JsonArray(chats.filter { it.string("accountId") == null || it.string("accountId") == profile.accountId })
+                    )
+                    path == "directory/bots/availability" -> {
+                        if (availabilityMissing) throw HubRejected(404, "NOT_FOUND", "Legacy hub")
+                        put("bots", JsonArray(bots.map { bot ->
+                            val route = bot.getValue("route").jsonObject.botRoute()
+                            buildJsonObject {
+                                put("routeKey", route.wireKey)
+                                put("bot", bot)
+                                put("availability", availabilityOverrides[route.key] ?: buildJsonObject {
+                                    put("directDmAvailable", false)
+                                    put("directDmExecutionCapability", "remote_isolated_relay")
+                                    put("directDmState", "main_session_auth_required")
+                                    put("mainSessionDirectDmAuthorized", false)
+                                    put("mainSessionAuthVersion", 0)
+                                    put("isolatedFreshSessionSupported", false)
+                                    put("isAvailable", false)
+                                    put("compactLabel", "未开启主会话跨端直聊")
+                                })
+                            }
+                        }))
+                    }
+                    path == "directory/bots" -> put("bots", JsonArray(bots))
                     path == "bot-groups" -> putJsonArray("groups") {
                         addJsonObject {
                             put("groupId", "g1")
@@ -156,9 +173,12 @@ class MainSessionDirectDmTest {
                         if (created) {
                             chats += buildJsonObject {
                                 put("conversationId", convId)
+                                put("hubId", profile.hubId)
+                                put("accountId", profile.accountId)
                                 put("title", conv.field("title"))
                                 put("unreadCount", 0)
                                 put("kind", "dm")
+                                put("directDmCanonical", true)
                                 put("primaryBotRoute", targetRoute)
                                 put("pinned", false)
                                 put("lastActivityAtMs", 1000L)
@@ -173,6 +193,11 @@ class MainSessionDirectDmTest {
                     path.startsWith("conversations/") && path.endsWith("/messages") -> {
                         val reqBody = requireNotNull(body)
                         val roomId = path.removePrefix("conversations/").removeSuffix("/messages")
+                        messageSendOverride?.invoke(roomId, reqBody)?.let { custom ->
+                            custom.forEach { (k, v) -> put(k, v) }
+                            return@buildJsonObject
+                        }
+                        sentMessages += roomId to reqBody.field("text")
                         put("data", buildJsonObject {
                             put("conversationId", roomId)
                             put("hubId", profile.hubId)
@@ -717,5 +742,420 @@ class MainSessionDirectDmTest {
         assertEquals(500, assertThrows(HubRejected::class.java) {
             c3.cancelQueuedOfflineJobsBeforeEdit("dm_edit", "msg_edit_target")
         }.status)
+    }
+
+    @Test fun oldHubOmittedAuthFieldsAndNonOwnerOnlyVisibilityScopeFailClosed() {
+        val omittedBoth = route("grok-old-hub")
+        val missingScope = route("grok-no-scope")
+        val blankScope = route("grok-blank-scope")
+        val customScope = route("grok-custom-scope")
+
+        // 1. Old Hub omitting BOTH mainSessionDirectDmAuthorized and visibilityScope (claiming local_online)
+        //    MUST fail closed on Android (`RHEA-946` P1-1).
+        bots += listOf(
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(omittedBoth))
+                put("displayName", "OldHub Grok")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "desktop_local_node")
+                put("executionNodeId", "mac-1")
+            },
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(missingScope))
+                put("displayName", "NoScope Grok")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "desktop_local_node")
+                put("executionNodeId", "mac-1")
+                put("mainSessionDirectDmAuthorized", true)
+                put("mainSessionAuthVersion", 1)
+            },
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(blankScope))
+                put("displayName", "BlankScope Grok")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "desktop_local_node")
+                put("executionNodeId", "mac-1")
+                put("visibilityScope", "   ")
+                put("mainSessionDirectDmAuthorized", true)
+                put("mainSessionAuthVersion", 1)
+            },
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(customScope))
+                put("displayName", "TeamScope Grok")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "desktop_local_node")
+                put("executionNodeId", "mac-1")
+                put("visibilityScope", "team_shared")
+                put("mainSessionDirectDmAuthorized", true)
+                put("mainSessionAuthVersion", 1)
+            }
+        )
+        for (r in listOf(omittedBoth, missingScope, blankScope, customScope)) {
+            availabilityOverrides[r.key] = buildJsonObject {
+                put("directDmAvailable", true)
+                put("directDmExecutionCapability", "remote_isolated_relay")
+                put("directDmState", "local_online")
+                put("isAvailable", false)
+            }
+        }
+        chats += buildJsonObject {
+            put("conversationId", "dm_old_hub")
+            put("title", "OldHub Grok")
+            put("unreadCount", 0)
+            put("kind", "dm")
+            put("primaryBotRoute", Json.encodeToJsonElement(omittedBoth))
+            put("lastActivityAtMs", 1000L)
+        }
+
+        val c = client()
+        c.refreshBots()
+        val byKey = c.state.botList!!.bots.associateBy { it.route.key }
+        for (r in listOf(omittedBoth, missingScope, blankScope, customScope)) {
+            val b = byKey.getValue(r.key)
+            assertEquals("Expected fail-closed for ${r.bot}", DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, b.directDmStatus())
+            assertFalse("Must not be available for ${r.bot}", b.available)
+            assertFalse("Must not be authorized for ${r.bot}", b.isMainSessionAuthorized())
+            assertFalse("Must not report owner_only for ${r.bot}", b.isPrivateVisibilityScope())
+            assertFalse("Must not allow openDirectDm for ${r.bot}", b.canOpenDirectDm())
+            assertNull("Must not report session kind for ${r.bot}", b.resolvedSessionKind())
+            assertThrows(MainSessionAuthRequired::class.java) { c.openDirectDm(r) }
+        }
+        // Missing/blank scope should NOT mislabel as shared workspace; explicit non-owner_only scope SHOULD.
+        assertFalse(byKey.getValue(omittedBoth.key).isSharedVisibilityScope())
+        assertFalse(byKey.getValue(missingScope.key).isSharedVisibilityScope())
+        assertFalse(byKey.getValue(blankScope.key).isSharedVisibilityScope())
+        assertTrue(byKey.getValue(customScope.key).isSharedVisibilityScope())
+        assertEquals(tr("需在 Mac 端开启主会话直聊授权"), mainSessionAuthDialogTitle(byKey.getValue(omittedBoth.key)))
+        assertEquals(tr("共享范围不支持主会话直聊"), mainSessionAuthDialogTitle(byKey.getValue(customScope.key)))
+
+        paths.clear()
+        assertThrows(MainSessionAuthRequired::class.java) { c.enqueue("dm_old_hub", "must not send") }
+        assertTrue(paths.isEmpty())
+
+        // 2. Fallback to `/directory/bots` (when `/availability` returns 404) ALSO fails closed.
+        availabilityMissing = true
+        val legacyClient = client()
+        legacyClient.refreshBots()
+        val legacyBot = legacyClient.state.botList!!.bots.single { it.route == omittedBoth }
+        assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, legacyBot.directDmStatus())
+        assertFalse(legacyBot.available)
+        availabilityMissing = false
+
+        // 3. Direct HubBot construction with null auth/scope also fails closed.
+        val directNullAuth = HubBot(
+            route = omittedBoth,
+            name = "Grok",
+            nodeId = "mac-1",
+            available = true,
+            visibilityScope = "owner_only",
+            mainSessionDirectDmAuthorized = null
+        )
+        val directNullScope = HubBot(
+            route = missingScope,
+            name = "Grok",
+            nodeId = "mac-1",
+            available = true,
+            visibilityScope = null,
+            mainSessionDirectDmAuthorized = true
+        )
+        assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, directNullAuth.directDmStatus())
+        assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, directNullScope.directDmStatus())
+    }
+
+    @Test fun revokeAndRefreshPruneOutboxQueueAndReauthNeverReplaysPreRevokeMessage() {
+        val grok = route("grok-outbox")
+        val cloud = route("gem-cloud", provider = "gemini")
+        bots += listOf(
+            localGrokBotJson(grok, "Grok", authorized = true, authVersion = 2L),
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini Cloud")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+
+        val c = client()
+        c.refreshBots()
+        val grokDm = c.openDirectDm(grok)
+        val cloudDm = c.openDirectDm(cloud)
+
+        // Queue messages while offline: one for local Grok, one for unrelated Cloud Gemini.
+        c.enqueue(grokDm.conversationId, "pre-revoke secret")
+        c.enqueue(cloudDm.conversationId, "cloud stays safe")
+        assertEquals(2, c.state.queue.size)
+
+        // 1. Android revoke immediately prunes Grok's queued message while keeping Cloud's queued message.
+        c.revokeMainSessionDirectDmAuth(grok)
+        assertEquals(listOf(cloudDm.conversationId), c.state.queue.map { it.room })
+        assertEquals("该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。", c.nodeNotice)
+        assertTrue(UiText.tr(c.nodeNotice!!, AppLanguage.EN) != c.nodeNotice!!)
+
+        // 2. Even after Mac re-authorizes with a strictly newer version, sync() NEVER replays "pre-revoke secret".
+        bots[0] = localGrokBotJson(grok, "Grok", authorized = true, authVersion = 4L)
+        c.refreshBots()
+        sentMessages.clear()
+        c.sync(cloudDm.conversationId)
+        assertEquals(listOf(cloudDm.conversationId to "cloud stays safe"), sentMessages)
+        assertTrue(c.state.queue.isEmpty())
+
+        // 3. Remote revocation on Mac (without Android revoke call) also prunes queued outbox on refreshBots().
+        c.enqueue(grokDm.conversationId, "queued before remote mac revoke")
+        c.enqueue(cloudDm.conversationId, "second cloud msg")
+        bots[0] = localGrokBotJson(grok, "Grok", authorized = false, authVersion = 5L)
+        c.refreshBots()
+        assertEquals(listOf(cloudDm.conversationId), c.state.queue.map { it.room })
+        sentMessages.clear()
+        c.sync(cloudDm.conversationId)
+        assertEquals(listOf(cloudDm.conversationId to "second cloud msg"), sentMessages)
+    }
+
+    @Test fun nonCanonicalDmRejectedAndSingleMessage403IsolatedWithoutBlockingOtherRooms() {
+        val grok = route("grok-canon")
+        val cloud = route("gem-other", provider = "gemini")
+        bots += listOf(
+            localGrokBotJson(grok, "Grok", authorized = true, authVersion = 2L),
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+        chats += listOf(
+            buildJsonObject {
+                put("conversationId", "dm_non_canonical")
+                put("title", "Legacy Grok DM")
+                put("unreadCount", 0)
+                put("kind", "dm")
+                put("directDmCanonical", false)
+                put("primaryBotRoute", Json.encodeToJsonElement(grok))
+                put("lastActivityAtMs", 900L)
+            },
+            buildJsonObject {
+                put("conversationId", "dm_canonical")
+                put("title", "Grok")
+                put("unreadCount", 0)
+                put("kind", "dm")
+                put("directDmCanonical", true)
+                put("primaryBotRoute", Json.encodeToJsonElement(grok))
+                put("lastActivityAtMs", 1000L)
+            },
+            buildJsonObject {
+                put("conversationId", "dm_cloud")
+                put("title", "Gemini")
+                put("unreadCount", 0)
+                put("kind", "dm")
+                put("primaryBotRoute", Json.encodeToJsonElement(cloud))
+                put("lastActivityAtMs", 1000L)
+            }
+        )
+
+        val c = client()
+        c.refreshBots()
+
+        // 1. Non-canonical DM is rejected on enqueue both directly and via @mention.
+        val directErr = assertThrows(HubRejected::class.java) {
+            c.enqueue("dm_non_canonical", "must fail")
+        }
+        assertEquals(403, directErr.status)
+        assertEquals("MAIN_SESSION_AUTOMATION_FORBIDDEN", directErr.errorCode)
+        val mentionErr = assertThrows(HubRejected::class.java) {
+            c.enqueue("dm_non_canonical", "must fail @grok", mentions = listOf(grok))
+        }
+        assertEquals(403, mentionErr.status)
+        assertEquals("MAIN_SESSION_AUTOMATION_FORBIDDEN", mentionErr.errorCode)
+
+        // 2. Pre-existing non-canonical queued item in state.queue is dropped by sync() without blocking dm_cloud.
+        val preSeeded = HubClient(
+            initial = c.state.copy(
+                queue = listOf(
+                    Pending("dm_non_canonical", "stale non-canonical"),
+                    Pending("dm_cloud", "cloud passes")
+                )
+            ),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+        sentMessages.clear()
+        preSeeded.sync("dm_cloud")
+        assertEquals(listOf("dm_cloud" to "cloud passes"), sentMessages)
+        assertTrue(preSeeded.state.queue.isEmpty())
+
+        // 3. Server 403 MAIN_SESSION_AUTH_REVOKED on dm_canonical isolates ONLY that message and sends dm_cloud.
+        c.enqueue("dm_canonical", "hit 403 on server")
+        c.enqueue("dm_cloud", "cloud still delivers")
+        sentMessages.clear()
+        messageSendOverride = { roomId, _ ->
+            if (roomId == "dm_canonical") {
+                throw HubRejected(403, "MAIN_SESSION_AUTH_REVOKED", "Revoked for h::grok::u::grok-canon")
+            }
+            null
+        }
+        c.sync("dm_cloud")
+        messageSendOverride = null
+        assertEquals(listOf("dm_cloud" to "cloud still delivers"), sentMessages)
+        assertTrue("403 message must be removed so it cannot poison outbox", c.state.queue.isEmpty())
+        assertEquals("该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。", c.nodeNotice)
+        assertFalse(c.nodeNotice!!.contains("::"))
+    }
+
+    @Test fun coldStartUnknownGrokFailsClosedAndConflatedConfigChangedNeverStarved() {
+        val ownGrok = route("grok-cold")
+        val cloudGrok = HubBot(route = route("grok-cloud"), name = "Cloud Grok", nodeId = null, available = true)
+        val dmPreview = buildJsonObject {
+            put("conversationId", "dm_cold")
+            put("title", "Grok")
+            put("unreadCount", 0)
+            put("kind", "dm")
+            put("primaryBotRoute", Json.encodeToJsonElement(ownGrok))
+            put("lastActivityAtMs", 1000L)
+        }
+        val groupPreview = buildJsonObject {
+            put("conversationId", "grp_cold")
+            put("title", "Group")
+            put("unreadCount", 0)
+            put("kind", "group")
+            put("lastActivityAtMs", 1000L)
+        }
+        chats += listOf(dmPreview, groupPreview)
+
+        // Cold client with botList == null (before refreshBots completes).
+        val cold = HubClient(
+            initial = HubState(
+                profile = HubProfile("h", "u", "User u", "https://example.org"),
+                grant = Grant("dev-u", "fp-u", "tok-u", "ref-u", 900_000, syncWrite = true),
+                previews = JsonArray(listOf(dmPreview, groupPreview)),
+                botList = null
+            ),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+
+        paths.clear()
+        assertThrows(MainSessionAuthRequired::class.java) { cold.openDirectDm(ownGrok) }
+        assertThrows(MainSessionAuthRequired::class.java) { cold.enqueue("dm_cold", "cold dm") }
+        val grpErr = assertThrows(HubRejected::class.java) {
+            cold.enqueue("grp_cold", "cold group @grok", mentions = listOf(ownGrok))
+        }
+        assertEquals(403, grpErr.status)
+        assertEquals("MAIN_SESSION_AUTOMATION_FORBIDDEN", grpErr.errorCode)
+        assertTrue("Cold-start guards must not emit network calls", paths.isEmpty())
+
+        // Cold-start sync() with a pre-seeded queued Grok DM refuses to send while botList == null.
+        val coldWithQueue = HubClient(
+            initial = cold.state.copy(queue = listOf(Pending("dm_cold", "unverified cold msg"))),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+        sentMessages.clear()
+        coldWithQueue.sync("dm_cold")
+        assertTrue("Cold-start sync must not transmit unverified Grok DM", sentMessages.isEmpty())
+        assertEquals("正在核验 Bot 授权状态，暂未发送待发消息。", coldWithQueue.nodeNotice)
+        assertTrue(UiText.tr(coldWithQueue.nodeNotice!!, AppLanguage.EN) != coldWithQueue.nodeNotice!!)
+
+        // UI-level cold-start composer & group mention guards (`RHEA-946` P2-1).
+        assertTrue(isMainSessionDmComposerBlocked(dmPreview, ownGrok, dmBot = null))
+        assertFalse(isMainSessionDmComposerBlocked(dmPreview, ownGrok, dmBot = cloudGrok))
+        assertTrue(isGroupMentionExcludedForMainSession(isGroupRoom = true, route = ownGrok, knownBot = null))
+        assertFalse(isGroupMentionExcludedForMainSession(isGroupRoom = true, route = cloudGrok.route, knownBot = cloudGrok))
+
+        // Conflated stream channel with independent configDirty never starves CONFIG_CHANGED (`RHEA-946` P2-2).
+        val roomDirty = AtomicBoolean(false)
+        val configDirty = AtomicBoolean(false)
+        configDirty.set(true)
+        roomDirty.set(true)
+        assertEquals(
+            StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG,
+            consumeStreamSyncAction(StreamSignal.EVENT, roomDirty, configDirty)
+        )
+        assertFalse(roomDirty.get())
+        assertFalse(configDirty.get())
+
+        configDirty.set(true)
+        assertEquals(
+            StreamSyncAction.REFRESH_CONFIG,
+            consumeStreamSyncAction(StreamSignal.RELAY_PROGRESS, roomDirty, configDirty)
+        )
+        assertFalse(configDirty.get())
+
+        configDirty.set(true)
+        roomDirty.set(true)
+        assertEquals(
+            StreamSyncAction.SYNC_ROOM_AND_REFRESH_CONFIG,
+            consumeStreamSyncAction(StreamSignal.RELAY_PROGRESS, roomDirty, configDirty)
+        )
+        assertFalse(roomDirty.get())
+        assertFalse(configDirty.get())
+
+        // Revoke IOException copy honestly tells user revocation could not be confirmed (`RHEA-946` P2-4).
+        val revokeIoText = describeMainSessionRevokeFailure(IOException("reset h::grok::u::grok-cold"))
+        assertEquals(tr("未能确认是否已撤销，请刷新后重试。"), revokeIoText)
+        assertFalse(revokeIoText.contains("待发队列"))
+        assertFalse(revokeIoText.contains("::"))
+        assertTrue(UiText.tr("未能确认是否已撤销，请刷新后重试。", AppLanguage.EN) != "未能确认是否已撤销，请刷新后重试。")
+        assertTrue(UiText.tr("未能确认是否已撤销，请刷新后重试。", AppLanguage.JA) != "未能确认是否已撤销，请刷新后重试。")
+        assertTrue(UiText.tr("未能确认是否已撤销，请刷新后重试。", AppLanguage.KO) != "未能确认是否已撤销，请刷新后重试。")
+    }
+
+    @Test fun crossAccountSwitchIsolatesRevokedFloorsBotListAndOutbox() {
+        val grokA = route("grok-a", account = "acct-a")
+        val grokB = route("grok-b", account = "acct-b")
+        bots += listOf(
+            localGrokBotJson(grokA, "Grok A", authorized = true, authVersion = 2L),
+            localGrokBotJson(grokB, "Grok B", authorized = true, authVersion = 1L)
+        )
+
+        val clientA = client(account = "acct-a")
+        val clientB = client(account = "acct-b")
+        clientA.refreshBots()
+        clientB.refreshBots()
+
+        val dmA = clientA.openDirectDm(grokA)
+        val dmB = clientB.openDirectDm(grokB)
+        clientA.enqueue(dmA.conversationId, "acct-a queued")
+        clientB.enqueue(dmB.conversationId, "acct-b queued")
+
+        // Revoke on Account A -> prunes Account A's queue & sets floor on Account A ONLY.
+        clientA.revokeMainSessionDirectDmAuth(grokA)
+        assertTrue(clientA.state.queue.isEmpty())
+        assertEquals(3L, clientA.state.revokedMainSessionVersions[grokA.key])
+
+        // Switch to Account B -> zero state bleed from Account A; Account B stays authorized and sends cleanly.
+        assertTrue(clientB.state.revokedMainSessionVersions.isEmpty())
+        assertEquals(listOf(grokB), clientB.state.botList!!.bots.map { it.route })
+        assertEquals(DirectDmStatus.READY, clientB.state.botList!!.bots.single().directDmStatus())
+        assertEquals(1, clientB.state.queue.size)
+        sentMessages.clear()
+        clientB.sync(dmB.conversationId)
+        assertEquals(listOf(dmB.conversationId to "acct-b queued"), sentMessages)
+
+        // Switching back to Account A keeps Account A's revoked floor intact and sees zero Account B bots.
+        assertEquals(listOf(grokA), clientA.state.botList!!.bots.map { it.route })
+        assertEquals(DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED, clientA.state.botList!!.bots.single().directDmStatus())
+        assertEquals(3L, clientA.state.revokedMainSessionVersions[grokA.key])
     }
 }

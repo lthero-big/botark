@@ -106,7 +106,7 @@ internal fun describeBotCapabilityStatus(bot: HubBot): String = when (bot.direct
     } else {
         tr("桌面节点离线 · 可加入离线队列")
     }
-    DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED -> if (!bot.isPrivateVisibilityScope()) {
+    DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED -> if (bot.isSharedVisibilityScope()) {
         tr("共享范围不支持主会话直聊")
     } else {
         tr("需在 Mac 端开启主会话直聊授权")
@@ -117,7 +117,7 @@ internal fun describeBotCapabilityStatus(bot: HubBot): String = when (bot.direct
 
 internal fun describeMainSessionStatus(bot: HubBot, isOwn: Boolean): String = when {
     !isOwn -> tr("仅限所属账号本人")
-    !bot.isPrivateVisibilityScope() -> tr("仅「仅本人」可见的 Bot 可开启")
+    bot.isSharedVisibilityScope() -> tr("仅「仅本人」可见的 Bot 可开启")
     bot.isMainSessionAuthorized() -> if (bot.available) tr("已开启（原主会话）") else tr("已开启（节点离线）")
     else -> tr("未开启（需在 Mac 端开启主会话直聊授权）")
 }
@@ -387,7 +387,7 @@ internal fun HubBotDetailSheet(
                                                 throw e
                                             } catch (e: Exception) {
                                                 if (latestProfileKey == requestProfileKey) {
-                                                    val msg = describeHubFailure(e)
+                                                    val msg = describeMainSessionRevokeFailure(e)
                                                     if (e is Revoked || e is MustChangePassword || e is Unauthorized) {
                                                         onHubInvalidated()
                                                         onDismiss()
@@ -414,7 +414,7 @@ internal fun HubBotDetailSheet(
                         }
                     } else if (!bot.isMainSessionAuthorized()) {
                         Text(
-                            text = if (!bot.isPrivateVisibilityScope()) {
+                            text = if (bot.isSharedVisibilityScope()) {
                                 tr("主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区不可开启。")
                             } else {
                                 tr("需在 Mac 端开启主会话直聊授权，手机端仅支持查看状态与撤销授权。")

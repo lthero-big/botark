@@ -111,7 +111,10 @@ internal enum class DirectDmStatus {
         nodeId != null && requiresMainSessionForDirectDm(route.provider)
 
     fun isPrivateVisibilityScope(): Boolean =
-        visibilityScope == null || visibilityScope.equals("owner_only", ignoreCase = true)
+        visibilityScope?.trim()?.equals("owner_only", ignoreCase = true) == true
+
+    fun isSharedVisibilityScope(): Boolean =
+        visibilityScope?.trim()?.takeIf { it.isNotEmpty() } != null && !isPrivateVisibilityScope()
 
     fun isMainSessionAuthorized(): Boolean =
         isLocalMainSessionBot() &&
@@ -154,7 +157,7 @@ internal enum class DirectDmStatus {
         if (directDmState == "main_session_auth_required") {
             return DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED
         }
-        if (isLocalMainSessionBot() && (mainSessionDirectDmAuthorized == false || !isPrivateVisibilityScope())) {
+        if (isLocalMainSessionBot() && (mainSessionDirectDmAuthorized != true || !isPrivateVisibilityScope())) {
             return DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED
         }
         if (available) return DirectDmStatus.READY
@@ -377,10 +380,10 @@ internal fun readBotList(
             ?: (item["isolatedFreshSessionSupported"] as? JsonPrimitive)?.booleanOrNull
         val parsedSessionKind = RelaySessionKind.fromWire(status?.string("directDmSessionKind"))?.wire
         val requiresMain = isLocal && requiresMainSessionForDirectDm(route.provider)
-        val sharedScopeForbidsMain = requiresMain && visibilityScope != null && visibilityScope != "owner_only"
+        val privateScopeConfirmed = visibilityScope == "owner_only"
         val rawDirectDmState = status?.string("directDmState")?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
         val mainAuthRequired = rawDirectDmState == "main_session_auth_required" ||
-            (requiresMain && (parsedMainAuth == false || sharedScopeForbidsMain))
+            (requiresMain && (parsedMainAuth != true || !privateScopeConfirmed))
         val fallbackExecCap = DirectDmCapability.fromWire(status?.string("executionCapability"))
         val resolvedCapability = DirectDmCapability.fromWire(status?.string("directDmExecutionCapability"))
             ?: DirectDmCapability.fromWire(item.string("directDmCapability"))
