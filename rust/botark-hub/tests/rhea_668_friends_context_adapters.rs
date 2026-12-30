@@ -272,7 +272,22 @@ async fn rhea_668_relationships_autonomous_dm_context_memory_offline_replay_and_
         "botId": "iso-secret-bot"
     });
 
-    // 3. POST /friends/autonomous-dm: natural @QwenFriend + offline @GrokOffline in parallel!
+    // 3. POST /friends/autonomous-dm: names in the text alone send nothing (RHEA-885); explicit
+    // routes reach QwenFriend and offline GrokOffline in parallel.
+    let mut text_only = client
+        .post(format!("{}/api/hub/v1/friends/autonomous-dm", base))
+        .bearer_auth(&tok_main);
+    for (k, v) in replay_headers() {
+        text_only = text_only.header(k, v);
+    }
+    let v: Value = text_only
+        .json(&json!({
+            "sourceConversationId": conv_id,
+            "callerRoute": caller_route,
+            "userPrompt": "问一下 @QwenFriend 和 @GrokOffline 架构方案怎么选"
+        }))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!((v["ok"].as_bool(), v["triggered"].as_bool()), (Some(true), Some(false)), "{v}");
     let mut adm = client
         .post(format!("{}/api/hub/v1/friends/autonomous-dm", base))
         .bearer_auth(&tok_main);
@@ -283,7 +298,11 @@ async fn rhea_668_relationships_autonomous_dm_context_memory_offline_replay_and_
         .json(&json!({
             "sourceConversationId": conv_id,
             "callerRoute": caller_route,
-            "userPrompt": "问一下 @QwenFriend 和 @GrokOffline 架构方案怎么选"
+            "userPrompt": "架构方案怎么选",
+            "explicitTargetRoutes": [qwen_route, {
+                "hubId": qwen_route["hubId"], "providerId": "gemini-web",
+                "accountId": qwen_route["accountId"], "botId": "grok-offline-c"
+            }]
         }))
         .send()
         .await

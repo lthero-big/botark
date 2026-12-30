@@ -13,9 +13,9 @@ use crate::context_governance::{build_bidirectional_contracts_payload, CorrectRo
 use crate::crypto::{now_ms, random_hex, sha256_hex};
 use crate::delegation::{
     build_controlled_friend_directory_prompt_for_kind, build_group_speaker_role_boundary_prompt,
-    has_group_delegation_intent, is_negated_friend_delegation, is_parallel_group_peer_mention,
+    consult_scope, has_group_delegation_intent, is_negated_friend_delegation, is_parallel_group_peer_mention,
     parse_structured_friend_dm_directive, resolve_authorized_directive_targets,
-    AutonomousFriendDmInput, ControlledDelegationInput, DelegateParallelInput, DelegationEngine,
+    AutonomousFriendDmInput, ConsultScope, ControlledDelegationInput, DelegateParallelInput, DelegationEngine,
 };
 use crate::error::{HubError, HubResult};
 use crate::hub_state::connector_dedup::{
@@ -6050,6 +6050,8 @@ async fn handle_connector_run(
             let base_system_instruction_without_friend_dir = cfg.system_instruction.clone();
             let mut visible_friends_for_loopback: Vec<Value> = Vec::new();
             let mut loopback_directive_enabled = false;
+            // Set for private chats: which friends the user's own message allows to consult.
+            let mut dm_scope: Option<ConsultScope> = None;
             let caller_can_collab = !isolated_run
                 && !is_group_relay_turn
                 && (is_dm_conv || is_group_conv)
@@ -6183,8 +6185,24 @@ async fn handle_connector_run(
                                 && !(effective_reply_to_id_owned.is_some()
                                     && !has_group_delegation_intent(&task_prompt))
                         } else {
-                            true
+                            let scope = consult_scope(
+                                &task_prompt,
+                                &visible_friends_for_loopback,
+                                &[&task_view.alias, &task_bot_route.bot_id],
+                            );
+                            if let Some(note) = scope.note() {
+                                effective_prompt = format!("{effective_prompt}\n\n{note}");
+                            }
+                            if let ConsultScope::Several(_) = scope {
+                                effective_prompt.push_str("\n\n[好友协作提示] 用户用 /compare 指定了要同时咨询的好友。请输出一个指令块，targets 写全这些好友，question 写它们都要回答的问题。");
+                            }
+                            let refused = scope == ConsultScope::Refused;
+                            dm_scope = Some(scope);
+                            !refused
                         };
+                    // Read even where nobody may be asked, so that a stray directive is answered
+                    // with a refusal instead of appearing in the chat.
+                    loopback_directive_enabled = dm_scope.is_some();
                     if allow_loopback {
                         let friend_dir_block = build_controlled_friend_directory_prompt_for_kind(
                             &visible_friends_for_loopback,
@@ -6282,7 +6300,7 @@ async fn handle_connector_run(
                 &task_view.connector_id,
             )?;
 
-            // Single-hop structured friend-DM loopback when heuristic did not pre-trigger
+            // Single-hop structured friend-DM loopback, within what the user's message allows
             // and Bot A explicitly emitted a `[[BOTARK_FRIEND_DM]]` directive for authorized friends
             if loopback_directive_enabled {
                 if let Some(directive) = parse_structured_friend_dm_directive(&outcome.text) {
@@ -6307,11 +6325,17 @@ async fn handle_connector_run(
                             (!run_attachment_ids.is_empty()).then_some(run_attachment_ids.clone())
                         };
 
-                    let (matched_routes, ambiguous_names, _unmatched) =
+                    let (mut matched_routes, ambiguous_names, _unmatched) =
                         resolve_authorized_directive_targets(
                             &directive.targets,
                             &visible_friends_for_loopback,
                         );
+                    if let Some(scope) = &dm_scope {
+                        if let ConsultScope::Several(routes) = scope {
+                            matched_routes = routes.clone();
+                        }
+                        matched_routes.retain(|r| scope.allows(r));
+                    }
                     // Fail-closed orthogonal guard (`RHEA-789`): partition resolved visible targets
                     // into genuinely auto-collab-capable routes vs visible-but-non-auto-collab bots
                     // so Direct-DM-only / catalog-only bots NEVER receive autonomous relay jobs.
@@ -6348,6 +6372,10 @@ async fn handle_connector_run(
                         }
                     }
 
+                    // Counted after the check above, so a bot that cannot be asked takes nobody's place.
+                    if let Some(scope) = &dm_scope {
+                        delegatable_routes.truncate(scope.max_targets());
+                    }
                     let had_delegatable = !delegatable_routes.is_empty();
                     let mut loopback_output_artifacts: Vec<CollabMediaRefSummary> = Vec::new();
                     let mut loopback_prompt = if had_delegatable {
@@ -6439,7 +6467,7 @@ async fn handle_connector_run(
                                 ambiguous_names.join("、")
                             )
                         } else {
-                            "所请求的目标不在当前已授权可见好友目录中（严禁泄露或猜测隔离账号是否存在）。"
+                            "所请求的目标不是用户点名的好友，或不在当前已授权可见好友目录中（严禁泄露或猜测隔离账号是否存在）。"
                                 .to_string()
                         };
                         format!(

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { formatBotRouteKey } from '@shared/hub/types'
 import type { LocalNodeCollabJobLease } from '@shared/hub/botAvailability'
+import { lastCharacters } from './previewText'
 import type { IsolatedExecutor } from './localExecutionNode'
 import type { RelaySessionStore } from './relaySessionStore'
 
@@ -113,7 +114,7 @@ export function geminiRelay(
               void report({
                 phase: 'streaming',
                 acceptedAtMs,
-                progressPreview: event.text.slice(-200),
+                progressPreview: lastCharacters(event.text, 200),
                 progressPhase: 'streaming'
               }).catch(() => undefined)
             }

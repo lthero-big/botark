@@ -538,9 +538,13 @@ async fn rhea_735_dm_pretrigger_single_image_zero_copy_and_consecutive_reuse() {
     let bicolor_b64 = BASE64_STD.encode(&bicolor_bytes);
 
     let (stub_a_url, stub_a_reqs, _, _ha) = start_gemini_stub(
-        |_body, _idx| GeminiStubReply {
+        |_body, idx| GeminiStubReply {
             status: StatusCode::OK,
-            text: "Gemini B 确认左侧为红色、右侧为蓝色。".into(),
+            text: if idx == 0 {
+                "[[BOTARK_FRIEND_DM]]{\"targets\":[\"GeminiB\"],\"question\":\"左右两侧分别是什么颜色\"}[[/BOTARK_FRIEND_DM]]".into()
+            } else {
+                "Gemini B 确认左侧为红色、右侧为蓝色。".into()
+            },
             inline_outputs: vec![],
         },
         0,
@@ -613,7 +617,7 @@ async fn rhea_735_dm_pretrigger_single_image_zero_copy_and_consecutive_reuse() {
     assert_eq!(st_msg, StatusCode::CREATED);
     let msg_id = msg_v["data"]["messageId"].as_str().unwrap().to_string();
 
-    // pos_01: Trigger Bot A connector-run -> natural-language pretrigger forwards PNG to GeminiB
+    // pos_01: Trigger Bot A connector-run -> its directive forwards PNG to GeminiB
     let (st_run, run_v) = post_json(
         &client,
         &format!("{}/api/hub/v1/connector-runs", base_url),
@@ -641,7 +645,7 @@ async fn rhea_735_dm_pretrigger_single_image_zero_copy_and_consecutive_reuse() {
         assert_eq!(inline_parts[0].0, "image/png");
         assert_eq!(inline_parts[0].1, bicolor_b64);
     }
-    assert_eq!(stub_a_reqs.lock().unwrap().len(), 1);
+    assert_eq!(stub_a_reqs.lock().unwrap().len(), 2);
     assert_eq!(
         run_v["autonomousFriendCollaboration"]["forwardedAttachmentCount"].as_u64(),
         Some(1)

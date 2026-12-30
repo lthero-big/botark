@@ -4,7 +4,7 @@
 //! 1. Bot sender 4-tuple (`authorId`, `authorKind: "bot"`, `authorDisplayName`, `authorRoute`),
 //!    external HTTP anti-spoofing, internal bot edit, delegation/friend-DM bot attribution,
 //!    and WS projection fields (`authorDisplayName`, `authorRoute`, `metadata`).
-//! 2. Natural-language friend detection (`detect_autonomous_friend_targets_with_opts`),
+//! 2. Natural-language friend detection (`consult_scope`),
 //!    non-self-referential question distillation (`distill_friend_consultation_prompt`),
 //!    controlled authorized-only friend directory & single-hop `[[BOTARK_FRIEND_DM]]` loopback,
 //!    preserving authorization, isolation, dedup, depth, and secret guardrails.
@@ -23,7 +23,7 @@ use axum::{Json, Router};
 use botark_hub::context_governance::ContextGovernanceEngine;
 use botark_hub::crypto::{generate_master_key_base64url, now_ms, random_hex};
 use botark_hub::delegation::{
-    build_controlled_friend_directory_prompt, detect_autonomous_friend_targets_with_opts,
+    build_controlled_friend_directory_prompt, consult_scope, ConsultScope,
     distill_friend_consultation_prompt, parse_structured_friend_dm_directive,
     resolve_authorized_directive_targets, DelegationEngine,
 };
@@ -261,17 +261,12 @@ fn natural_language_friend_detection_and_distillation_contract() {
         }),
     ];
 
-    // 1. Natural language without literal `@` (A2) using distinguishing suffix `Beta`
-    let (routes, ambig, mode) = detect_autonomous_friend_targets_with_opts(
-        "请 Alpha 找 Beta 私聊问一下 43*12 等于多少，然后汇总给我",
-        &friends,
-        Some("Gemini Alpha"),
-        Some("gemini-alpha"),
+    // 1. A private message only says who may be asked, using the distinguishing suffix `Beta`.
+    let caller = ["Gemini Alpha", "gemini-alpha"];
+    assert_eq!(
+        consult_scope("请 Alpha 找 Beta 私聊问一下 43*12 等于多少，然后汇总给我", &friends, &caller),
+        ConsultScope::One(beta_route.clone())
     );
-    assert_eq!(mode, "natural_language");
-    assert!(ambig.is_empty());
-    assert_eq!(routes.len(), 1);
-    assert_eq!(routes[0].bot_id, "gemini-beta");
 
     // 2. Distillation strips outer wrapper, caller name, target reference & trailing summary
     let distilled = distill_friend_consultation_prompt(
@@ -289,15 +284,10 @@ fn natural_language_friend_detection_and_distillation_contract() {
     assert!(!distilled.core_question.contains("汇总给我"));
 
     // 3. Normalized punctuation/paren-free displayName match
-    let (routes2, _, mode2) = detect_autonomous_friend_targets_with_opts(
-        "帮我私信 Qwen Gamma 确认下部署窗口",
-        &friends,
-        Some("Gemini Alpha"),
-        Some("gemini-alpha"),
+    assert_eq!(
+        consult_scope("帮我私信 Qwen Gamma 确认下部署窗口", &friends, &caller),
+        ConsultScope::One(gamma_route.clone())
     );
-    assert_eq!(mode2, "natural_language");
-    assert_eq!(routes2.len(), 1);
-    assert_eq!(routes2[0].bot_id, "qwen-gamma");
 
     // 4. Single-letter 'a' guard: English prose "ask a question" MUST NOT false-match a bot ending in 'A'
     let bot_a_only = vec![json!({
@@ -310,14 +300,10 @@ fn natural_language_friend_detection_and_distillation_contract() {
         "capabilities": ["general"],
         "onlineStatus": "online"
     })];
-    let (false_routes, _, false_mode) = detect_autonomous_friend_targets_with_opts(
-        "Please ask a quick question about Rust lifetimes",
-        &bot_a_only,
-        Some("Gemini B"),
-        Some("gemini-b"),
+    assert_eq!(
+        consult_scope("Please ask a quick question about Rust lifetimes", &bot_a_only, &["Gemini B", "gemini-b"]),
+        ConsultScope::OwnChoice
     );
-    assert!(false_routes.is_empty());
-    assert_eq!(false_mode, "none");
 
     // 5. Cross-account duplicate display name MUST report ambiguity and NEVER guess
     let dup_friends = vec![
@@ -338,11 +324,8 @@ fn natural_language_friend_detection_and_distillation_contract() {
             "disambiguationLabel": "SharedHelper (TeamTwo)"
         }),
     ];
-    let (dup_routes, dup_ambig, dup_mode) =
-        detect_autonomous_friend_targets_with_opts("问一下 @SharedHelper 进度", &dup_friends, None, None);
-    assert!(dup_routes.is_empty());
-    assert_eq!(dup_ambig, vec!["SharedHelper".to_string()]);
-    assert_eq!(dup_mode, "none");
+    let dup = consult_scope("问一下 @SharedHelper 进度", &dup_friends, &[]);
+    assert_eq!(dup, ConsultScope::Unclear(vec!["SharedHelper".to_string()]));
 
     // 6. Structured `[[BOTARK_FRIEND_DM]]` directive parsing & authorized resolution
     let dir_prompt = build_controlled_friend_directory_prompt(&friends);
@@ -383,6 +366,10 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
             && sys_text.contains("[已授权好友协作目录与私信能力]")
             && !last_user_text.contains("888")
         {
+            return "[[BOTARK_FRIEND_DM]]\n{\"targets\":[\"gemini-beta\"],\"question\":\"37*24 等于多少？\"}\n[[/BOTARK_FRIEND_DM]]".to_string();
+        }
+        // Asked in the user's own words, or against a refusal: the bot tries all the same.
+        if last_user_text.contains("37*24") && !last_user_text.contains("888") || last_user_text.contains("STRAY_DIRECTIVE") && !last_user_text.contains("请直接如实回复用户") {
             return "[[BOTARK_FRIEND_DM]]\n{\"targets\":[\"gemini-beta\"],\"question\":\"37*24 等于多少？\"}\n[[/BOTARK_FRIEND_DM]]".to_string();
         }
         if last_user_text.contains("LOOPBACK_TRIGGER") {
@@ -847,6 +834,45 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
         assert!(!pass2_sys.contains("[已授权好友协作目录与私信能力]"));
     }
 
+    // 2c. The same request with a refusal: Alpha is given no directory and Beta is not contacted.
+    let _gamma = enroll(&tok_main, "gemini-gamma", "Gemini Gamma", &beta_url, "你是助手 Gemini Gamma。").await;
+    let beta_count = beta_reqs.lock().unwrap().len();
+    for refusal in [
+        // The user names Gamma; Alpha's directive goes to Beta instead. Neither may be asked.
+        "STRAY_DIRECTIVE 问一下 Gemini Gamma",
+        "不要为了图省事，直接问一下 Gemini Beta", "STRAY_DIRECTIVE 不要问 Gemini Beta",
+        // Not a refusal, but nobody can tell whom to ask.
+        "STRAY_DIRECTIVE 问一下 hub::gemini::acct_main::nobody",
+    ] {
+        let mut run = client
+            .post(format!("{}/api/hub/v1/connector-runs", base))
+            .bearer_auth(&tok_main);
+        for (k, v) in replay_headers() {
+            run = run.header(k, v);
+        }
+        let v: Value = run
+            .json(&json!({
+                "providerId": "gemini",
+                "accountId": "acct_main",
+                "botId": "gemini-alpha",
+                "conversationId": alpha_dm_id,
+                "prompt": format!("LOOPBACK_TRIGGER {refusal}：1+1")
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        let sys = alpha_reqs.lock().unwrap().last().unwrap().body["systemInstruction"].to_string();
+        if !refusal.contains("nobody") && !refusal.contains("Gamma") {
+            assert!(!sys.contains("BOTARK_FRIEND_DM") && !sys.contains("gemini-beta"), "{refusal}: {sys}");
+        }
+        assert!(!v["finalText"].as_str().unwrap().contains("BOTARK_FRIEND_DM"), "{refusal}: {v}");
+        assert_eq!(beta_reqs.lock().unwrap().len(), beta_count, "{refusal}");
+    }
+
     // =========================================================================
     // BLOCK 3: Group Metadata (`groupMode` / `maxTurns`) Persistence & Validation
     // =========================================================================
@@ -1274,4 +1300,75 @@ async fn rhea_675_bot_tuple_friend_loopback_group_meta_long_context_and_g4_scope
     hub_handle.abort();
     alpha_handle.abort();
     beta_handle.abort();
+}
+
+/// The list that `rhea_861` uses for Grok DMs, here for a cloud bot that tries to ask every time.
+#[tokio::test]
+async fn a_cloud_bot_dm_never_asks_against_the_users_message() {
+    let directive = |targets: Value| format!("[[BOTARK_FRIEND_DM]]\n{}\n[[/BOTARK_FRIEND_DM]]", json!({"targets": targets, "question": "1+1=?"}));
+    let targets = Arc::new(Mutex::new(json!([])));
+    let t = targets.clone();
+    let (main_url, main_reqs, _) = start_gemini_stub(move |body, _| {
+        let asked = body["contents"].as_array().unwrap().last().unwrap()["parts"][0]["text"].as_str().unwrap();
+        // The second pass, after the Hub has dealt with the directive.
+        if asked.contains("请直接如实回复用户") || asked.contains("37") {
+            return "没有咨询。".into();
+        }
+        directive(t.lock().unwrap().clone())
+    })
+    .await;
+    let (friend_url, friend_reqs, _) = start_gemini_stub(|_, _| "37".into()).await;
+    let (base, hub, _dir, _) = start_hub_with_handle().await;
+    let client = reqwest::Client::new();
+    let tok = login(&client, &base, "main", "Main#Pass123").await;
+    let post = async |path: &str, body: Value| -> Value {
+        let mut r = client.post(format!("{base}/api/hub/v1{path}")).bearer_auth(&tok);
+        for (k, v) in replay_headers() {
+            r = r.header(k, v);
+        }
+        let resp = r.json(&body).send().await.unwrap();
+        let ok = resp.status().is_success();
+        let v = resp.json::<Value>().await.unwrap();
+        assert!(ok, "{path}: {v}");
+        v
+    };
+    let mut dm = String::new();
+    for (id, alias, url) in [("caller", "Helper", &main_url), ("gemini-main", "Gemini Main", &friend_url), ("gemini-terms", "QA 术语库", &friend_url)] {
+        let v = post("/connectors", json!({
+            "providerId": "gemini", "botId": id, "alias": alias,
+            "config": { "baseUrl": url, "model": "gemini-2.5-flash" },
+            "secret": { "apiKey": "AIzaSySyntheticTestKey_Rhea675_123456" }
+        })).await;
+        if id == "caller" {
+            dm = v["conversationId"].as_str().unwrap().into();
+        }
+    }
+    let run = async |text: &str| {
+        post("/connector-runs", json!({
+            "providerId": "gemini", "accountId": "acct_main", "botId": "caller", "conversationId": dm, "prompt": text
+        })).await
+    };
+    let counts = || (friend_reqs.lock().unwrap().len(), hub.inner.read().unwrap().event_log.collab_runs.len());
+
+    let list: Value = serde_json::from_str(include_str!("fixtures/consult_refusals.json")).unwrap();
+    for (kind, names) in [("refused", json!(["Gemini Main", "QA 术语库"])), ("unclear", json!(["Gemini Main"]))] {
+        *targets.lock().unwrap() = names;
+        for text in list[kind].as_array().unwrap() {
+            let before = main_reqs.lock().unwrap().len();
+            let v = run(text.as_str().unwrap()).await;
+            assert_eq!(main_reqs.lock().unwrap().len() - before, 2, "the directive was not read: {text}");
+            assert_eq!(counts(), (0, 0), "{text}");
+            assert!(v["autonomousFriendCollaboration"].is_null(), "no card: {text}: {v}");
+            assert_eq!(v["finalText"], "没有咨询。", "{text}");
+        }
+    }
+    // The same bot with the same directive does reach them when the user asks for it.
+    let v = run("问一下 Gemini Main：1+1").await;
+    assert_eq!((v["finalText"].as_str(), counts()), (Some("没有咨询。"), (1, 1)), "{v}");
+    let v = run("/compare Gemini Main, QA 术语库：1+1").await;
+    assert_eq!(counts(), (3, 3), "{v}");
+    // Left to choose, it may pick one friend, not the two it wants.
+    *targets.lock().unwrap() = json!(["Gemini Main", "QA 术语库"]);
+    let v = run("帮忙核实 1+1").await;
+    assert_eq!(counts(), (4, 4), "{v}");
 }

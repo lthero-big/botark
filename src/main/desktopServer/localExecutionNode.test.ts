@@ -267,7 +267,7 @@ it('executes distinct bots concurrently and supports instant wakeNow() without 2
   const runBot: IsolatedExecutor = async (job, _signal, report) => {
     inFlight += 1
     maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlight)
-    await report({ phase: 'streaming', progressPreview: `working ${job.leaseId}`, progressPhase: 'streaming' })
+    await report({ phase: 'streaming', progressPreview: `${job.leaseId}${'a'.repeat(192)}😀 cut`, progressPhase: 'streaming' })
     await new Promise((r) => setTimeout(r, 100))
     inFlight -= 1
     return { outcome: 'completed', replyText: `done ${job.leaseId}`, providerSessionId: `s_${job.leaseId}` }
@@ -283,6 +283,8 @@ it('executes distinct bots concurrently and supports instant wakeNow() without 2
 
   expect(claimCall).toBe(3) // immediately refill after receiving leases
   expect(maxObservedConcurrency).toBe(2)
+  expect(post).toHaveBeenCalledWith(dmParams, 'heartbeat',
+    expect.objectContaining({ progressPreview: `njl_101${'a'.repeat(192)}😀` }), 'njl_101')
   expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_101' }), 'njl_101')
   expect(post).toHaveBeenCalledWith(dmParams, 'complete', expect.objectContaining({ replyText: 'done njl_102' }), 'njl_102')
 })

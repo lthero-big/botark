@@ -2134,7 +2134,7 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
                     .and_then(|a| a.last())
                     .and_then(|m| m["content"].as_str())
                     .unwrap_or("");
-                let reply = if user_msg.contains("TRIGGER_LOOPBACK_TOPIC")
+                let reply = if (user_msg.contains("TRIGGER_LOOPBACK_TOPIC") || user_msg.contains("问一下 @Beta1"))
                     && !user_msg.contains("You autonomously consulted")
                 {
                     "[[BOTARK_FRIEND_DM]]{\"targets\":[\"Beta1\"],\"question\":\"请评审 loopback 主题方案\"}[[/BOTARK_FRIEND_DM]]"
@@ -2417,7 +2417,7 @@ async fn rhea_685_review_round1_fixes_fanout_dedup_persist_restart_and_connector
     assert_eq!(st_clean_ok, 201);
 
     // ----- (3) `POST /api/hub/v1/connector-runs` forwards topicKey/topicLabel on BOTH paths -----
-    // Path 3a: pre-trigger (@Beta1 mention) with default topic vs explicit topicKey/topicLabel
+    // Path 3a: a mentioned friend (@Beta1) with default topic vs explicit topicKey/topicLabel
     let (st_cr_def, cr_def) = post_json(
         &client,
         &format!("{}/api/hub/v1/connector-runs", base),

@@ -11,6 +11,7 @@ import { t } from '@/lib/i18n'
 import { stripFinalPrefix } from '@/rooms/model'
 import { useRooms } from '@/rooms/roomStore'
 import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
+import { openLocalBot } from '@/services/openLocalBot'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { useAccountIdentityStore } from '@/store/accountIdentityStore'
@@ -297,7 +298,7 @@ function routeNotificationClick(payload: DesktopNotificationClick): void {
     return
   }
   if (payload.botId && store.bots.some((bot) => bot.id === payload.botId)) {
-    store.selectBot(payload.botId)
+    void openLocalBot(payload.botId)
   }
 }
 

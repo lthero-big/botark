@@ -43,6 +43,7 @@ import type {
   ConversationKind,
   ConversationMessagesPagination,
   HubAccountCollaborationPolicy,
+  BotCapabilityTag,
   HubBotDirectoryItem,
   HubExecutionNodeStatus,
   HubHandshakeInfo,
@@ -4173,6 +4174,7 @@ export interface LocalBotPatch {
   avatar?: { kind: string; value: string; color?: string } | null
   role?: string | null
   groupId?: string | null
+  capabilities?: readonly BotCapabilityTag[]
   expectedConfigVersion?: number
   connectorState?: HubBotDirectoryItem['connectorState']
   visibilityScope?: HubBotDirectoryItem['visibilityScope']

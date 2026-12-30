@@ -29,7 +29,9 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 const HUB: &str = "hub-rhea861";
 const ACCT: &str = "acct_r861_owner";
 const NODE: &str = "node-r861-mac";
-const TAG: &str = "BOTARK_FRIEND_DM";
+const CONSULT: &str = "[[BOTARK_MODE:CONSULT]]";
+const REPLY: &str = "[[BOTARK_MODE:REPLY]]";
+const NOTHING: &str = "（本轮没有生成可展示的回复。）";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 type Ws = tokio_tungstenite::WebSocketStream<
@@ -431,7 +433,22 @@ impl Env {
         self.post(&self.mac, &format!("/nodes/{NODE}/collab-jobs/{id}/{op}"), body).await
     }
 
+    /// What Grok answers. Like the real one it begins with a mode line, here added to plain text.
     async fn complete(&self, lease: &Value, text: &str) -> (u16, Value) {
+        let text = if text.starts_with("[[BOTARK_MODE:") { text.to_string() } else { format!("{REPLY}\n{text}") };
+        self.complete_raw(lease, &text).await
+    }
+
+    /// A user message whose turn Grok answers by consulting `names`.
+    async fn ask(&self, text: &str, names: &[&str]) -> String {
+        let msg = self.say(text).await;
+        let l = self.lease().await;
+        let (st, v) = self.complete(&l, &directive(json!(names), text)).await;
+        assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{text}: {v}");
+        msg
+    }
+
+    async fn complete_raw(&self, lease: &Value, text: &str) -> (u16, Value) {
         self.update(lease, "complete", json!({
             "outcome": "completed", "replyText": text, "providerSessionId": "grok-session-1"
         })).await
@@ -460,6 +477,14 @@ impl Env {
 
     fn calls(&self) -> usize {
         self.gemini.requests.lock().unwrap().len()
+    }
+
+    /// Whether the owner lets other bots consult Gemini, which is the only friend at first.
+    fn allow_gemini(&self, allowed: bool) {
+        let mut inner = self.hub().inner.write().unwrap();
+        for b in inner.event_log.bots.iter_mut().filter(|b| b.provider_id == "gemini") {
+            b.accepts_delegation = allowed;
+        }
     }
 
     async fn ws(&self, token: &str) -> Ws {
@@ -510,7 +535,16 @@ async fn drain(ws: &mut Ws, ms: u64) -> Vec<Value> {
 }
 
 fn directive(targets: Value, question: &str) -> String {
-    format!("[[{TAG}]]\n{}\n[[/{TAG}]]", json!({"targets": targets, "question": question}))
+    format!("{CONSULT}\n{}", json!({"targets": targets, "question": question}))
+}
+
+/// Every key in `v`, at any depth.
+fn keys(v: &Value) -> Vec<String> {
+    match v {
+        Value::Object(o) => o.iter().flat_map(|(k, v)| [vec![k.clone()], keys(v)].concat()).collect(),
+        Value::Array(a) => a.iter().flat_map(keys).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn created_ids(frames: &[Value]) -> Vec<String> {
@@ -534,10 +568,13 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
     assert_eq!(env.calls(), 0);
 
-    // Turn 2 is not about bots, so the directory is not paid for again.
+    // Turn 2 is not about bots: only friends that can be consulted now, and what they are for.
     env.say("今天天气怎么样").await;
     let l2 = env.lease().await;
-    assert_eq!(l2["prompt"], "今天天气怎么样");
+    let p2 = l2["prompt"].as_str().unwrap();
+    assert!(p2.contains("- Gemini Main：") && p2.ends_with("[用户消息]\n今天天气怎么样"), "{p2}");
+    assert!(!p2.contains("DotMain") && !p2.contains("text"), "{p2}");
+    assert!(p2.chars().count() * 2 < p1.chars().count() * 3, "the short form must stay short: {p2}");
     env.complete(&l2, "晴天。").await;
 
     // Quoted messages also reach executors that only read `prompt`.
@@ -555,7 +592,7 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     drain(&mut ws_mac, 200).await;
     drain(&mut ws_web, 200).await;
     let d = directive(json!(["Gemini Main"]), "QUESTION_861 1+1=?");
-    for preview in [d.as_str(), "QUESTION_861 1+1=?\"}\n[["] {
+    for preview in [d.as_str(), "QUESTION_861 1+1=?\"}"] {
         let (st, v) = env.update(&l3, "heartbeat", json!({"phase":"streaming","progressPreview":preview})).await;
         assert_eq!(st, 200, "{v}");
         assert!(v["progressPreview"].is_null(), "{v}");
@@ -565,8 +602,8 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     let started = Instant::now();
     let (poll, done) = tokio::join!(env.claim(20_000), async {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let a = env.complete(&l3, &format!("我去问一下。\n{d}")).await;
-        let b = env.complete(&l3, &format!("我去问一下。\n{d}")).await;
+        let a = env.complete(&l3, &d).await;
+        let b = env.complete(&l3, &d).await;
         (a, b)
     });
     assert!(started.elapsed() < Duration::from_secs(10), "hop 2 did not wake the long poll");
@@ -584,9 +621,9 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     let p = hop2["prompt"].as_str().unwrap();
     assert!(p.contains(&env.gemini.marker) && !p.contains("已授权好友协作目录"), "{p}");
 
-    // Hop 2 tries to consult again: ignored and stripped.
-    let reply = format!("Gemini 的回答是 {}。\n{d}", env.gemini.marker);
-    let (st, v) = env.complete(&hop2, &reply).await;
+    // Hop 2 may only reply.
+    assert!(p.contains(REPLY) && !p.contains(CONSULT), "{p}");
+    let (st, v) = env.complete(&hop2, &format!("Gemini 的回答是 {}。", env.gemini.marker)).await;
     assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
     assert!(env.claim(500).await.is_empty());
     assert_eq!(env.calls(), 1);
@@ -607,24 +644,45 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     assert_eq!(created_ids(&fm), vec![last["messageId"].as_str().unwrap().to_string()]);
     assert_eq!(created_ids(&fm), created_ids(&fw));
     for text in [json!(fm).to_string(), json!(fw).to_string(), json!(on_web).to_string()] {
-        assert!(!text.contains(TAG), "{text}");
+        assert!(!text.contains("BOTARK_MODE") && !text.contains("QUESTION_861 1+1=?\\\""), "{text}");
+    }
+}
+
+/// The friend has been asked by then, so the notice that hides a broken summary must not deny it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
+async fn a_hidden_summary_does_not_deny_the_consultation() {
+    let env = Env::new().await;
+    for (n, summary) in ["RAW_861 汇总，没有首行。".to_string(), format!("\n{REPLY}\nRAW_861"), directive(json!(["Gemini Main"]), "RAW_861")].iter().enumerate() {
+        env.ask(&format!("问一下 Gemini Main：{n}+1"), &["Gemini Main"]).await;
+        let (st, v) = env.complete_raw(&env.lease().await, summary).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+        let last = env.bot_messages(&env.web).await.pop().unwrap();
+        assert_eq!(last["text"], "（本轮没有生成可展示的回复。）");
+        assert!(!last.to_string().contains("RAW_861"), "{last}");
+        let card = &last["metadata"]["autonomousFriendCollaboration"];
+        assert_eq!(card["attributionLabel"], "由 BotArk Hub 代为咨询 · 来源：Gemini Main");
+        assert_eq!(card["friendDmExchanges"][0]["status"], "completed", "{card}");
+        assert_eq!((env.calls(), env.runs().len()), (n + 1, n + 1));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
-async fn named_friend_is_consulted_once_across_concurrency_restart_and_retry() {
+async fn a_friend_is_consulted_once_across_concurrency_restart_and_retry() {
     let mut env = Env::new().await;
     env.gemini.delay_ms.store(400, Ordering::SeqCst);
     let msg = env.say("问一下 Gemini Main：1+1 等于几").await;
+    let l = env.lease().await;
+    let request = directive(json!(["Gemini Main"]), "1+1 等于几");
     let route = json!({"hubId":HUB,"providerId":"grok","accountId":ACCT,"botId":"grok-main"});
     let again = json!({"targetRoutes":[route],"sourceMessageId":msg,"enqueueLocalRelay":true});
     let path = format!("/conversations/{}/dispatch", env.conv);
     let (a, b, c, d) = tokio::join!(
-        env.claim(0), env.claim(0),
+        env.complete(&l, &request), env.complete(&l, &request),
         env.post(&env.web, &path, again.clone()), env.post(&env.mac, &path, again.clone())
     );
-    assert!(a.is_empty() && b.is_empty(), "a named friend must be consulted before Grok runs");
+    assert_eq!((a.0, b.0), (200, 200), "{a:?} {b:?}");
     assert_eq!((c.0, d.0), (200, 200), "{c:?} {d:?}");
     let hop2 = env.lease().await;
     assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker));
@@ -641,6 +699,7 @@ async fn named_friend_is_consulted_once_across_concurrency_restart_and_retry() {
     // An explicit retry reuses the finished consultation instead of asking Gemini again.
     let (st, v) = env.post(&env.web, &path, again).await;
     assert_eq!(st, 200, "{v}");
+    assert_eq!(env.complete(&env.lease().await, &request).await.0, 200);
     let retry = env.lease().await;
     assert!(retry["prompt"].as_str().unwrap().contains(&env.gemini.marker), "{retry}");
     assert_eq!(env.calls(), 1);
@@ -706,8 +765,7 @@ async fn cancel_revoke_and_offline_stop_the_turn_without_a_reply() {
     for case in ["cancel", "cancel_hop2", "revoke", "offline"] {
         let env = Env::new().await;
         env.gemini.delay_ms.store(if case == "cancel_hop2" { 0 } else { 1_500 }, Ordering::SeqCst);
-        env.say("问一下 Gemini Main：1+1 等于几").await;
-        assert!(env.claim(0).await.is_empty());
+        env.ask("问一下 Gemini Main：1+1 等于几", &["Gemini Main"]).await;
         env.wait_until("consultation start", |e| e.calls() == 1).await;
         let job = env.jobs()[0].0.clone();
         let cancel = format!("/conversations/{}/relay-jobs/{job}/cancel", env.conv);
@@ -750,7 +808,7 @@ async fn cancel_revoke_and_offline_stop_the_turn_without_a_reply() {
 async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
     let mut env = Env::new().await;
     env.gemini.fail.store(429, Ordering::SeqCst);
-    env.say("问一下 Gemini Main：1+1 等于几").await;
+    env.ask("问一下 Gemini Main：1+1 等于几", &["Gemini Main"]).await;
     let hop2 = env.lease().await;
     let p = hop2["prompt"].as_str().unwrap();
     assert!(p.contains("UPSTREAM_HTTP_429") && p.contains("\"reply\":null"), "{p}");
@@ -762,8 +820,7 @@ async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
     env.gemini.fail.store(0, Ordering::SeqCst);
     env.gemini.delay_ms.store(3_000, Ordering::SeqCst);
     let before = env.calls();
-    let msg = env.say("再问一下 Gemini Main：2+2 等于几").await;
-    assert!(env.claim(0).await.is_empty());
+    let msg = env.ask("再问一下 Gemini Main：2+2 等于几", &["Gemini Main"]).await;
     env.wait_until("consultation start", |e| e.calls() == before + 1).await;
     env.restart().await;
     let last = env.jobs().last().unwrap().clone();
@@ -780,6 +837,7 @@ async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
 
     // The friend may have received the question, so a retry reports that instead of asking again.
     assert_eq!(env.retry(&msg).await.0, 200);
+    assert_eq!(env.complete(&env.lease().await, &directive(json!(["Gemini Main"]), "2+2")).await.0, 200);
     let hop2 = env.lease().await;
     let p = hop2["prompt"].as_str().unwrap();
     assert!(p.contains("\"resultUnknown\":true") && p.contains("CONSULT_RESULT_UNKNOWN"), "{p}");
@@ -797,14 +855,25 @@ async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
 #[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn negated_request_and_malformed_directive_never_consult() {
     let env = Env::new().await;
-    env.say("不要问 Gemini Main，你自己回答").await;
-    let l = env.lease().await;
-    let (st, v) = env.complete(&l, &format!("我自己答：2。[[{TAG}]] {{\"targets\":[\"Gem")).await;
-    assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
-    let msgs = env.bot_messages(&env.web).await;
-    assert_eq!(msgs[0]["text"], "我自己答：2。");
-    assert_eq!(env.calls(), 0);
-    assert_eq!(env.jobs().len(), 1);
+    let v: Value = serde_json::from_str(include_str!("fixtures/reply_mode_vectors.json")).unwrap();
+    // Allowed to consult, but the request is not one standard JSON object.
+    for text in v["malformed"].as_array().unwrap() {
+        env.say("帮忙核实 1+1").await;
+        let l = env.lease().await;
+        let (st, v) = env.complete_raw(&l, &text.as_str().unwrap().replace("资料员", "Gemini Main")).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+        assert_eq!(v["replyMessage"]["text"], NOTHING, "{text}");
+    }
+    // An ordinary reply is only text, whatever is in it, and is kept as it is.
+    for case in v["reply"].as_array().unwrap() {
+        env.say("帮忙核实 1+1").await;
+        let l = env.lease().await;
+        let name = |k: &str| case[k].as_str().unwrap().replace("资料员", "Gemini Main");
+        let (st, v) = env.complete_raw(&l, &name("text")).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+        assert_eq!(v["replyMessage"]["text"], name("body"));
+    }
+    assert_eq!((env.calls(), env.runs().len()), (0, 0));
 }
 
 /// The part of `LocalExecutionNode` that drops repeated leases for five minutes.
@@ -828,20 +897,19 @@ async fn refused_saves_leave_no_trace() {
         s.group_relay_jobs.iter().any(|j| j.consultation.as_ref().is_some_and(|c| c.stage == "consulting"))
     };
 
-    // Claim with an ordinary lease and a named consultation in one transaction.
+    // Two leases in one transaction.
     env.say("你好").await;
     env.say("问一下 Gemini Main：1+1 等于几").await;
     drain(&mut ws, 200).await;
     let before = env.log();
-    env.refuse_saves(consulting);
+    env.refuse_saves(|_| true);
     assert_eq!(env.try_claim(0).await.0, 500);
     assert_eq!(env.log(), before);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(env.calls(), 0, "nothing may be consulted for an unsaved claim");
     assert!(drain(&mut ws, 200).await.is_empty());
     env.allow_saves();
     let plain = env.claim(0).await;
-    assert_eq!(plain.len(), 1, "the ordinary job must be claimable again");
+    assert_eq!(plain.len(), 2, "both jobs must be claimable again");
+    assert_eq!(env.complete(&plain[1], &directive(json!(["Gemini Main"]), "1+1=?")).await.0, 200);
     let hop2 = env.lease().await;
     assert_eq!(env.calls(), 1);
 
@@ -940,7 +1008,7 @@ async fn same_desktop_executes_a_manual_retry_of_the_directive_turn() {
     })).await;
     assert_eq!(st, 200, "{v}");
     let error = env.log()["groupRelayJobs"][1]["errorMessage"].clone();
-    assert_eq!(error, "stopped at");
+    assert_eq!(error, Value::Null, "nothing of the request is stored");
 
     assert_eq!(env.retry(&msg).await.0, 200);
     let again = env.lease().await;
@@ -969,7 +1037,7 @@ async fn each_target_is_really_called_once_across_partial_failures() {
     broken.fail.store(500, Ordering::SeqCst); // May have been processed.
     let calls = |s: &Stub| s.requests.lock().unwrap().len();
 
-    let msg = env.say("帮忙核实 1+1").await;
+    let msg = env.say("/compare Gemini Main, Gemini Busy, Gemini Broken：1+1").await;
     let mut names = vec!["Gemini Main", "Gemini Busy", "Gemini Broken"];
     for attempt in 0..3 {
         if attempt > 0 {
@@ -980,7 +1048,8 @@ async fn each_target_is_really_called_once_across_partial_failures() {
             broken.fail.store(0, Ordering::SeqCst);
         }
         let l = env.lease().await;
-        assert_eq!(env.complete(&l, &directive(json!(names), &format!("1+1=? #{attempt}"))).await.0, 200);
+        // Whichever of them Grok lists, all are asked.
+        assert_eq!(env.complete(&l, &directive(json!(names[..=attempt]), &format!("1+1=? #{attempt}"))).await.0, 200);
         let hop2 = env.lease().await;
         let p = hop2["prompt"].as_str().unwrap();
         assert!(p.contains(&env.gemini.marker), "{p}");
@@ -1006,7 +1075,7 @@ async fn stopping_a_turn_closes_its_background_work() {
     env.add_friends().await;
     env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
     for name in ["Gemini Main", "Alfa", "Bravo", "Carol"] {
-        env.say(&format!("问一下 {name}：1+1 等于几")).await;
+        env.ask(&format!("问一下 {name}：1+1 等于几"), &[name]).await;
     }
     env.say("帮忙核实一件事").await;
     let hop1 = env.claim(0).await.remove(0);
@@ -1025,8 +1094,7 @@ async fn stopping_a_turn_closes_its_background_work() {
     // Cancelled mid-call and retried at once: the friend already has the question.
     let env = Env::new().await;
     env.gemini.delay_ms.store(1_500, Ordering::SeqCst);
-    let msg = env.say("问一下 Gemini Main：1+1 等于几").await;
-    assert!(env.claim(0).await.is_empty());
+    let msg = env.ask("问一下 Gemini Main：1+1 等于几", &["Gemini Main"]).await;
     env.wait_until("call", |e| e.calls() == 1).await;
     let first = env.jobs()[0].0.clone();
     assert_eq!(env.cancel(&first).await.0, 200);
@@ -1035,6 +1103,7 @@ async fn stopping_a_turn_closes_its_background_work() {
     assert_eq!(run.correlation_id, format!("corr_{first}"));
     assert!(env.log()["collabRunInternals"][&run.run_id]["cancelRequested"].as_bool().unwrap());
     assert_eq!(env.retry(&msg).await.0, 200);
+    assert_eq!(env.complete(&env.lease().await, &directive(json!(["Gemini Main"]), "1+1")).await.0, 200);
     let hop2 = env.lease().await;
     assert!(hop2["prompt"].as_str().unwrap().contains("\"resultUnknown\":true"), "{hop2}");
     assert_eq!(env.calls(), 1);
@@ -1077,7 +1146,7 @@ async fn stopping_a_turn_closes_its_background_work() {
         "text": "问一下 Gemini Main：1+1 等于几"
     })).await;
     assert_eq!(st, 201, "{v}");
-    assert!(env.claim(0).await.is_empty());
+    assert_eq!(env.complete(&env.lease().await, &directive(json!(["Gemini Main"]), "1+1")).await.0, 200);
     env.wait_until("call", |e| e.calls() == 1).await;
     let device = env.runs_device();
     let tries = Arc::new(AtomicU64::new(0));
@@ -1105,52 +1174,82 @@ async fn control_text_never_reaches_a_chat_or_a_frame() {
     let mut ws = env.ws(&env.web).await;
     let secret = "QUESTION_861";
 
-    // An ordinary chat keeps its streaming preview until a directory enters the conversation.
-    env.say("今天天气怎么样").await;
-    let l = env.lease().await;
-    assert_eq!(l["prompt"], "今天天气怎么样");
-    let (_, v) = env.update(&l, "heartbeat", json!({"phase":"streaming","progressPreview":"晴天"})).await;
-    assert_eq!(v["progressPreview"], "晴天");
-    tokio::time::sleep(Duration::from_millis(510)).await;
-    let stray = json!({"phase":"streaming","progressPreview":format!("晴天 [[{TAG}")});
-    assert!(env.update(&l, "heartbeat", stray).await.1["progressPreview"].is_null());
-    env.complete(&l, "晴天。").await;
-    drain(&mut ws, 200).await;
-    let bodies = [
-        format!("前文\n[[{TAG}]]{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}\",,}}[[/{TAG}]]"),
-        format!("前文\n[[{TAG}"),
-        format!("前文\n[[BOTARK_FRI"),
-        format!("前文\n```json\n{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}"),
-        format!("前文\n{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}\"}}"),
-    ];
-    for body in &bodies {
-        env.say("帮忙核实").await;
+    // With or without friends, only a desktop that has read the first line gets its preview shown.
+    for friends in [false, true] {
+        env.allow_gemini(friends);
+        env.say("今天天气怎么样").await;
         let l = env.lease().await;
-        for cut in [body.len() / 2, body.len() - 1, body.len()] {
-            let cut = (cut..=body.len()).find(|i| body.is_char_boundary(*i)).unwrap();
-            let part = &body[..cut];
-            let (st, v) = env.update(&l, "heartbeat", json!({
-                "phase": "streaming", "progressPreview": part, "progressPhase": "streaming"
+        let p = l["prompt"].as_str().unwrap();
+        assert_eq!((p.contains(REPLY), p.contains(CONSULT)), (true, friends), "{p}");
+        for (guard, shown) in [(json!("mode-v1"), true), (Value::Null, false), (json!("directive-v1"), false)] {
+            let (_, v) = env.update(&l, "heartbeat", json!({
+                "phase": "streaming", "progressPreview": "今天多云", "previewGuard": guard
             })).await;
-            assert_eq!(st, 200, "{v}");
-            assert!(v["progressPreview"].is_null() && v["progressPhase"] == "streaming", "{v}");
-            let (_, v) = env.update(&l, "heartbeat", json!({"phase": "streaming", "progressPhase": part})).await;
-            assert!(v["progressPhase"].is_null(), "{v}");
+            assert_eq!(v["progressPreview"] == "今天多云", shown, "{guard}: {v}");
             tokio::time::sleep(Duration::from_millis(510)).await;
         }
-        let (st, v) = env.complete(&l, body).await;
-        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
-        assert_eq!(v["replyMessage"]["text"], "前文", "{body}");
+        env.complete(&l, "多云。").await;
     }
+    drain(&mut ws, 200).await;
+    let request = format!("{{\"targets\":[\"Gemini Main\"],\"question\":\"{secret}\"}}");
+    for body in [
+        format!("{CONSULT}\n{request},"),
+        format!("{CONSULT}\n{{note:1,/*中文*/x:\"{secret}\"}}"),
+        format!("{CONSULT}{request}"),
+        format!("我去问一下。\n{CONSULT}\n{request}"),
+        format!("[[BOTARK_MODE:OTHER]]\n{request}"),
+        // From a session that still knows the earlier protocol.
+        format!("前文\n[[BOTARK_FRIEND_DM]]{request}[[/BOTARK_FRIEND_DM]]"),
+        format!("前文\n[[BOTARK_FRIEND_DM]]{{\"targ"),
+        request.clone(),
+        // Without a mode line nothing is shown, whatever the text looks like.
+        format!("{{\"targ\\u0065ts\":[\"Gemini Main\"],\"question\":\"{secret}\"}}"),
+        format!("{{\"targets\":[\"Gemini Main\"],\"instruction\":\"{secret}\"}}"),
+        format!("{{\"bots\":[\"Gemini Main\"],\"ask\":\"{secret}\"}}"),
+        format!("我准备问 Gemini Main：{secret}"),
+        // An array has the right values by position but is no request.
+        format!("{CONSULT}\n[[\"Gemini Main\"],\"{secret}\",null]"),
+        // The first line counts as it was written.
+        format!(" {CONSULT}\n{request}"),
+        format!("\n{CONSULT}\n{request}"),
+        format!("\r\n{CONSULT}\n{request}"),
+        format!("\t{CONSULT}\n{request}"),
+        format!(" \n\n\n{CONSULT}\n{request}"),
+        format!("\u{FEFF}{CONSULT}\n{request}"),
+        format!("\n{REPLY}\n{secret}"),
+    ] {
+        env.say("帮忙核实").await;
+        let l = env.lease().await;
+        let (st, v) = env.update(&l, "heartbeat", json!({
+            "phase": "streaming", "progressPreview": body, "progressPhase": "streaming"
+        })).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(v["progressPreview"].is_null() && v["progressPhase"] == "streaming", "{v}");
+        tokio::time::sleep(Duration::from_millis(510)).await;
+        let (_, v) = env.update(&l, "heartbeat", json!({"phase": "streaming", "progressPhase": body})).await;
+        assert!(v["progressPhase"].is_null(), "{v}");
+        let (st, v) = env.complete_raw(&l, &body).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
+        assert_eq!(v["replyMessage"]["text"], NOTHING, "{body}");
+        // The same text as an error message is not kept either.
+        env.say("帮忙核实").await;
+        let l = env.lease().await;
+        let (st, v) = env.update(&l, "complete", json!({"outcome": "failed", "errorMessage": body})).await;
+        assert_eq!((st, v["errorCode"].as_str()), (200, Some("NODE_EXECUTION_FAILED")), "{v}");
+        assert!(env.log()["groupRelayJobs"].as_array().unwrap().last().unwrap()["errorMessage"].is_null(), "{body}");
+    }
+    env.say("你好").await;
+    env.update(&env.lease().await, "complete", json!({"outcome": "failed", "errorMessage": "PROVIDER_TURN_FAILED"})).await;
+    assert_eq!(env.log()["groupRelayJobs"].as_array().unwrap().last().unwrap()["errorMessage"], "PROVIDER_TURN_FAILED");
     let frames = json!(drain(&mut ws, 300).await).to_string();
     let messages = json!(env.bot_messages(&env.web).await).to_string();
     assert!(frames.contains("\"progressPhase\":\"streaming\""), "phases are still reported");
     for text in [frames, messages] {
-        for leak in ["BOTARK_F", "[[", "targets", secret, "progressPreview"] {
+        for leak in ["BOTARK_", "[[", "targets", secret, "progressPreview"] {
             assert!(!text.contains(leak), "{leak}: {text}");
         }
     }
-    assert_eq!(env.calls(), 0);
+    assert_eq!((env.calls(), env.runs().len()), (0, 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1242,7 +1341,7 @@ async fn attachments_and_foreign_identities_are_refused() {
     assert!(st == 403 || st == 404, "{st} {v}");
     assert_eq!(env.log(), before);
 
-    let reply = format!("[[{TAG}]]{}[[/{TAG}]]", json!({
+    let reply = format!("{CONSULT}\n{}", json!({
         "targets": ["Gemini Main"], "question": "看附件", "attachmentIds": ["att_000000000001"]
     }));
     assert_eq!(env.complete(&l, &reply).await.0, 200);
@@ -1264,15 +1363,19 @@ async fn a_backlog_is_consulted_in_bounded_steps() {
     }
     let mut hop2 = Vec::new();
     for _ in 0..200 {
-        hop2.extend(env.claim(1_000).await);
-        let active = env.hub().inner.read().unwrap().event_log.group_relay_jobs.iter()
-            .filter(|j| j.state == GroupRelayJobState::Running).count();
-        assert!(active <= 4, "{active}");
+        for l in env.claim(1_000).await {
+            if l["prompt"].as_str().unwrap().contains(&env.gemini.marker) {
+                hop2.push(l);
+            } else {
+                assert_eq!(env.complete(&l, &directive(json!(["Gemini Main"]), "1+1=?")).await.0, 200);
+            }
+        }
         if hop2.len() == 20 {
             break;
         }
     }
     assert_eq!((hop2.len(), env.calls()), (20, 20), "{:?}", env.jobs());
+    assert!(env.gemini.load.1.load(Ordering::SeqCst) <= 4);
     assert!(hop2.iter().all(|l| l["prompt"].as_str().unwrap().contains(&env.gemini.marker)));
 }
 
@@ -1448,6 +1551,7 @@ async fn a_run_that_was_not_saved_was_not_sent() {
             }
             let env = Env::new().await;
             let msg = env.say("问一下 Gemini Main：1+1 等于几").await;
+            let hop1 = env.lease().await;
             // A full audit log: adding an entry drops the oldest one.
             const FULL: usize = 4096;
             {
@@ -1465,7 +1569,8 @@ async fn a_run_that_was_not_saved_was_not_sent() {
                 hit
             });
             env.refuse.texts.store(texts, Ordering::SeqCst);
-            assert!(env.claim(0).await.is_empty());
+            let d = directive(json!(["Gemini Main"]), "1+1=?");
+            assert_eq!(env.complete(&hop1, &d).await.0, 200);
             env.wait_until("hand-off", |e| e.jobs().len() == 2).await;
             assert!(texts || hits.load(Ordering::SeqCst) > 0, "{name}");
             env.allow_saves();
@@ -1484,6 +1589,7 @@ async fn a_run_that_was_not_saved_was_not_sent() {
             assert_eq!(env.update(&hop2, "complete", json!({"outcome":"failed","errorMessage":"x"})).await.0, 200);
 
             assert_eq!(env.retry(&msg).await.0, 200);
+            assert_eq!(env.complete(&env.lease().await, &d).await.0, 200);
             let hop2 = env.lease().await;
             assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker), "{name}: {hop2}");
             assert_eq!(env.calls(), 1, "{name}");
@@ -1583,13 +1689,15 @@ async fn an_abandoned_poll_does_not_take_the_job_from_a_newer_one() {
 }
 
 /// The two kinds of work a claim can lease: the user's own turn, or a run for a consulted bot.
-async fn queue_work(env: &Env, run: bool, claim: impl AsyncFn()) {
+async fn queue_work(env: &Env, run: bool, claim: impl AsyncFn() -> Vec<Value>) {
     if !run {
         env.say("你好").await;
         return;
     }
     env.say("问一下 SideBot：1+1 等于几").await;
-    claim().await; // Starts the consultation, which then waits for a lease.
+    // Grok asks for the consultation, which then waits for a lease of its own.
+    let hop1 = claim().await;
+    assert_eq!(env.complete(&hop1[0], &directive(json!(["SideBot"]), "1+1=?")).await.0, 200);
     env.wait_until("the run", |e| {
         e.runs().last().is_some_and(|r| r.state == FriendCollabRunState::CompilingContext)
     }).await;
@@ -1641,7 +1749,7 @@ async fn a_newer_claim_wins_even_if_the_older_one_already_woke_up() {
         };
         let (old, new) = (env.hub().relay_claim_ticket(), env.hub().relay_claim_ticket());
         assert!(step(old, false).is_empty() && step(new, false).is_empty());
-        queue_work(&env, run, async || assert!(step(new, true).is_empty())).await;
+        queue_work(&env, run, async || step(new, true)).await;
 
         assert!(step(old, true).is_empty(), "run={run}: woken before, claims after");
         assert!(step(old, false).is_empty(), "run={run}: delayed between arrival and first look");
@@ -1665,7 +1773,7 @@ async fn a_claim_is_locked_from_its_check_to_its_last_save() {
         let body = json!({"waitMs": 0, "maxJobs": 4, "exposedBotKeys": keys, "directDmBotKeys": keys});
         let path = format!("/nodes/{NODE}/collab-jobs/claim");
         let claim = || env.post(&env.mac, &path, body.clone());
-        queue_work(&env, run, async || drop(claim().await)).await;
+        queue_work(&env, run, async || claim().await.1["leases"].as_array().unwrap().clone()).await;
         let node = env.hub().inner.read().unwrap().event_log.execution_nodes[0].clone();
 
         let saving = Arc::new(tokio::sync::Notify::new());
@@ -1726,8 +1834,9 @@ async fn a_failed_save_keeps_the_leases_saved_before_it() {
         })).await;
         (st, v["leases"].as_array().cloned().unwrap_or_default())
     };
-    env.say("问一下 SideBot 和 NextBot：1+1 等于几").await;
-    assert_eq!(claim().await, (200, vec![]));
+    env.say("/compare SideBot, NextBot：1+1 等于几").await;
+    let hop1 = claim().await.1;
+    assert_eq!(env.complete(&hop1[0], &directive(json!(["SideBot", "NextBot"]), "1+1=?")).await.0, 200);
     env.wait_until("two runs", |e| {
         e.runs().iter().filter(|r| r.state == FriendCollabRunState::CompilingContext).count() == 2
     }).await;
@@ -1764,7 +1873,8 @@ async fn a_run_lease_that_was_not_saved_stays_claimable() {
     let ready = |e: &Env| e.runs().last().is_some_and(|r| r.state == FriendCollabRunState::CompilingContext);
 
     env.say("问一下 SideBot：1+1 等于几").await;
-    assert_eq!(claim(4).await.1["leases"], json!([]));
+    let hop1 = claim(4).await.1["leases"][0].clone();
+    assert_eq!(env.complete(&hop1, &directive(json!(["SideBot"]), "1+1=?")).await.0, 200);
     env.wait_until("the run", ready).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let before = env.log();
@@ -1804,126 +1914,312 @@ async fn a_run_lease_that_was_not_saved_stays_claimable() {
     env.assert_log_is_durable();
 }
 
-/// What a session was told outlives the job fields that said so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn preview_and_directive_follow_one_rule_after_an_older_release_saved_the_log() {
-    let d = directive(json!(["Gemini Main"]), "QUESTION_861 1+1=?");
-    let long = format!("{}{{\"targets\":[\"Gemini Main\"],\"question\":\"QUESTION_861 {}", "前".repeat(300), "x".repeat(150));
-    // `history` is what is left of the first turn: its events, or nothing but the session.
-    for history in [true, false] {
-        let mut env = Env::new().await;
-        env.say("有哪些好友 Bot").await;
-        let l = env.lease().await;
-        assert!(l["prompt"].as_str().unwrap().contains("Gemini Main"));
-        assert_eq!(env.complete(&l, "有 Gemini Main。").await.0, 200);
-        env.restart_after(|e| {
-            let files = EncryptedFileStorageBackend::new(&e.dir, &e.master, HUB).unwrap();
-            let mut log = files.load_event_log().unwrap().unwrap();
-            for j in &mut log.group_relay_jobs {
-                (j.consultation, j.continuation_of_job_id) = (None, None);
-            }
-            if !history {
-                log.events.retain(|e| e.event_type != "group_relay.job_updated");
-            }
-            files.save_event_log(&log).unwrap();
-        }).await;
-        let mut ws = env.ws(&env.web).await;
-        env.say("今天天气怎么样").await;
-        let l = env.lease().await;
-        assert_eq!((l["prompt"].as_str(), l["providerSessionId"].as_str()), (Some("今天天气怎么样"), Some("grok-session-1")));
-        // The desktop sends the last 200 characters, which may hold no marker at all.
-        for text in [&d, &long] {
-            let tail: String = text.chars().skip(text.chars().count().saturating_sub(200)).collect();
-            let (st, v) = env.update(&l, "heartbeat", json!({
-                "phase": "streaming", "progressPreview": tail, "progressPhase": "streaming"
-            })).await;
-            assert_eq!(st, 200, "{v}");
-            assert!(v["progressPreview"].is_null() && v["progressPhase"] == "streaming", "{v}");
-            tokio::time::sleep(Duration::from_millis(510)).await;
+    let mut env = Env::new().await;
+    env.say("有哪些好友 Bot").await;
+    assert_eq!(env.complete(&env.lease().await, "有 Gemini Main。").await.0, 200);
+    env.restart_after(|e| {
+        let files = EncryptedFileStorageBackend::new(&e.dir, &e.master, HUB).unwrap();
+        let mut log = files.load_event_log().unwrap().unwrap();
+        for j in &mut log.group_relay_jobs {
+            (j.consultation, j.continuation_of_job_id) = (None, None);
         }
-        let (st, v) = env.complete(&l, &d).await;
-        assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
-        let hop2 = env.lease().await;
-        assert_eq!(env.complete(&hop2, "是 2。").await.0, 200);
-        assert_eq!(env.calls(), 1);
-        let frames = json!(drain(&mut ws, 300).await).to_string();
-        assert!(frames.contains("\"progressPhase\":\"streaming\""), "{frames}");
-        for leak in ["BOTARK_F", "[[", "QUESTION_861", "\\\"question", "progressPreview", "xxx"] {
-            assert!(!frames.contains(leak), "{leak}: {frames}");
-        }
-    }
-
-    // Without a directory: rounds 1 and 2 of one session show their preview, and since they do,
-    // the reply is never obeyed, even if another turn brings a directory in the meantime.
-    let env = Env::new().await;
-    for round in 0..2 {
-        env.say("今天天气怎么样").await;
-        let l = env.lease().await;
-        assert_eq!(l["providerSessionId"].is_null(), round == 0);
-        if round == 1 {
-            env.say("有哪些好友 Bot").await;
-            assert!(env.lease().await["prompt"].as_str().unwrap().contains("Gemini Main"));
-        }
-        let (_, v) = env.update(&l, "heartbeat", json!({"phase":"streaming","progressPreview":"晴天"})).await;
-        assert_eq!(v["progressPreview"], "晴天", "round {round}");
-        let (st, v) = env.complete(&l, &format!("晴天。{d}")).await;
-        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{v}");
-        assert_eq!(v["replyMessage"]["text"], "晴天。");
-    }
-    assert_eq!((env.calls(), env.runs().len()), (0, 0));
-
-    // A session that no recorded turn explains: what it was told is unknown, so assume the worst.
-    let env = Env::new().await;
+        files.save_event_log(&log).unwrap();
+    }).await;
+    // The reply itself says what it is, so nothing depends on what the log still remembers.
     env.say("今天天气怎么样").await;
-    assert_eq!(env.complete(&env.lease().await, "晴天。").await.0, 200);
-    for c in env.hub().inner.write().unwrap().event_log.bot_cursors.values_mut() {
-        c.provider_session_id = Some("session-of-unknown-origin".into());
-    }
-    env.say("明天呢").await;
     let l = env.lease().await;
+    assert_eq!(l["providerSessionId"], "grok-session-1");
     let (_, v) = env.update(&l, "heartbeat", json!({"phase":"streaming","progressPreview":"多云"})).await;
     assert!(v["progressPreview"].is_null(), "{v}");
+    let (st, v) = env.complete(&l, &directive(json!(["Gemini Main"]), "1+1=?")).await;
+    assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
+    assert_eq!(env.complete(&env.lease().await, "是 2。").await.0, 200);
+    assert_eq!(env.calls(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
-async fn named_requests_and_directives_share_one_limit() {
+async fn consultations_share_one_limit() {
     let env = Env::new().await;
     env.add_friends().await;
     env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
-    for _ in 0..6 {
-        env.say("帮忙核实一件事").await;
+    let names = ["Gemini Main", "Alfa", "Bravo", "Carol", "Delta", "Gemini Main", "Alfa"];
+    for name in names {
+        env.ask(&format!("问一下 {name}：1+1 等于几"), &[name]).await;
     }
-    let mut hop1 = env.claim(0).await;
-    hop1.extend(env.claim(0).await);
-    assert_eq!(hop1.len(), 6);
-    for name in ["Bravo", "Carol", "Gemini Main"] {
-        env.say(&format!("问一下 {name}：1+1 等于几")).await;
-    }
-    // Two directives, then as many named requests as fit, then the other directives.
-    for (l, name) in hop1.iter().zip(["Gemini Main", "Alfa"]) {
-        assert_eq!(env.complete(l, &directive(json!([name]), "1+1=?")).await.0, 200);
-    }
-    assert!(env.claim(0).await.is_empty());
     env.wait_until("four calls", |e| e.calls() == 4).await;
-    let queued = |e: &Env| e.jobs().iter().filter(|j| j.1 == GroupRelayJobState::Queued).count();
-    assert_eq!(queued(&env), 1, "the third named request waits in the queue");
-    for (l, name) in hop1[2..].iter().zip(["Delta", "Bravo", "Carol", "Gemini Main"]) {
-        let (st, v) = env.complete(l, &directive(json!([name]), "1+1=?")).await;
-        assert_eq!((st, v["consultationStage"].as_str()), (200, Some("consulting")), "{v}");
-    }
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!((env.calls(), queued(&env)), (4, 1), "nothing may start above the limit");
+    assert_eq!(env.calls(), 4, "nothing may start above the limit");
 
     env.gemini.delay_ms.store(100, Ordering::SeqCst);
     let mut hop2 = Vec::new();
     for _ in 0..40 {
         hop2.extend(env.claim(500).await);
-        if hop2.len() == 9 {
+        if hop2.len() == names.len() {
             break;
         }
     }
-    assert_eq!((hop2.len(), env.calls()), (9, 9), "{:?}", env.jobs());
+    assert_eq!((hop2.len(), env.calls()), (7, 7), "{:?}", env.jobs());
     assert_eq!(env.gemini.load.1.load(Ordering::SeqCst), 4, "peak of parallel consultations");
+}
+
+/// Scenario D: whoever was told not to ask, and who does not need to, never reaches another bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
+async fn a_refusal_stops_every_directive() {
+    // The cloud bot DMs in `rhea_675` read the same list.
+    let list: Value = serde_json::from_str(include_str!("fixtures/consult_refusals.json")).unwrap();
+    let texts = |kind: &str| -> Vec<&str> { list[kind].as_array().unwrap().iter().map(|t| t.as_str().unwrap()).collect() };
+    let (refused, unclear) = (texts("refused"), texts("unclear"));
+    assert!(refused.len() > 100 && unclear.len() > 10);
+    // A turn costs more the longer the chat is, and the desktop counts as offline after 90 s without
+    // a heartbeat. So each part of the list has its own Hub and chat.
+    // They run one after the other, so each one is short.
+    for part in refused.chunks(16) {
+        no_directive_is_followed(part, &[]).await;
+    }
+    no_directive_is_followed(&[], &unclear).await;
+}
+
+async fn no_directive_is_followed(refused: &[&str], unclear: &[&str]) {
+    let env = Env::new().await;
+    env.add_gemini("gemini-terms", "QA 术语库", &env.gemini.url).await;
+    env.gemini.requests.lock().unwrap().clear();
+    // The session has seen the directory and knows how to write a directive.
+    env.say("有哪些好友 Bot").await;
+    env.complete(&env.lease().await, "有 Gemini Main 和 QA 术语库。").await;
+
+    for &text in refused {
+        env.say(text).await;
+        let l = env.lease().await;
+        let p = l["prompt"].as_str().unwrap();
+        assert!(p.ends_with(text) && !p.contains(CONSULT) && !p.contains("确认发送？") && !p.contains("- QA 术语库"), "{p}");
+        // Grok asks all the same, for either friend.
+        let (st, v) = env.complete(&l, &directive(json!(["Gemini Main", "QA 术语库"]), "1+1=?")).await;
+        assert_eq!((st, v["state"].as_str()), (200, Some("completed")), "{text}: {v}");
+        assert_eq!(v["replyMessage"]["text"], NOTHING, "{text}");
+        assert!(v["replyMessage"]["metadata"]["autonomousFriendCollaboration"].is_null(), "no card: {v}");
+        assert_eq!((env.calls(), env.runs().len()), (0, 0), "{text}");
+    }
+    // Nobody knows whom or what to ask, so one target from Grok is not enough to go on either.
+    for &text in unclear {
+        env.say(text).await;
+        let l = env.lease().await;
+        let p = l["prompt"].as_str().unwrap();
+        assert!(p.contains("Hub 没有向任何 Bot 发送") && !p.contains(CONSULT), "{p}");
+        let (st, _) = env.complete(&l, &directive(json!(["Gemini Main"]), "1+1=?")).await;
+        assert_eq!(st, 200, "{text}");
+        // Grok is told so in the synthesis turn and tells the user.
+        let hop2 = env.lease().await;
+        let p = hop2["prompt"].as_str().unwrap();
+        assert!(!p.contains("确认发送") && !p.contains(CONSULT), "{p}");
+        let (st, v) = env.complete(&hop2, "请写明要问谁、问什么。").await;
+        assert_eq!((st, v["replyMessage"]["text"].as_str()), (200, Some("请写明要问谁、问什么。")), "{text}: {v}");
+        // The reply says why nobody was asked. It offers nothing to click that would send it.
+        let card = &v["replyMessage"]["metadata"]["autonomousFriendCollaboration"];
+        assert_eq!(card["friendDmExchanges"], json!([]), "{text}: {card}");
+        for sent in ["attributionLabel", "compactSummaryLine", "batchId", "collabRunId", "collabThreadId"] {
+            assert!(card[sent].is_null(), "{text}: {sent}: {card}");
+        }
+        let offers = keys(&v["replyMessage"]).into_iter()
+            .find(|k| ["confirm", "approv", "action", "button", "pending"].iter().any(|w| k.to_lowercase().contains(w)));
+        assert_eq!(offers, None, "{text}: {v}");
+        assert!(env.jobs().iter().all(|j| j.1 == GroupRelayJobState::Completed), "{text}: {:?}", env.jobs());
+        assert_eq!((env.calls(), env.runs().len()), (0, 0), "{text}");
+    }
+    // No need to ask: the directory is there, and nothing is sent unless Grok asks for it.
+    for text in ["今天天气怎么样", "把“早上好”翻成日语"] {
+        env.say(text).await;
+        let l = env.lease().await;
+        assert!(l["prompt"].as_str().unwrap().contains(CONSULT), "{text}");
+        env.complete(&l, "好的。").await;
+    }
+    assert_eq!((env.calls(), env.runs().len()), (0, 0));
+
+    // The counterpart: the same names in a real request are consulted.
+    env.ask("问一下 QA 术语库：青石条款是什么意思", &["QA 术语库"]).await;
+    let hop2 = env.lease().await;
+    assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker));
+    assert_eq!(env.calls(), 1);
+}
+
+/// Scenario A: Grok lacks the knowledge, nobody named a bot, and it asks the right one by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
+async fn grok_consults_by_itself_and_only_one_bot() {
+    let env = Env::new().await;
+    env.add_gemini("gemini-terms", "QA 术语库", &env.gemini.url).await;
+    env.hub().inner.write().unwrap().event_log.bots.iter_mut()
+        .find(|b| b.route.bot_id == "gemini-terms").unwrap().role = Some("解释项目内部术语".into());
+    env.gemini.requests.lock().unwrap().clear();
+
+    for (n, text) in [
+        "“青石条款”在我们项目里是什么意思？",
+        "“蓝鲸窗口”是几点到几点？给我准确时间",
+        "按我们项目的规矩，“松果版本”能不能直接发给客户？",
+        "帮我查清楚“灰塔编号”的格式",
+    ].into_iter().enumerate() {
+        let msg = env.say(text).await;
+        let l = env.lease().await;
+        let p = l["prompt"].as_str().unwrap();
+        assert!(p.contains("- QA 术语库：解释项目内部术语") && p.contains(CONSULT), "{p}");
+
+        // It names two; the user did not write /compare, so only the first is contacted.
+        let two = directive(json!(["QA 术语库", "Gemini Main"]), text);
+        assert_eq!(env.complete(&l, &two).await.0, 200);
+        let hop2 = env.lease().await;
+        assert!(hop2["prompt"].as_str().unwrap().contains(&env.gemini.marker));
+        assert_eq!(env.calls(), n + 1, "{text}");
+        assert_eq!(env.runs().last().unwrap().target_route.bot_id, "gemini-terms");
+
+        if n == 0 {
+            // A retry whose answer names the other bot must not become a second call.
+            env.update(&hop2, "complete", json!({"outcome":"failed","errorMessage":"x"})).await;
+            assert_eq!(env.retry(&msg).await.0, 200);
+            let l = env.lease().await;
+            assert_eq!(env.complete(&l, &directive(json!(["Gemini Main"]), text)).await.0, 200);
+            let hop2 = env.lease().await;
+            assert_eq!(env.calls(), 1, "one bot per message, retries included");
+            assert_eq!(env.complete(&hop2, "没有结果。").await.0, 200);
+            continue;
+        }
+        assert_eq!(env.complete(&hop2, "这是答案。").await.0, 200);
+        let msgs = env.bot_messages(&env.web).await;
+        let meta = &msgs.last().unwrap()["metadata"]["autonomousFriendCollaboration"];
+        assert_eq!(meta["attributionLabel"], "由 BotArk Hub 代为咨询 · 来源：QA 术语库");
+        let refused = &meta["rejectedTargets"];
+        assert_eq!((refused[0]["errorCode"].as_str(), refused.as_array().map(Vec::len)), (Some("TARGET_LIMIT_EXCEEDED"), Some(1)), "{meta}");
+    }
+
+    // The user asks for a comparison, so both are contacted.
+    let before = env.calls();
+    env.say("/compare QA 术语库、Gemini Main：青石条款是什么").await;
+    let l = env.lease().await;
+    assert_eq!(env.complete(&l, &directive(json!(["QA 术语库"]), "青石条款是什么")).await.0, 200);
+    let hop2 = env.lease().await;
+    assert_eq!(env.calls(), before + 2, "both, although Grok listed one");
+    env.complete(&hop2, "两边一致。").await;
+    let msgs = env.bot_messages(&env.web).await;
+    let meta = &msgs.last().unwrap()["metadata"]["autonomousFriendCollaboration"];
+    assert_eq!(meta["attributionLabel"], "由 BotArk Hub 代为咨询 · 来源：QA 术语库、Gemini Main");
+}
+
+/// Two friends with one name: the directory tells them apart, and a name alone reaches neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
+async fn friends_with_the_same_name_are_told_apart_by_id() {
+    let env = Env::new().await;
+    env.add_gemini("gemini-second", "Gemini Main", &env.gemini.url).await;
+    env.gemini.requests.lock().unwrap().clear();
+    env.say("帮忙核实 1+1").await;
+    let l = env.lease().await;
+    let p = l["prompt"].as_str().unwrap();
+    assert!(p.contains("gemini-main") && p.contains("gemini-second"), "{p}");
+    assert_eq!(env.complete(&l, &directive(json!(["Gemini Main"]), "1+1=?")).await.0, 200);
+    let hop2 = env.lease().await;
+    assert_eq!(env.calls(), 0, "{}", hop2["prompt"]);
+    env.complete(&hop2, "有两个同名的 Bot。").await;
+
+    env.say("帮忙核实 2+2").await;
+    let l = env.lease().await;
+    assert_eq!(env.complete(&l, &directive(json!(["gemini-second"]), "2+2=?")).await.0, 200);
+    env.lease().await;
+    assert_eq!(env.calls(), 1);
+    assert_eq!(env.runs()[0].target_route.bot_id, "gemini-second");
+}
+
+/// A bot the user named is the only one that may be asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
+async fn the_bots_the_user_names_are_the_ones_that_are_asked() {
+    let env = Env::new().await;
+    env.add_gemini("gemini-terms", "术语库", &env.gemini.url).await;
+    env.gemini.requests.lock().unwrap().clear();
+    let codes = async || {
+        let msgs = env.bot_messages(&env.web).await;
+        let refused = msgs.last().unwrap()["metadata"]["autonomousFriendCollaboration"]["rejectedTargets"].clone();
+        refused.as_array().unwrap().iter().map(|r| r["errorCode"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    // Dot cannot be consulted. Grok may not send the message to someone else instead.
+    env.ask("问一下 DotMain：1+1 等于几", &["术语库"]).await;
+    let hop2 = env.lease().await;
+    assert!(hop2["prompt"].as_str().unwrap().contains("用户点名的是其他 Bot"), "{}", hop2["prompt"]);
+    env.complete(&hop2, "Dot 不能代为咨询。").await;
+    assert_eq!(codes().await, ["TARGET_NOT_REQUESTED"]);
+
+    // Several names, or one that fits several bots: nobody is asked, whatever Grok writes, and the
+    // user is told how to say it.
+    for text in [
+        "问一下 Gemini Main 和 术语库，任选一个回答", "问一下 Gemini Main 或 术语库：1+1", "问一下 Gemini Main 和 术语库：1+1 等于几",
+        "问一下 Gemini：1+1 等于几", "@Gemini Main @术语库 1+1", "ask either Gemini Main or 术语库", "/compare Gemini Main, 没有这个：1+1",
+    ] {
+        env.say(text).await;
+        let l = env.lease().await;
+        let p = l["prompt"].as_str().unwrap();
+        assert!(p.contains("没有向任何 Bot 发送") && p.contains("/compare 名称1") && !p.contains(CONSULT), "{p}");
+        assert_eq!(env.complete(&l, &directive(json!(["gemini-terms", "gemini-main"]), "1+1=?")).await.0, 200);
+        let hop2 = env.lease().await;
+        assert!(hop2["prompt"].as_str().unwrap().contains("还不明确"), "{}", hop2["prompt"]);
+        env.complete(&hop2, "请说明是哪一个。").await;
+        assert_eq!(codes().await, ["TARGET_UNCLEAR", "TARGET_UNCLEAR"], "{text}");
+        assert_eq!((env.calls(), env.runs().len()), (0, 0), "{text}");
+    }
+
+    // A bot the question is about is not asked.
+    for (n, text) in ["问一下 术语库：Gemini Main 是什么？", "@术语库：请解释 @Gemini Main 是什么意思"].into_iter().enumerate() {
+        env.ask(text, &["术语库", "Gemini Main"]).await;
+        env.complete(&env.lease().await, "好。").await;
+        assert_eq!((env.calls(), codes().await), (n + 1, vec!["TARGET_NOT_REQUESTED".to_string()]), "{text}");
+        assert!(env.runs().iter().all(|r| r.target_route.bot_id == "gemini-terms"), "{text}");
+    }
+    // Checking something twice is not a wish for several bots.
+    env.ask("交叉验证一下这个结论：1+1=2", &["术语库", "Gemini Main"]).await;
+    env.lease().await;
+    assert_eq!(env.calls(), 3);
+}
+
+/// The first bot may have the message already. If it is withdrawn, or its result is unknown, a
+/// retry that names another bot does not send the message there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
+async fn a_retry_never_moves_the_message_to_another_bot() {
+    for case in ["withdrawn", "unknown"] {
+        let env = Env::new().await;
+        env.add_gemini("gemini-terms", "术语库", &env.gemini.url).await;
+        env.gemini.requests.lock().unwrap().clear();
+        if case == "unknown" {
+            env.gemini.fail.store(500, Ordering::SeqCst);
+        }
+        let msg = env.say("青石条款是什么意思？").await;
+        let l = env.lease().await;
+        assert_eq!(env.complete(&l, &directive(json!(["术语库"]), "青石条款？")).await.0, 200);
+        let hop2 = env.lease().await;
+        env.update(&hop2, "complete", json!({"outcome":"failed","errorMessage":"x"})).await;
+        env.gemini.fail.store(0, Ordering::SeqCst);
+        if case == "withdrawn" {
+            for b in env.hub().inner.write().unwrap().event_log.bots.iter_mut() {
+                b.enabled &= b.route.bot_id != "gemini-terms";
+            }
+        }
+        let before = env.calls();
+        assert_eq!(env.retry(&msg).await.0, 200);
+        let l = env.lease().await;
+        assert_eq!(env.complete(&l, &directive(json!(["Gemini Main"]), "青石条款？")).await.0, 200);
+        let hop2 = env.lease().await;
+        let p = hop2["prompt"].as_str().unwrap();
+        assert_eq!(env.calls(), before, "{case}");
+        assert!(!p.contains(&env.gemini.marker), "{case}: {p}");
+        assert_eq!(p.contains("之前咨询的目标已不可用"), case == "withdrawn", "{p}");
+        assert_eq!(p.contains("术语库"), case == "unknown", "a withdrawn bot is not named: {p}");
+        env.complete(&hop2, "没有结果。").await;
+        let msgs = env.bot_messages(&env.web).await;
+        let meta = &msgs.last().unwrap()["metadata"]["autonomousFriendCollaboration"];
+        let code = if case == "withdrawn" { "PRIOR_TARGET_UNAVAILABLE" } else { "TARGET_LIMIT_EXCEEDED" };
+        assert_eq!(meta["rejectedTargets"][0]["errorCode"], code, "{meta}");
+        assert_eq!(meta["friendDmExchanges"].as_array().unwrap().len(), usize::from(case == "unknown"));
+    }
 }

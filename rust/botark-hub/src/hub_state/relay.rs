@@ -1,6 +1,6 @@
 //! Pull-only relay. Lock order: jobs, then Hub state. Never hold a lock across await.
 //! Jobs are ephemeral: startup reconciliation fails interrupted runs, never replays them.
-use super::relay_consult::{self, ConsultTrigger, PendingRelayConsult, RelayConsultPlan};
+use super::relay_consult::{self, RelayConsultPlan};
 use super::*;
 use std::time::Duration;
 use FriendCollabRunState as S;
@@ -2851,9 +2851,7 @@ impl HubEngine {
 
         let mut leases: Vec<Value> = Vec::new();
         let mut pending_events: Vec<HubEvent> = Vec::new();
-        let mut consults: Vec<PendingRelayConsult> = Vec::new();
         let mut undo = RelayUndo::begin(&inner);
-        let mut active_consults = Self::active_consults_locked(&inner, &ctx.tenant_id);
 
         let job_count = inner.event_log.group_relay_jobs.len();
         for idx in 0..job_count {
@@ -2965,24 +2963,6 @@ impl HubEngine {
             } else {
                 None
             };
-            if let Some(p) = plan.filter(|p| !p.named.is_empty()) {
-                if active_consults >= relay_consult::MAX_ACTIVE_CONSULTS {
-                    continue; // Finishing a consultation wakes the next claim.
-                }
-                active_consults += 1;
-                undo.job(&inner, idx);
-                let (consult, ev) = Self::begin_consult_locked(
-                    &mut inner,
-                    idx,
-                    ConsultTrigger::Named(p.named.clone()),
-                    &ctx.device_id,
-                    now,
-                );
-                consults.push(consult);
-                pending_events.push(ev);
-                continue;
-            }
-
             let lease_id = format!("njl_{}", generate_uuid_v7(now));
             let lease_expires_at_ms = now + LEASE_MS;
             let lease_binding = sha256_hex(&format!(
@@ -3033,10 +3013,13 @@ impl HubEngine {
                 } else {
                     snap.authorized_excerpts.clone()
                 };
-                let (hub_context, dir_state) =
-                    plan.map(|p| p.lease_context()).unwrap_or_default();
+                let (hub_context, dir_state) = if relay_consult::is_grok_direct_dm(&snap) {
+                    relay_consult::lease_context(plan)
+                } else {
+                    ("", None)
+                };
                 let lp = if snap.job_purpose == RelayJobPurpose::DirectDm {
-                    relay_consult::compose_lease_prompt(&snap, &ex, &hub_context)
+                    relay_consult::compose_lease_prompt(&snap, &ex, hub_context)
                 } else {
                     snap.prompt.clone()
                 };
@@ -3126,7 +3109,6 @@ impl HubEngine {
 
         if !pending_events.is_empty() {
             self.commit_relay_locked(&mut inner, undo, &pending_events)?;
-            self.queue_consults(consults);
         }
         Ok(leases)
     }
@@ -3391,9 +3373,8 @@ impl HubEngine {
 
             let accepted = body["acceptedAtMs"].as_i64().filter(|n| *n > 0);
 
-            // Decides both whether text may be previewed and whether a directive is obeyed, so
-            // text that a preview showed is never obeyed afterwards.
-            let directory_seen = Self::directives_expected_locked(&inner, &snap);
+            // Such a reply says in its first line whether it is text for the user (`relay_consult`).
+            let has_mode = relay_consult::is_grok_direct_dm(&snap);
             if !complete {
                 let progress_preview: Option<String> = match body.get("progressPreview") {
                     None | Some(Value::Null) => None,
@@ -3410,12 +3391,7 @@ impl HubEngine {
                         }
                     }
                 }
-                // A partial reply may be half a directive, so these turns only report their phase.
-                .filter(|p: &String| {
-                    !directory_seen
-                        && !(relay_consult::is_grok_direct_dm(&snap)
-                            && relay_consult::has_control_marker(p))
-                });
+                .filter(|_| !has_mode || relay_consult::preview_allowed(body["previewGuard"].as_str()));
                 let progress_phase: Option<String> = match body.get("progressPhase") {
                     None | Some(Value::Null) => None,
                     Some(v) => {
@@ -3431,7 +3407,7 @@ impl HubEngine {
                         }
                     }
                 }
-                .filter(|p: &String| !directory_seen || relay_consult::is_phase_name(p));
+                .filter(|p: &String| !has_mode || relay_consult::is_phase_name(p));
 
                 let (next_state, approval_ref) = match body["phase"].as_str() {
                     Some("dispatching") => {
@@ -3617,10 +3593,11 @@ impl HubEngine {
                             "Resume approval first",
                         ));
                     }
+                    // The first line counts exactly as Grok wrote it.
                     let reply = body["replyText"]
                         .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .map(|s| if has_mode { s } else { s.trim() })
+                        .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| HubError::invalid_input("replyText required"))?;
                     // P1-5: Split Main-session vs Named-session providerSessionId validation cleanly.
                     let sid_opt: Option<&str> = if snap.is_main_session() {
@@ -3666,12 +3643,11 @@ impl HubEngine {
                         Some(sid)
                     };
                     if !snap.is_main_session()
-                        && directory_seen
+                        && has_mode
                         && Self::may_consult_friends_locked(&inner, &snap)
+                        && !Self::turn_refuses_consult_locked(&inner, &snap)
                     {
-                        if let Some(directive) =
-                            crate::delegation::parse_structured_friend_dm_directive(reply)
-                        {
+                        if let Some(directive) = relay_consult::consult_request(reply) {
                             let sid = sid_opt.unwrap();
                             {
                                 let job = &mut inner.event_log.group_relay_jobs[idx];
@@ -3684,7 +3660,7 @@ impl HubEngine {
                             let (consult, ev) = Self::begin_consult_locked(
                                 &mut inner,
                                 idx,
-                                ConsultTrigger::Directive(directive),
+                                directive,
                                 &ctx.device_id,
                                 now,
                             );
@@ -3695,8 +3671,8 @@ impl HubEngine {
                         }
                     }
                     let (mut safe_reply, _) = redact_secrets_in_text(reply);
-                    if relay_consult::is_grok_direct_dm(&snap) {
-                        safe_reply = relay_consult::displayable_reply(&safe_reply, directory_seen);
+                    if has_mode {
+                        safe_reply = relay_consult::displayable_reply(&safe_reply);
                     }
                     let source_ctx = RequestContext {
                         tenant_id: snap.tenant_id.clone(),
@@ -3869,14 +3845,8 @@ impl HubEngine {
                         job.error_message = body
                             .get("errorMessage")
                             .and_then(|v| v.as_str())
-                            .map(|s| {
-                                let clean = if relay_consult::is_grok_direct_dm(&snap) {
-                                    relay_consult::scrub_control_text(s, directory_seen)
-                                } else {
-                                    s.to_string()
-                                };
-                                clean.chars().take(240).collect()
-                            });
+                            .filter(|s| !has_mode || relay_consult::is_error_code(s))
+                            .map(|s| s.chars().take(240).collect());
                         job.completed_at_ms = Some(now);
                         job.updated_at_ms = now;
                         job.clone()

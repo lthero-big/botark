@@ -1,6 +1,8 @@
 import { focusChatMessage } from '@/components/chat/MessageList'
 import { focusRoomMessage } from '@/rooms/roomFocus'
 import { submitBrief } from '@/rooms/roomStore'
+import { openLocalMessages } from '@/services/openLocalBot'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { useBotStore } from '@/store/botStore'
 import { briefTargetSource, type BriefTarget } from './canvasView'
 
@@ -11,13 +13,12 @@ export interface CanvasSourceRef {
 }
 
 export function openCanvasSource(source: CanvasSourceRef): void {
-  const targetId = source.roomId ?? source.botId
-  if (!targetId) return
-  const store = useBotStore.getState()
-  store.selectBot(targetId)
-  if (useBotStore.getState().webSessionOpen) {
-    useBotStore.getState().closeWebSession()
-  }
+  // The canvas shows local rooms and local messages; a synced DM does not hold them.
+  if (source.roomId) {
+    useUnifiedSurfaceStore.getState().setActiveSurface('bot')
+    useBotStore.getState().selectBot(source.roomId)
+    if (useBotStore.getState().webSessionOpen) useBotStore.getState().closeWebSession()
+  } else if (source.botId) openLocalMessages(source.botId)
   if (!source.messageId) return
   if (source.roomId) focusRoomMessage(source.roomId, source.messageId)
   else if (source.botId) focusChatMessage(source.botId, source.messageId)

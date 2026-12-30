@@ -20,7 +20,7 @@ use http::StatusCode;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
@@ -4763,29 +4763,151 @@ fn is_common_english_single_letter(token: &str) -> bool {
     matches!(token, "a" | "i")
 }
 
-fn natural_consult_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:问一下|问问|问下|咨询|请教|私聊|私信|转问|转告|发消息给|发个消息给|委托|委派|给.{0,24}发(?:消息|私信)|向.{0,24}(?:问|确认|核验|核实|核对|求证|请教|咨询|协作)|找.{0,24}(?:协作|合作|问|聊|看|评估|对比|分析|确认|核验|核实|核对|算|查|帮忙|商量|沟通|对齐|求证)|让.{0,24}(?:比较|对比|看看|评估|分析|回答|给意见|给建议|确认|核验|核实|核对|帮|算|查)|联系.{0,20}(?:问|确认|核验|核实|核对|协作|聊)|帮我(?:问|找|联系|拉|私聊|私信|转问|咨询)|ask\b|consult\b|check\s+with\b|ping\b|compare\s+with\b|\bdm\b|message\b|reach\s+out\s+to\b|forward\s+to\b|collaborate\s+with\b|delegate\s+to\b|get\s+.{0,24}opinion)",
-        )
-        .expect("valid natural consult regex")
-    })
+/// Text as the refusal words are compared with it: lower case, one kind of apostrophe, without
+/// invisible characters and Markdown emphasis.
+fn plain_text(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            '’' | '‘' | '`' | '´' => Some('\''),
+            '別' => Some('别'),
+            '讓' => Some('让'),
+            '問' => Some('问'),
+            '請' => Some('请'),
+            '傳' => Some('传'),
+            '閱' => Some('阅'),
+            '讀' => Some('读'),
+            '嚴' => Some('严'),
+            '僅' => Some('仅'),
+            '隱' => Some('隐'),
+            '內' => Some('内'),
+            '給' => Some('给'),
+            '對' => Some('对'),
+            '洩' => Some('泄'),
+            '開' => Some('开'),
+            '這' => Some('这'),
+            '個' => Some('个'),
+            '說' => Some('说'),
+            '訴' => Some('诉'),
+            '發' => Some('发'),
+            '*' | '_' | '~' | '\u{200B}'..='\u{200F}' | '\u{2060}' | '\u{FEFF}' => None,
+            _ => Some(c),
+        })
+        .collect()
 }
 
-/// Returns true when the prompt explicitly instructs the bot NOT to contact or consult friends.
+/// Whether a message forbids other bots, or might. A conservative aid, not an understanding of
+/// language: it cannot list every way to refuse, and it also stops some messages that do not mean
+/// to ("不要用英文回答，问一下 Gemini"). It only ever prevents a consultation and never permits one.
+///
+/// No attempt is made to tell what a refusing word refers to. It counts for the whole message.
+pub fn refuses_friend_consultation<'a>(prompt: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
+    static RES: OnceLock<[Regex; 8]> = OnceLock::new();
+    const BOTS: &str = r"其[他它她]的?\s*(?:ai|agents?|bots?|模型|助手|人|机器人|智能体|好友|伙伴)|他人|旁人|外人|任何(?:人|一个)|第三[方者]|机器人|智能体|好友|(?-u:\b)(?:ais?|agents?|bots?|friends?|others|any(?:one|body)|someone\s+else)(?-u:\b)|gemini|deepseek|chatgpt|claude|qwen|doubao|千问|豆包|(?-u:\b)(?:muse|gpt|kimi|hermes)(?-u:\b)";
+    const CONTACT: &str = r"咨询|请教|联系|私聊|私信|转发|转告|转问|转给|委托|委派|外[发传泄漏露送流借]|(?:对|向|往)外|公开|泄[露漏]|透露|分享|通知|协作|求助|[发传说]出去|发给|告诉(?:[^我]|$)|问(?:[^题号答我]|$)|(?-u:\b)(?:consult|contact|share|forward|message|messaging|dm|ping|delegate|disclose|leak|publish|distribut(?:e|ed|ing|ion)|circulate|asking|sharing|consulting)(?-u:\b)|(?-u:\b)(?:ask|tell)(?:\s+(?:[a-ln-tv-z]|m[^e]|u[^s])|\s*[^\w\s]|\s*$)";
+    let [exempt, no, near, bots, own, private, forbids, form] = RES.get_or_init(|| {
+        let re = |r: String| Regex::new(&r).unwrap();
+        // Behind any other character, "分别" may be "59分" and "别".
+        const WORD_START: &str = r"(^|[，,。；;：:、！!？?“\x22（(\n]|[^\d０-９\s）)]\s|[请再先就去们来并后我你想要会能者侧种边双]|模型|助手|gemini|qwen|bot)";
+        [
+            // Fixed words that contain a refusing one but refuse nothing. Never add one that puts
+            // asking off ("别急着问") or that may stand before what must not be done.
+            re([
+                format!(r"{WORD_START}\s*(?:分别|特别|识别)"),
+                r"(?:区别|差别|类别|级别|性别)(是什么|在哪|有哪些|[，,。；;：:、！!？?\s]|$)".into(),
+                r"(^|[^主重需必只首紧摘概不别没勿莫])(?:要不要|需不需要)".into(),
+                r"(^|[^功才智性技职不别没勿莫])(?:能不能|可不可以|该不该|想不想|行不行)".into(),
+                r"别忘|不要忘".into(),
+                // Names of things, and asking in private, which is what a consultation is.
+                r"(?:私密|隐私|无痕)(?:模式|浏览|窗口|政策|保护|设置|条款)|(?-u:\b)(?:private\s+(?:mode|browsing|window|tab)|incognito|privacy\s+policy)(?-u:\b)".into(),
+                r"私下(问|咨询|请教)".into(),
+                r"(?:不要|不用|不必|不需要|别)(?:说|写|回答|讲)?得?太(?:长|短|多|细|深|久|详细|复杂|啰嗦|正式|专业|简单)([，,。；;！!？?\s]|$)".into(),
+                r"(?-u:\b)(?:do\s+not|don't)\s+(?:forget|hesitate)(?-u:\b)".into(),
+                r"(?-u:\b)(i|we|they)\s+(?:do\s+not|don't)\s+(?:know|understand)(?-u:\b)".into(),
+                r"(?-u:\b)why\s+(?:not|don't\s+you)\s+(ask|let|have|try|consult)(?-u:\b)".into(),
+            ].join("|")),
+            re(r"不要|不用|不必|不需要?|无需|无须|不许|不准|不得|不允许|不应该?|不该|不再|不(?:让|问|去|急|打算|告诉|发|找|联系|咨询)|不参与|不在[^，,。]{0,8}范围|暂不|先不|免了|免问|禁用|没(?:决定|想好)|(?:以后|晚点|稍后|回头|下次|改天)再|勿|别|甭|禁止|严禁|谢绝|杜绝|切忌|没必要|没有必要(?:[^的]|$)|不建议|切莫|莫[问找让]|休[要想]|用不着|犯不着|没让|没说要|不是(?:让|叫|要)|算了|(?-u:\b)(?:don'?t|do\s+not|never|mustn'?t|must\s+not|shouldn'?t|should\s+not|may\s+not|needn'?t|not\s+(?:to|now|yet)|no\s+need|no\s*one|nobody|no\s+way|no\s+circumstances|at\s+no\s+time|refuse|forbid(?:den)?|prohibit(?:ed)?|didn't\s+(?:say|mean|want|ask))(?-u:\b)".into()),
+            // Words that say too little alone: they count right before or after a bot or a contact.
+            re({
+                const WEAK: &str = r"(?:不能|不可以?|不想|不希望|不愿意?|不同意|不行|避免|停止|拒绝|除了?|以外|绕[开过]|跳过|瞒着?|(?-u:\b)(?:can't|cannot|can\s+not|not|no|without|except|excluding|exclude|but|avoid|stop|quit|skip|hide|hold\s+off|leave|refrain|won't|neither|out\s+of\s+(?:it|this|that))(?-u:\b))";
+                const PASSIVE: &str = r"(?-u:\b)(?:(?:(?:wo|ca|is|was|would|could|does|has|ai)n'?t|cannot|not|never|no\s+longer)\s+(?:\w+\s+){0,3}(?:asked|consulted|contacted|involved|included|informed|told|notified|messaged|needed|allowed|invited|used|shown|need|know|hear|participate|join)|(?:left|kept|stays?)\s+out|off[\s-]+limits)(?-u:\b)";
+                format!(r"{WEAK}[^。！!？?\n]{{0,40}}(?:\u{{E000}}|{BOTS}|{CONTACT})|(?:\u{{E000}}|{BOTS})[^。！!\n]{{0,24}}(?:{WEAK}(?:[看问用听了的吧]{{0,2}}$|知道|参与|[，,。！!]|的)|不[会能可该]?被|{PASSIVE})")
+            }),
+            re(format!(r"{BOTS}")),
+            re(format!(
+                r"(?:你|请)?自己(?:来|去|直接|先)?(?:回答|答|算|想|做|写|说|判断|处理|解决)(?:[^不]|$)|只要你|你来答|保密(?:[^协条制措性义等]|$)|机密|你知我知|我们之间|(?-u:\b)(?:confidential|between\s+us|(?:answer|do|solve)\s+(?:it|this)?\s*yourself)(?-u:\b)|(?:{NO})[^。！!？?\n]{{0,16}}(?:{CONTACT}|模型|助手|(?-u:\b)(?:models?|assistants?|tell\s+us)(?-u:\b))",
+                NO = r"不要|不用|不必|不需|无需|无须|不许|不准|不得|不允许|不应|不该|不再|勿|别|甭|禁止|严禁|谢绝|(?-u:\b)(?:don'?t|do\s+not|never|must\s+not|not\s+to|no\s+need)(?-u:\b)"
+            )),
+            // Nothing may leave this chat. Counts alone: such a message rarely says which bot.
+            re({
+                const NO: &str = r"不要|不用|不必|不需|无需|无须|不许|不准|不得|不允许|不应|不该|不再|不能|不可|不想|勿|别|甭|禁止|严禁|谢绝|避免|防止|杜绝|(?-u:\b)(?:don'?t|do\s+not|never|must\s*n[o']t|mustn'?t|can'?t|cannot|may\s+not|should\s+not|shouldn'?t|not\s+(?:to|be|for)|no|without|nothing|avoid)(?-u:\b)";
+                const OUT: &str = r"别处|转[载述走给]|散[播布]|传播|复制|外面|外部|外界|外头|出去|出这|流[出传]|走漏|泄[密露漏]|扩散|声张|张扬|上传|提供给|交给|带出|说出|讲出|传(?:[到往送出给播开]|[^\w]|$)|发(?:[到往送出布给群上走]|[^\w]|$)|给(?:谁|第三)|让(?:谁|第三)|(?-u:\b)(?:send(?:ing)?|give|show|pass|post|reveal|expose)\s+(?:th|it|any|out|on|to|a)|(?-u:\b)(?:relay(?:ed|ing)?|transmit(?:ted|ting)?|sent|shared|sharing|forwarded|forwarding|leaked|disclosed|disclosure|uploaded|upload|exposed|revealed|published|distribution|redistribute|spread|outside|elsewhere|externally|external|leaves?)(?-u:\b)";
+                const OURS: &str = r"本地|本机|本群|内部|我|你|自己|本人|咱|此处|这|当前";
+                format!(r"(?:{NO})[^。！!？?\n]{{0,24}}(?:{OUT})|(?:外[发传泄漏露送流借]|(?:对|向|往)外)[^。！!？?\n]{{0,8}}(?:{NO}|不行)|不(?:外[发传泄漏露送流借]|(?:对|向|往)外|公开)|仅限(?:{OURS})|(?:仅|只)(?:供|限于?|能|许|准|可|在|让|由|给)?(?:自己|本人|本地|本机|内部|你我|咱|你一个人|我一个人|[你我](?:来)?[看知用阅读])|留在(?:{OURS})|[绝私涉]密|(?:内容|信息)敏感|敏感(?:内容|信息)|内部(?:资料|文件|信息|内容)|(?:保守|这是|是个|当作?|的)(?:这个|一个)?秘密|你我之间|私下|(?-u:\b)(?:keep\s+(?:\w+\s+){{0,4}}(?:private|secret|internal|local|here|yourself|ourselves|inside|in\s+(?:this|here|house))|(?:strictly|private\s+and|(?:this|that|it|these|all)\s+(?:is|are))\s+(?:private|secret)|(?:for\s+)?(?:your|my|our)\s+eyes\s+only|off\s+the\s+record|(?:internal(?:\s+use)?|local(?:ly)?|private)\s+only|only\s+(?:for\s+)?(?:internal|local(?:ly)?|between|you\s+and)|stays?\s+(?:here|private|between|local|in\s+this)|for\s+me\s+only|(?:nobody|no\s*-?one)\s+(?:else|should|may|must|can))(?-u:\b)|^\s*private\s*(?:[^\w\s]|$)")
+            }),
+            // A clause that forbids something, whatever it is, unless `form` finds that it is only
+            // about how the answer should look. So a verb nobody thought of refuses.
+            re(r"(?:^|[，,。；;：:、！!？?.“\x22（(\n—]|请|千万|务必|绝对|一律|未经[^，,。]{0,8}|内容|文档?|[材资]料|文件|谁[都也])\s*(?:你|都|也|再)?\s*(?:不要|不用|不必|不许|不准|不得|不允许|不可|勿|别|甭|禁止|严禁|谢绝|(?-u:\b)(?:please\s+)?(?:don'?t|do\s+not|never|must\s+not|no)(?-u:\b))\s*(?:再|去|给我|把它)?".into()),
+            re(r"^\s*(?:墅|人|的|管|急|紧|着急|担心|客气|谢|不说|思议|用|使用|太|超过|多于|少于|输出|列|解释|翻译|展开|啰嗦|废话|重复|省略|编造|瞎编|猜|长篇|换行|加|带|写|改|忘|只|回答|(?:seen|heard|tried|mind|worry|use|using|include|add|write|repeat|explain|exceed|make\s+up|invent|guess|list|be|mention|output|translate|change|format|assume|need|know|understand|more|less|longer|tables?|code|markdown|emojis?|bullets?|jargon|yapping|problem|idea)(?-u:\b))".into()),
+        ]
+    });
+    let text = plain_text(&without_marks(prompt));
+    // Whatever a rule captured around the fixed word stays, so no other word is ever removed.
+    let text = exempt.replace_all(&text, |c: &regex::Captures| {
+        c.iter().skip(1).flatten().map(|m| m.as_str()).chain([" "]).collect::<String>()
+    });
+    // Here 别 is only half of a word for somebody else.
+    let text = text.replace("别人", "他人").replace("别家", "他人").replace("别的", "其他");
+    // A mark in front of every friend's name lets fixed patterns find them.
+    let mut marked = text.clone();
+    for name in names {
+        let name = plain_text(name.trim());
+        let (mut out, mut from) = (String::new(), 0);
+        for (at, _) in name_positions(&marked, &name) {
+            out.push_str(&marked[from..at]);
+            out.push('\u{E000}');
+            from = at;
+        }
+        out.push_str(&marked[from..]);
+        marked = out;
+    }
+    let about_bots = marked.contains('\u{E000}') || bots.is_match(&text);
+    (about_bots && no.is_match(&text)) || own.is_match(&text) || private.is_match(&text)
+        || forbids.find_iter(&text).any(|m| !form.is_match(&text[m.end()..])) || near.is_match(&marked) || near.is_match(&text)
+}
+
+/// The same without knowing the friends' names.
 pub fn is_negated_friend_delegation(prompt: &str) -> bool {
-    static NEG_ZH_RE: OnceLock<Regex> = OnceLock::new();
-    static NEG_EN_RE: OnceLock<Regex> = OnceLock::new();
-    let neg_zh = NEG_ZH_RE.get_or_init(|| {
-        Regex::new(r"(?:不要|别|不用|无需|不需要|勿|不必|禁止)(?:再)?(?:去)?(?:找|联系|私聊|私信|问|咨询|请教|转问|委托|委派|协作)")
-            .unwrap()
-    });
-    let neg_en = NEG_EN_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:do\s+not|don't|never|without)\s+(?:ask|consult|contact|dm|message|ping|delegate|collaborate)\b")
-            .unwrap()
-    });
-    neg_zh.is_match(prompt) || neg_en.is_match(prompt)
+    refuses_friend_consultation(prompt, [])
+}
+
+/// Where `name` occurs in `text`, both lowercase. A name inside a longer English word does not
+/// count: "dotted" is not about Dot.
+fn name_positions<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphabetic());
+    let (first, last) = (letter(name.chars().next()), letter(name.chars().last()));
+    text.match_indices(name)
+        .map(|(i, m)| (i, i + m.len()))
+        .filter(move |(start, end)| {
+            !name.is_empty()
+                && !(first && letter(text[..*start].chars().last()))
+                && !(last && letter(text[*end..].chars().next()))
+        })
+}
+
+/// True when the text mentions this bot by name.
+pub fn mentions_bot_name(text: &str, name: &str) -> bool {
+    let (text, name) = (text.to_lowercase(), name.trim().to_lowercase());
+    let found = name_positions(&text, &name).next().is_some();
+    found
+}
+
+/// The names a user may call these friends by.
+pub fn friend_names(friends: &[Value]) -> impl Iterator<Item = &str> {
+    friends
+        .iter()
+        .flat_map(|f| ["displayName", "providerId"].map(|k| f[k].as_str()))
+        .flatten()
 }
 
 fn trim_group_target_clause(raw: &str) -> String {
@@ -5755,118 +5877,502 @@ pub fn parse_structured_friend_dm_directive(
     })
 }
 
+/// What users call the bots of a platform, apart from the names they gave them.
+fn provider_aliases(provider_id: &str) -> Vec<String> {
+    let id = provider_id.trim().to_lowercase();
+    let more: &[&str] = match id.as_str() {
+        "gemini-web" => &["gemini"],
+        "meta-muse" => &["muse"],
+        "qwen" => &["千问"],
+        "doubao" => &["豆包"],
+        _ => &[],
+    };
+    more.iter().map(|m| m.to_string()).chain((!id.is_empty()).then(|| id.clone())).collect()
+}
+
 /// Resolves structured directive target strings strictly against authorized visible friends.
 /// Never exposes or resolves isolated accounts; duplicate names require disambiguation.
 pub fn resolve_authorized_directive_targets(
     target_refs: &[String],
     discovered_friends: &[Value],
 ) -> (Vec<BotRouteTuple>, Vec<String>, Vec<String>) {
+    let book = NameBook::new(discovered_friends, &HashSet::new());
     let mut matched = Vec::new();
-    let mut matched_keys = HashSet::new();
-    let mut ambiguous = Vec::new();
-    let mut ambiguous_set = HashSet::new();
+    let mut matched_ids = HashSet::new();
+    let mut ambiguous: Vec<String> = Vec::new();
     let mut unmatched = Vec::new();
-
-    let mut by_display_norm: HashMap<String, Vec<&Value>> = HashMap::new();
-    for f in discovered_friends {
-        let dnorm = normalize_friend_name(f["displayName"].as_str().unwrap_or(""));
-        by_display_norm.entry(dnorm).or_default().push(f);
-    }
 
     for raw_ref in target_refs {
         let clean = raw_ref.trim().trim_start_matches('@').trim();
         if clean.is_empty() {
             continue;
         }
-        let clean_lower = clean.to_lowercase();
-        let clean_norm = normalize_friend_name(clean);
-
-        // 1. Exact routeKey, botId, or disambiguationLabel
-        if let Some(exact) = discovered_friends.iter().find(|f| {
-            f["routeKey"].as_str().unwrap_or("").to_lowercase() == clean_lower
-                || f["route"]["botId"].as_str().unwrap_or("").to_lowercase() == clean_lower
-                || normalize_friend_name(f["disambiguationLabel"].as_str().unwrap_or(""))
-                    == clean_norm
-        }) {
-            if let Ok(route) = serde_json::from_value::<BotRouteTuple>(exact["route"].clone()) {
-                if matched_keys.insert(route.route_key()) {
-                    matched.push(route);
-                }
+        // A whole routeKey is compared as it is and never becomes a name.
+        if let Some(id) = discovered_friends.iter().position(|f| f["routeKey"].as_str() == Some(clean)) {
+            if matched_ids.insert(id) {
+                matched.extend(book.route(id));
             }
             continue;
         }
-
-        // 2. Display name match with duplicate-name guard
-        if let Some(same_name) = by_display_norm.get(&clean_norm) {
-            if same_name.len() == 1 {
-                if let Ok(route) =
-                    serde_json::from_value::<BotRouteTuple>(same_name[0]["route"].clone())
-                {
-                    if matched_keys.insert(route.route_key()) {
-                        matched.push(route);
+        let (text, unknown_keys) = book.mark_route_keys(clean);
+        let whole = book.exactly(&text);
+        let refs = if whole.is_empty() { book.references_in(&text, true) } else { vec![reference("", 0, 0, whole)] };
+        let (ids, unclear) = book.decide(&refs);
+        match ids[..] {
+            // Half a routeKey, or one in another spelling, is not a name.
+            _ if !unknown_keys.is_empty() => unmatched.push(raw_ref.clone()),
+            [id] if unclear.is_empty() => {
+                if matched_ids.insert(id) {
+                    matched.extend(book.route(id));
+                }
+            }
+            [] if unclear.is_empty() => unmatched.push(raw_ref.clone()),
+            _ => {
+                let names = if unclear.is_empty() { vec![clean.to_string()] } else { unclear };
+                for name in names {
+                    if !ambiguous.contains(&name) {
+                        ambiguous.push(name);
                     }
                 }
-                continue;
-            } else if same_name.len() > 1 {
-                let dname = same_name[0]["displayName"]
-                    .as_str()
-                    .unwrap_or(clean)
-                    .to_string();
-                if ambiguous_set.insert(dname.clone()) {
-                    ambiguous.push(dname);
-                }
-                continue;
             }
-        }
-
-        // 3. Fallback to natural-language alias / distinguishing suffix match
-        let probe = format!("问一下 {}", clean);
-        let (det_routes, det_ambig, _) =
-            detect_autonomous_friend_targets_with_opts(&probe, discovered_friends, None, None);
-        if det_routes.len() == 1 {
-            let route = det_routes.into_iter().next().unwrap();
-            if matched_keys.insert(route.route_key()) {
-                matched.push(route);
-            }
-        } else if !det_ambig.is_empty() {
-            for a in det_ambig {
-                if ambiguous_set.insert(a.clone()) {
-                    ambiguous.push(a);
-                }
-            }
-        } else {
-            unmatched.push(raw_ref.clone());
         }
     }
 
     (matched, ambiguous, unmatched)
 }
 
-/// Matches `@Friend` mentions and natural-language consultation phrases strictly against
-/// caller-authorized visible friends. Reports duplicate cross-account display names in
-/// `ambiguous_names` unless disambiguated by `accountAlias`, `botId`, or `disambiguationLabel`.
-pub fn detect_autonomous_friend_targets(
-    prompt: &str,
-    discovered_friends: &[Value],
-) -> (Vec<BotRouteTuple>, Vec<String>, String) {
-    detect_autonomous_friend_targets_with_opts(prompt, discovered_friends, None, None)
+/// Every name a friend goes by, so that all ways to name a bot follow one rule: what the user or
+/// Grok wrote is one reference, everything it could mean is collected, and only a single meaning
+/// counts.
+struct NameBook<'a> {
+    friends: &'a [Value],
+    /// Keyed by the name without spaces, punctuation and case.
+    names: HashMap<String, NameEntry>,
 }
 
-pub fn detect_autonomous_friend_targets_with_opts(
-    prompt: &str,
-    discovered_friends: &[Value],
-    caller_display_name: Option<&str>,
-    caller_bot_id: Option<&str>,
-) -> (Vec<BotRouteTuple>, Vec<String>, String) {
-    detect_autonomous_friend_targets_for_conversation(
-        prompt,
-        discovered_friends,
-        caller_display_name,
-        caller_bot_id,
-        None,
-    )
+#[derive(Default)]
+struct NameEntry {
+    /// The name's words. "GeminiMain", "gemini-main" and "Gemini Main" all read the same.
+    words: Vec<Vec<String>>,
+    /// Friends with this botId, display name, label or account alias.
+    own: BTreeSet<usize>,
+    /// Those of them for which it is only the alias of their account.
+    alias: BTreeSet<usize>,
+    /// Friends on the platform of this name, or with it as one word of their own name.
+    loose: BTreeSet<usize>,
 }
 
+/// One name in a text.
+struct Reference {
+    who: BTreeSet<usize>,
+    /// The rest of its clause, where the account may be given: "小青（工作号）".
+    near: String,
+}
+
+fn reference(text: &str, at: usize, end: usize, who: BTreeSet<usize>) -> Reference {
+    const NEAR: usize = 60;
+    const STOPS: [char; 13] = ['，', ',', '。', '！', '!', '？', '?', '；', ';', '：', ':', '、', '\n'];
+    // Only the words right beside the name, so that a long text is not read again for each name.
+    let before: String = text[..at].chars().rev().take(NEAR).take_while(|c| !STOPS.contains(c)).collect();
+    let before: String = before.chars().rev().collect();
+    let after: String = text[end..].chars().take(NEAR).take_while(|c| !STOPS.contains(c)).collect();
+    Reference { who, near: format!("{before} {after}") }
+}
+
+/// Stands for the routeKey of friend `i` in a text, so nothing inside the key reads as a name.
+const KEY_MARK: u32 = 0xE000;
+const UNKNOWN_KEY_MARK: char = '\u{F8FF}';
+
+fn without_marks(text: &str) -> String {
+    text.chars().map(|c| if ('\u{E000}'..=UNKNOWN_KEY_MARK).contains(&c) { ' ' } else { c }).collect()
+}
+
+fn is_name_separator(c: char) -> bool {
+    c.is_whitespace() || normalize_friend_name(&c.to_string()).is_empty()
+}
+
+fn name_words(name: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    let mut prev = ' ';
+    for c in name.chars() {
+        if prev.is_ascii_lowercase() && c.is_ascii_uppercase() {
+            spaced.push(' ');
+        }
+        spaced.push(c);
+        prev = c;
+    }
+    normalize_friend_name(&spaced).split_whitespace().map(String::from).collect()
+}
+
+impl<'a> NameBook<'a> {
+    fn new(friends: &'a [Value], caller: &HashSet<String>) -> Self {
+        let mut book = Self { friends, names: HashMap::new() };
+        let platforms: HashSet<String> = friends
+            .iter()
+            .flat_map(|f| provider_aliases(f["providerId"].as_str().unwrap_or("")))
+            .collect();
+        for (i, f) in friends.iter().enumerate() {
+            let text = |v: &Value| v.as_str().unwrap_or("").trim().to_string();
+            let (name, id) = (text(&f["displayName"]), text(&f["route"]["botId"]));
+            for own in [&name, &id, &text(&f["disambiguationLabel"])] {
+                if let Some(e) = book.entry(own) {
+                    e.own.insert(i);
+                }
+            }
+            let alias = text(&f["accountAlias"]);
+            let alias_norm = normalize_friend_name(&alias);
+            if alias.chars().count() >= 2
+                && !is_generic_non_distinguishing_token(&alias_norm)
+                && !caller.contains(&alias_norm)
+            {
+                if let Some(e) = book.entry(&alias) {
+                    if e.own.insert(i) {
+                        e.alias.insert(i);
+                    }
+                }
+            }
+            let provider = text(&f["providerId"]);
+            let (parts, letters) = extract_distinguishing_tokens(&name, &id, &provider);
+            let parts = parts.into_iter().chain(letters);
+            let parts = parts.filter(|p| !caller.contains(p) && !platforms.contains(p));
+            for loose in parts.chain(provider_aliases(&provider)) {
+                if let Some(e) = book.entry(&loose) {
+                    e.loose.insert(i);
+                }
+            }
+        }
+        book
+    }
+
+    fn entry(&mut self, name: &str) -> Option<&mut NameEntry> {
+        // The marks for routeKeys are never part of a name.
+        let words = name_words(&without_marks(name));
+        let key = words.concat();
+        if key.is_empty() {
+            return None;
+        }
+        let entry = self.names.entry(key).or_default();
+        if !entry.words.contains(&words) {
+            entry.words.push(words);
+        }
+        Some(entry)
+    }
+
+    fn route(&self, id: usize) -> Option<BotRouteTuple> {
+        serde_json::from_value(self.friends[id]["route"].clone()).ok()
+    }
+
+    /// Replaces routeKeys by marks and returns the text in lower case. A routeKey is compared
+    /// with its case and as a whole. Whatever else looks like one is unknown, never a name.
+    fn mark_route_keys(&self, text: &str) -> (String, Vec<String>) {
+        static LIKE_KEY: OnceLock<Regex> = OnceLock::new();
+        let like_key = LIKE_KEY.get_or_init(|| Regex::new(r"[A-Za-z0-9_.-]+(?:::[^\s，。；！？、：（）「」“”,;!?()@]*)+").unwrap());
+        let mut text = without_marks(text);
+        let mut keys: Vec<(&str, usize)> = self
+            .friends
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| Some((f["routeKey"].as_str().filter(|k| !k.is_empty())?, i)))
+            .collect();
+        keys.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+        for (key, id) in keys {
+            let ascii_end = key.ends_with(|c: char| c.is_ascii());
+            let mut from = 0;
+            while let Some(i) = text[from..].find(key).map(|i| from + i) {
+                let end = i + key.len();
+                let mut after = text[end..].chars();
+                let goes_on = match (after.next(), after.next()) {
+                    (Some('-' | '.' | ':'), Some(c)) => c.is_ascii_alphanumeric() || c == ':' || c == '_',
+                    (Some(c), _) => c == '_' || c.is_ascii_alphanumeric() || (!ascii_end && c.is_alphanumeric()),
+                    _ => false,
+                };
+                let starts = !text[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c));
+                if starts && !goes_on {
+                    let mark = char::from_u32(KEY_MARK + id as u32).filter(|m| *m < UNKNOWN_KEY_MARK).unwrap_or(UNKNOWN_KEY_MARK);
+                    text.replace_range(i..end, &format!(" {mark} "));
+                }
+                from = i + 1;
+                while !text.is_char_boundary(from) {
+                    from += 1;
+                }
+            }
+        }
+        let unknown = like_key.find_iter(&text).map(|m| m.as_str().to_string()).collect();
+        (like_key.replace_all(&text, format!(" {UNKNOWN_KEY_MARK} ")).to_lowercase(), unknown)
+    }
+
+    fn meaning(&self, entry: &NameEntry) -> BTreeSet<usize> {
+        // An alias that several bots share names their account, not one of them.
+        let only_alias = entry.own.len() > 1 && entry.own == entry.alias;
+        if !entry.own.is_empty() && !only_alias { entry.own.clone() } else { entry.loose.clone() }
+    }
+
+    fn exactly(&self, text: &str) -> BTreeSet<usize> {
+        self.names.get(&name_words(text).concat()).map(|e| self.meaning(e)).unwrap_or_default()
+    }
+
+    /// The longest name that starts at byte `at`: where it ends and whom it could mean.
+    ///
+    /// `letters` also takes "B" for "Gemini B", which only makes sense where a name is due.
+    fn reference_at(&self, text: &str, at: usize, letters: bool) -> Option<(usize, BTreeSet<usize>)> {
+        let first = text[at..].chars().next()?;
+        if first == UNKNOWN_KEY_MARK {
+            return Some((at + first.len_utf8(), BTreeSet::new()));
+        }
+        let mark = (first as u32).wrapping_sub(KEY_MARK) as usize;
+        if mark < self.friends.len() && first < UNKNOWN_KEY_MARK {
+            return Some((at + first.len_utf8(), BTreeSet::from([mark])));
+        }
+        let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        // "main" is not a name in "main-2" or "my-main".
+        let joined = |mut chars: Box<dyn Iterator<Item = char> + '_>| {
+            matches!(chars.next(), Some('-' | '.')) && chars.next().is_some_and(word)
+        };
+        let before = &text[..at];
+        if word(first) && before.chars().next_back().is_some_and(word) {
+            return None;
+        }
+        let mut best: Option<(usize, BTreeSet<usize>)> = None;
+        for (key, entry) in &self.names {
+            if key.chars().count() < 2 {
+                // "a" and "i" are also English words.
+                let word_like = is_common_english_single_letter(key)
+                    && !before.trim_end().ends_with(|c: char| c == '@' || !c.is_ascii());
+                if !letters || word_like {
+                    continue;
+                }
+            }
+            let meaning = self.meaning(entry);
+            if meaning.is_empty() {
+                continue;
+            }
+            let loose = entry.own.is_empty() || meaning == entry.loose;
+            for words in &entry.words {
+                let Some(end) = words_end(text, at, words) else { continue };
+                let last = text[..end].chars().next_back().unwrap_or(' ');
+                let after = &text[end..];
+                if word(last) && after.chars().next().is_some_and(word) {
+                    continue;
+                }
+                if !loose
+                    && ((word(last) && joined(Box::new(after.chars())))
+                        || (word(first) && joined(Box::new(before.chars().rev()))))
+                {
+                    continue;
+                }
+                match &mut best {
+                    Some((e, _)) if *e > end => {}
+                    Some((e, all)) if *e == end => all.extend(&meaning),
+                    _ => best = Some((end, meaning.clone())),
+                }
+            }
+        }
+        best
+    }
+
+    /// Every name anywhere in the text.
+    fn references_in(&self, text: &str, letters: bool) -> Vec<Reference> {
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < text.len() {
+            if let Some((end, meaning)) = self.reference_at(text, at, letters) {
+                out.push(reference(text, at, end, meaning));
+                at = end;
+            } else {
+                at += text[at..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        out
+    }
+
+    /// The friends the references name, and the names that could mean several.
+    fn decide(&self, refs: &[Reference]) -> (Vec<usize>, Vec<String>) {
+        let mut ids: Vec<usize> = Vec::new();
+        let mut open: Vec<Vec<usize>> = Vec::new();
+        for Reference { who: meaning, near } in refs {
+            let by_alias = || {
+                let alias = |i: usize| normalize_friend_name(self.friends[i]["accountAlias"].as_str().unwrap_or(""));
+                let named: Vec<usize> = meaning
+                    .iter()
+                    .copied()
+                    .filter(|i| {
+                        let a = alias(*i);
+                        prompt_contains_token(near, &a)
+                            || prompt_contains_token(&normalize_friend_name(near), &a)
+                    })
+                    .collect();
+                if let [one] = named[..] { Some(one) } else { None }
+            };
+            let one = if meaning.len() == 1 { meaning.first().copied() } else { by_alias() };
+            match one {
+                Some(id) if !ids.contains(&id) => ids.push(id),
+                Some(_) => {}
+                None => open.push(meaning.iter().copied().collect()),
+            }
+        }
+        let mut unclear: Vec<String> = Vec::new();
+        for meaning in open {
+            if meaning.iter().any(|i| ids.contains(i)) {
+                continue; // The user also said which one.
+            }
+            let mut names: Vec<String> = meaning
+                .iter()
+                .map(|i| self.friends[*i]["displayName"].as_str().unwrap_or("Bot").trim().to_string())
+                .collect();
+            if names.is_empty() {
+                names.push("未知标识".to_string());
+            }
+            for name in names {
+                if !unclear.contains(&name) {
+                    unclear.push(name);
+                }
+            }
+        }
+        (ids, unclear)
+    }
+}
+
+fn words_end(text: &str, at: usize, words: &[String]) -> Option<usize> {
+    let mut end = at;
+    for (i, word) in words.iter().enumerate() {
+        if i > 0 {
+            end += text[end..].find(|c| !is_name_separator(c)).unwrap_or(0);
+        }
+        text[end..].starts_with(word.as_str()).then_some(())?;
+        end += word.len();
+    }
+    Some(end)
+}
+
+/// Which bots one private message allows to be consulted. The user's own words only ever narrow
+/// this down; they never send anything by themselves.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConsultScope {
+    Refused,
+    /// No bot is mentioned: the asking bot may choose one.
+    OwnChoice,
+    /// Exactly one bot is mentioned, so no other may be asked.
+    One(BotRouteTuple),
+    /// `/compare A, B: question`, the only way to ask several.
+    Several(Vec<BotRouteTuple>),
+    /// Several bots are mentioned, or a name fits several. Nobody is asked.
+    Unclear(Vec<String>),
+}
+
+impl ConsultScope {
+    pub fn max_targets(&self) -> usize {
+        match self {
+            Self::Refused | Self::Unclear(_) => 0,
+            Self::OwnChoice | Self::One(_) => 1,
+            Self::Several(routes) => routes.len(),
+        }
+    }
+
+    pub fn allows(&self, route: &BotRouteTuple) -> bool {
+        match self {
+            Self::Refused | Self::Unclear(_) => false,
+            Self::OwnChoice => true,
+            Self::One(one) => one == route,
+            Self::Several(routes) => routes.contains(route),
+        }
+    }
+
+    /// What the asking bot is told when nobody may be consulted.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            Self::Refused => Some(
+                "[好友协作提示] 用户这条消息含有限制性表述，Hub 不会咨询任何 Bot，也没有发送任何内容。请自己直接回答，不要输出咨询指令，也不要建议用户确认发送。"
+                    .to_string(),
+            ),
+            Self::Unclear(names) => {
+                let names: Vec<String> = names.iter().take(8).map(|n| n.chars().take(40).collect()).collect();
+                Some(format!(
+                    "[好友协作提示] 不能确定用户要咨询哪一个 Bot（{}），Hub 没有向任何 Bot 发送。请不要输出咨询指令，也不要编造回复。可以告诉用户：问一个 Bot 时只写它的名字，例如“问一下 小青：问题”，同名时写它的 id；要同时问多个（最多 {HARD_MAX_PARALLEL_CONCURRENCY} 个），发送“/compare 名称1, 名称2：问题”，冒号后要写明问题。",
+                    if names.is_empty() { "没有写明名称".to_string() } else { names.join("、") }
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The first colon that ends a list of names, not one inside a routeKey or a botId.
+fn name_list_end(text: &str, friends: &[Value]) -> Option<usize> {
+    let ids: Vec<(usize, usize)> = friends
+        .iter()
+        .flat_map(|f| [f["routeKey"].as_str(), f["route"]["botId"].as_str()])
+        .flatten()
+        .filter(|id| id.contains(':'))
+        .flat_map(|id| text.match_indices(id).map(|(i, m)| (i, i + m.len())))
+        .collect();
+    text.char_indices().find_map(|(i, c)| {
+        let double = text[..i].ends_with(':') || text[i + c.len_utf8()..].starts_with(':');
+        let found = c == '：' || (c == ':' && !double);
+        (found && !ids.iter().any(|(a, b)| (*a..*b).contains(&i))).then_some(i)
+    })
+}
+
+/// Reads a private message without guessing at grammar: who is mentioned, not what is said about
+/// them. Where a bot is mentioned before the first colon, what follows it is the question.
+pub fn consult_scope(prompt: &str, friends: &[Value], caller_names: &[&str]) -> ConsultScope {
+    let prompt = prompt.trim();
+    if refuses_friend_consultation(prompt, friend_names(friends)) {
+        return ConsultScope::Refused;
+    }
+    let colon = name_list_end(prompt, friends);
+    const COMMAND: &str = "/compare";
+    let list = prompt.get(..COMMAND.len()).filter(|c| c.eq_ignore_ascii_case(COMMAND)).map(|c| &prompt[c.len()..]);
+    if let Some(rest) = list.filter(|l| !l.starts_with(|c: char| c.is_alphanumeric())) {
+        let (list, question) = rest.split_at(colon.map_or(0, |i| i - COMMAND.len()));
+        let names: Vec<String> = list.split([',', '，', '、']).map(|n| n.trim().to_string()).collect();
+        let (routes, unclear, unknown) = resolve_authorized_directive_targets(&names, friends);
+        // An empty name is an unknown one, and only the user's own question may go to several.
+        let complete = unclear.is_empty()
+            && unknown.is_empty()
+            && routes.len() == names.len()
+            && question.contains(char::is_alphanumeric);
+        return if complete && (2..=HARD_MAX_PARALLEL_CONCURRENCY).contains(&routes.len()) {
+            ConsultScope::Several(routes)
+        } else {
+            ConsultScope::Unclear(names.into_iter().filter(|n| !n.is_empty()).collect())
+        };
+    }
+    let caller: HashSet<String> = caller_names.iter().flat_map(|n| name_words(n)).collect();
+    let book = NameBook::new(friends, &caller);
+    let mentioned = |text: &str| {
+        let (text, unknown) = book.mark_route_keys(text);
+        let mut refs = book.references_in(&text, false);
+        // `std::vec::Vec` is code. Only what is built like a friend's routeKey is a bot nobody knows.
+        let a_key = |k: &String| {
+            let parts: Vec<&str> = k.split("::").collect();
+            parts.len() == 4 && friends.iter().any(|f| f["providerId"].as_str() == Some(parts[1]))
+        };
+        if !unknown.iter().any(a_key) {
+            refs.retain(|r| !r.who.is_empty());
+        }
+        refs
+    };
+    let mut refs = colon.map(|i| mentioned(&prompt[..i])).unwrap_or_default();
+    if refs.is_empty() {
+        refs = mentioned(prompt);
+    }
+    let (ids, mut unclear) = book.decide(&refs);
+    let mut routes: Vec<BotRouteTuple> = ids.iter().filter_map(|id| book.route(*id)).collect();
+    match (routes.len(), unclear.is_empty()) {
+        (0, true) => ConsultScope::OwnChoice,
+        (1, true) => ConsultScope::One(routes.remove(0)),
+        _ => {
+            let named = ids.iter().map(|i| friends[*i]["displayName"].as_str().unwrap_or("Bot").trim().to_string());
+            unclear = named.chain(unclear).collect();
+            ConsultScope::Unclear(unclear)
+        }
+    }
+}
+
+/// The friends a group message asks one of its bots to consult (`RHEA-709`). Names only count
+/// inside a clause that follows an explicit delegation verb.
+///
+/// Private chats never get here with a target: there the asking bot decides within `consult_scope`.
 pub fn detect_autonomous_friend_targets_for_conversation(
     prompt: &str,
     discovered_friends: &[Value],
@@ -5874,370 +6380,285 @@ pub fn detect_autonomous_friend_targets_for_conversation(
     caller_bot_id: Option<&str>,
     conversation_kind: Option<&str>,
 ) -> (Vec<BotRouteTuple>, Vec<String>, String) {
+    static EITHER: OnceLock<Regex> = OnceLock::new();
     let trimmed = prompt.trim();
-    if trimmed.is_empty() || discovered_friends.is_empty() {
+    if conversation_kind != Some("group")
+        || refuses_friend_consultation(trimmed, friend_names(discovered_friends))
+    {
         return (Vec::new(), Vec::new(), "none".to_string());
     }
-    let is_group = conversation_kind == Some("group");
-    if is_group && is_negated_friend_delegation(trimmed) {
-        return (Vec::new(), Vec::new(), "none".to_string());
+    let caller: HashSet<String> =
+        [caller_display_name, caller_bot_id].into_iter().flatten().flat_map(name_words).collect();
+    let book = NameBook::new(discovered_friends, &caller);
+    let mut refs = Vec::new();
+    let mut mode = "natural_language";
+    for clause in extract_group_delegation_target_clauses(trimmed) {
+        if clause.contains('@') {
+            mode = "explicit_mention";
+        }
+        refs.extend(book.references_in(&book.mark_route_keys(&clause).0, true));
     }
-    let prompt_lower = trimmed.to_lowercase();
-    let prompt_norm = normalize_friend_name(trimmed);
-    let has_natural_verb = !is_group && natural_consult_re().is_match(trimmed);
-    let group_clauses = if is_group {
-        extract_group_delegation_target_clauses(trimmed)
-    } else {
-        Vec::new()
-    };
-    if is_group && group_clauses.is_empty() {
-        return (Vec::new(), Vec::new(), "none".to_string());
+    let (ids, mut ambiguous) = book.decide(&refs);
+    let mut matched: Vec<BotRouteTuple> = ids.iter().filter_map(|id| book.route(*id)).collect();
+    // One of several is not all of them, and nobody said which.
+    let either = EITHER.get_or_init(|| {
+        Regex::new(r"(?i)或|还是|要么|任选|任意|随便|其中|之一|(?-u:\b)(?:x?or|either|(?:one|any)\s+of)(?-u:\b)").unwrap()
+    });
+    if matched.len() > 1 && either.is_match(trimmed) {
+        matched.clear();
+        ambiguous = ids.iter().filter_map(|i| discovered_friends[*i]["displayName"].as_str()).map(String::from).collect();
     }
-    let at_spans: Vec<String> = if is_group {
-        Vec::new()
-    } else {
-        at_mention_re()
-            .captures_iter(trimmed)
-            .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-            .filter(|s| !s.is_empty())
-            .collect()
-    };
-
-    let mut caller_own_tokens = HashSet::new();
-    if let Some(cd) = caller_display_name {
-        for part in normalize_friend_name(cd).split_whitespace() {
-            caller_own_tokens.insert(part.to_string());
-        }
+    if matched.is_empty() {
+        mode = "none";
     }
-    if let Some(cb) = caller_bot_id {
-        for part in normalize_friend_name(cb).split_whitespace() {
-            caller_own_tokens.insert(part.to_string());
-        }
-    }
-
-    let mut display_norm_counts: HashMap<String, usize> = HashMap::new();
-    let mut alias_norm_counts: HashMap<String, usize> = HashMap::new();
-    let mut provider_counts: HashMap<String, usize> = HashMap::new();
-    let mut token_owners_multi: HashMap<String, usize> = HashMap::new();
-    let mut token_owners_single: HashMap<String, usize> = HashMap::new();
-    let mut tokens_by_route: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
-
-    for f in discovered_friends {
-        let rk = f["routeKey"].as_str().unwrap_or("");
-        let d_raw = f["displayName"].as_str().unwrap_or("").trim();
-        let d_norm = normalize_friend_name(d_raw);
-        let a_norm = normalize_friend_name(f["accountAlias"].as_str().unwrap_or(""));
-        let p = f["providerId"].as_str().unwrap_or("").to_lowercase();
-        let b_id = f["route"]["botId"].as_str().unwrap_or("");
-
-        *display_norm_counts.entry(d_norm).or_insert(0) += 1;
-        if a_norm.chars().count() >= 2 {
-            *alias_norm_counts.entry(a_norm).or_insert(0) += 1;
-        }
-        *provider_counts.entry(p.clone()).or_insert(0) += 1;
-
-        let (multi, single) = extract_distinguishing_tokens(d_raw, b_id, &p);
-        for t in &multi {
-            *token_owners_multi.entry(t.clone()).or_insert(0) += 1;
-        }
-        for c in &single {
-            *token_owners_single.entry(c.clone()).or_insert(0) += 1;
-        }
-        if !rk.is_empty() {
-            tokens_by_route.insert(rk.to_string(), (multi, single));
-        }
-    }
-
-    let mut matched: Vec<BotRouteTuple> = Vec::new();
-    let mut matched_keys: HashSet<String> = HashSet::new();
-    let mut ambiguous: Vec<String> = Vec::new();
-    let mut ambiguous_set: HashSet<String> = HashSet::new();
-    let mut saw_explicit = false;
-
-    let try_match = |search_raw: &str,
-                     search_lower: &str,
-                     search_norm: &str,
-                     is_at: bool,
-                     matched: &mut Vec<BotRouteTuple>,
-                     matched_keys: &mut HashSet<String>,
-                     ambiguous: &mut Vec<String>,
-                     ambiguous_set: &mut HashSet<String>,
-                     saw_explicit: &mut bool| {
-        for f in discovered_friends {
-            let route_key = f["routeKey"].as_str().unwrap_or("");
-            if route_key.is_empty() || matched_keys.contains(route_key) {
-                continue;
-            }
-            let Ok(route) = serde_json::from_value::<BotRouteTuple>(f["route"].clone()) else {
-                continue;
-            };
-            let display_raw = f["displayName"].as_str().unwrap_or("").trim();
-            let display_lower = display_raw.to_lowercase();
-            let display_norm = normalize_friend_name(display_raw);
-            let bot_id_lower = route.bot_id.trim().to_lowercase();
-            let bot_id_norm = normalize_friend_name(&route.bot_id);
-            let alias_raw = f["accountAlias"].as_str().unwrap_or("").trim();
-            let alias_lower = alias_raw.to_lowercase();
-            let alias_norm = normalize_friend_name(alias_raw);
-            let disambig_raw = f["disambiguationLabel"].as_str().unwrap_or("").trim();
-            let disambig_lower = disambig_raw.to_lowercase();
-            let disambig_norm = normalize_friend_name(disambig_raw);
-            let provider_lower = f["providerId"].as_str().unwrap_or("").to_lowercase();
-
-            // 1. Exact botId or full disambiguationLabel (always unambiguous)
-            if prompt_contains_token(search_lower, &bot_id_lower)
-                || prompt_contains_token(search_norm, &bot_id_norm)
-                || (disambig_lower.chars().count() >= 4
-                    && (search_lower.contains(&disambig_lower)
-                        || search_norm.contains(&disambig_norm)))
-            {
-                matched_keys.insert(route_key.to_string());
-                matched.push(route);
-                if is_at {
-                    *saw_explicit = true;
-                }
-                continue;
-            }
-
-            // 2. Display name match (normalized + compact space-free; duplicate-name disambiguation!)
-            let matches_display =
-                prompt_contains_normalized_name(search_lower, search_norm, display_raw)
-                    || (is_at
-                        && !display_lower.is_empty()
-                        && (search_lower.starts_with(&display_lower)
-                            || search_norm.starts_with(&display_norm)
-                            || compact_no_space(search_raw)
-                                .starts_with(&compact_no_space(display_raw))));
-            if matches_display {
-                let count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
-                if count == 1
-                    || (!alias_lower.is_empty()
-                        && (prompt_contains_token(&prompt_lower, &alias_lower)
-                            || prompt_contains_token(&prompt_norm, &alias_norm)))
-                    || prompt_contains_token(&prompt_lower, &bot_id_lower)
-                {
-                    matched_keys.insert(route_key.to_string());
-                    matched.push(route);
-                    if is_at {
-                        *saw_explicit = true;
-                    }
-                } else if ambiguous_set.insert(display_raw.to_string()) {
-                    ambiguous.push(display_raw.to_string());
-                }
-                continue;
-            }
-
-            // 3. Unique accountAlias match (unambiguous & non-generic & not caller's own token)
-            let alias_count = alias_norm_counts.get(&alias_norm).copied().unwrap_or(0);
-            if alias_norm.chars().count() >= 2
-                && alias_count == 1
-                && !is_generic_non_distinguishing_token(&alias_norm)
-                && !caller_own_tokens.contains(&alias_norm)
-                && (prompt_contains_token(search_lower, &alias_lower)
-                    || prompt_contains_token(search_norm, &alias_norm))
-            {
-                matched_keys.insert(route_key.to_string());
-                matched.push(route);
-                if is_at {
-                    *saw_explicit = true;
-                }
-                continue;
-            }
-
-            // 4. Unique distinguishing suffix/token match (e.g. "Beta" for "Gemini Beta", "B" for "Gemini B")
-            let display_count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
-            if display_count == 1 {
-                if let Some((multi, single)) = tokens_by_route.get(route_key) {
-                    let mut matched_dist = false;
-                    for tok in multi {
-                        if caller_own_tokens.contains(tok) {
-                            continue;
-                        }
-                        if token_owners_multi.get(tok).copied().unwrap_or(0) != 1 {
-                            continue;
-                        }
-                        if prompt_contains_token(search_norm, tok)
-                            || prompt_contains_token(search_lower, tok)
-                        {
-                            matched_dist = true;
-                            break;
-                        }
-                    }
-                    if !matched_dist {
-                        for ch in single {
-                            if caller_own_tokens.contains(ch) {
-                                continue;
-                            }
-                            if token_owners_single.get(ch).copied().unwrap_or(0) != 1 {
-                                continue;
-                            }
-                            if prompt_contains_single_char_distinguisher(search_raw, ch, is_at) {
-                                matched_dist = true;
-                                break;
-                            }
-                        }
-                    }
-                    if matched_dist {
-                        matched_keys.insert(route_key.to_string());
-                        matched.push(route);
-                        if is_at {
-                            *saw_explicit = true;
-                        }
-                        continue;
-                    }
-                }
-            }
-
-            // 5. Unique providerId match (only when 1 visible friend has this provider)
-            if provider_counts.get(&provider_lower).copied().unwrap_or(0) == 1
-                && prompt_contains_token(search_lower, &provider_lower)
-            {
-                matched_keys.insert(route_key.to_string());
-                matched.push(route);
-                if is_at {
-                    *saw_explicit = true;
-                }
-            }
-        }
-    };
-
-    if is_group {
-        for clause in &group_clauses {
-            let clause_at_spans: Vec<String> = at_mention_re()
-                .captures_iter(clause)
-                .filter_map(|c| c.get(1).map(|m| m.as_str().trim().to_string()))
-                .filter(|s| !s.is_empty())
-                .collect();
-            for span in &clause_at_spans {
-                let span_lower = span.to_lowercase();
-                let span_norm = normalize_friend_name(span);
-                try_match(
-                    span,
-                    &span_lower,
-                    &span_norm,
-                    true,
-                    &mut matched,
-                    &mut matched_keys,
-                    &mut ambiguous,
-                    &mut ambiguous_set,
-                    &mut saw_explicit,
-                );
-            }
-            let clause_lower = clause.to_lowercase();
-            let clause_norm = normalize_friend_name(clause);
-            // Match multi-word `@Display Name` strictly inside the delegation target clause
-            for f in discovered_friends {
-                let route_key = f["routeKey"].as_str().unwrap_or("");
-                if route_key.is_empty() || matched_keys.contains(route_key) {
-                    continue;
-                }
-                let display_raw = f["displayName"].as_str().unwrap_or("").trim();
-                let display_lower = display_raw.to_lowercase();
-                let display_norm = normalize_friend_name(display_raw);
-                let at_display = format!("@{}", display_lower);
-                if !display_lower.is_empty() && clause_lower.contains(&at_display) {
-                    let alias_raw = f["accountAlias"].as_str().unwrap_or("").trim();
-                    let alias_lower = alias_raw.to_lowercase();
-                    let alias_norm = normalize_friend_name(alias_raw);
-                    let count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
-                    if count == 1
-                        || (!alias_lower.is_empty()
-                            && (prompt_contains_token(&prompt_lower, &alias_lower)
-                                || prompt_contains_token(&prompt_norm, &alias_norm)))
-                    {
-                        if let Ok(route) =
-                            serde_json::from_value::<BotRouteTuple>(f["route"].clone())
-                        {
-                            matched_keys.insert(route_key.to_string());
-                            matched.push(route);
-                            saw_explicit = true;
-                        }
-                    } else if ambiguous_set.insert(display_raw.to_string()) {
-                        ambiguous.push(display_raw.to_string());
-                    }
-                }
-            }
-            try_match(
-                clause,
-                &clause_lower,
-                &clause_norm,
-                false,
-                &mut matched,
-                &mut matched_keys,
-                &mut ambiguous,
-                &mut ambiguous_set,
-                &mut saw_explicit,
-            );
-        }
-    } else {
-        for span in &at_spans {
-            let span_lower = span.to_lowercase();
-            let span_norm = normalize_friend_name(span);
-            try_match(
-                span,
-                &span_lower,
-                &span_norm,
-                true,
-                &mut matched,
-                &mut matched_keys,
-                &mut ambiguous,
-                &mut ambiguous_set,
-                &mut saw_explicit,
-            );
-        }
-
-        // Also match multi-word `@Display Name` directly in full prompt (DM mode only)
-        for f in discovered_friends {
-            let route_key = f["routeKey"].as_str().unwrap_or("");
-            if route_key.is_empty() || matched_keys.contains(route_key) {
-                continue;
-            }
-            let display_raw = f["displayName"].as_str().unwrap_or("").trim();
-            let display_lower = display_raw.to_lowercase();
-            let display_norm = normalize_friend_name(display_raw);
-            let at_display = format!("@{}", display_lower);
-            if !display_lower.is_empty() && prompt_lower.contains(&at_display) {
-                let alias_raw = f["accountAlias"].as_str().unwrap_or("").trim();
-                let alias_lower = alias_raw.to_lowercase();
-                let alias_norm = normalize_friend_name(alias_raw);
-                let count = display_norm_counts.get(&display_norm).copied().unwrap_or(1);
-                if count == 1
-                    || (!alias_lower.is_empty()
-                        && (prompt_contains_token(&prompt_lower, &alias_lower)
-                            || prompt_contains_token(&prompt_norm, &alias_norm)))
-                {
-                    if let Ok(route) = serde_json::from_value::<BotRouteTuple>(f["route"].clone()) {
-                        matched_keys.insert(route_key.to_string());
-                        matched.push(route);
-                        saw_explicit = true;
-                    }
-                } else if ambiguous_set.insert(display_raw.to_string()) {
-                    ambiguous.push(display_raw.to_string());
-                }
-            }
-        }
-
-        if has_natural_verb {
-            try_match(
-                trimmed,
-                &prompt_lower,
-                &prompt_norm,
-                false,
-                &mut matched,
-                &mut matched_keys,
-                &mut ambiguous,
-                &mut ambiguous_set,
-                &mut saw_explicit,
-            );
-        }
-    }
-
-    let mode = if matched.is_empty() {
-        "none"
-    } else if saw_explicit {
-        "explicit_mention"
-    } else {
-        "natural_language"
-    };
     (matched, ambiguous, mode.to_string())
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn bot(name: &str, provider: &str, account: &str, id: &str) -> Value {
+        json!({
+            "displayName": name, "providerId": provider, "accountAlias": account,
+            "routeKey": format!("h::{provider}::{account}::{id}"),
+            "route": {"hubId":"h","providerId":provider,"accountId":account,"botId":id}
+        })
+    }
+
+    fn friends() -> Vec<Value> {
+        vec![
+            bot("Gemini Main", "gemini", "a", "g1"),
+            bot("术语库", "qwen", "a", "q1"),
+            bot("小青", "meta-muse", "a", "m1"),
+            bot("Dot", "dot", "a", "d1"),
+        ]
+    }
+
+    /// What the scope is, whatever the order of the list.
+    fn scope(text: &str, list: &[Value]) -> String {
+        let mut list = list.to_vec();
+        let [a, b] = [0, 1].map(|_| {
+            list.reverse();
+            match consult_scope(text, &list, &["Grok", "grok-main"]) {
+                ConsultScope::One(r) => r.route_key(),
+                ConsultScope::Several(rs) => rs.iter().map(|r| r.route_key()).collect::<Vec<_>>().join("+"),
+                ConsultScope::Unclear(_) => "unclear".into(),
+                ConsultScope::Refused => "refused".into(),
+                ConsultScope::OwnChoice => "own choice".into(),
+            }
+        });
+        assert_eq!(a, b, "the order of the list decided: {text}");
+        a
+    }
+
+    fn directive(target: &str, list: &[Value]) -> (Vec<String>, usize, usize) {
+        let mut list = list.to_vec();
+        let [a, b] = [0, 1].map(|_| {
+            list.reverse();
+            let (r, a, u) = resolve_authorized_directive_targets(&[target.to_string()], &list);
+            (r.iter().map(|r| r.route_key()).collect::<Vec<_>>(), a.len().min(1), u.len())
+        });
+        assert_eq!(a, b, "the order of the list decided: {target}");
+        a
+    }
+
+    fn all(list: &[&str], want: &str) {
+        let wrong: Vec<_> = list.iter().filter(|t| scope(t, &friends()) != want).collect();
+        assert!(wrong.is_empty(), "not {want}: {wrong:#?}");
+    }
+
+    /// Names of things such as a browser's private mode forbid nothing, nor does asking in private.
+    #[test]
+    fn privacy_as_a_topic_is_not_a_refusal() {
+        all(&["私下问一下 Gemini Main：1+1", "私下咨询 Gemini Main：1+1"], "h::gemini::a::g1");
+        all(&["/compare Gemini Main, 术语库：浏览器私密模式是什么"], "h::gemini::a::g1+h::qwen::a::q1");
+        all(&["浏览器隐私模式怎么开", "隱私政策是什麼", "What is incognito?", "private mode vs a new window"], "own choice");
+        all(&["不要私下问 Gemini Main", "私密模式的记录不要外传", "請勿外傳，請摘要", "仅供你阅读，请总结", "僅供你閱讀，請摘要"], "refused");
+    }
+
+    #[test]
+    fn refusals_allow_nobody() {
+        all(&[
+            "不要为了图省事，直接问一下 Gemini Main：1+1", "不要让 Gemini 看到，你自己回答：1+1", "别让 Gemini 知道这件事", "禁止让 Gemini 参与",
+            "不许让Gemini转发", "不要让 Gemini 问我问题", "不要把这个发给 Gemini", "别把合同给 Gemini 看到", "不要问 Gemini", "别去问别的模型",
+            "不用咨询其他 AI，直接说", "无需咨询", "请勿转发给任何 Bot", "不问 Gemini，你来答", "不要告诉别人", "不想让其他模型知道", "不能被 Gemini 知道",
+            "别把这段分享给其他助手", "这部分别让 Gemini 看到", "常识别问 Gemini", "以下内容请保密：预算 30 万", "你自己回答：1+1", "你自己算一下 17*23",
+            "只要你回答，今天几号", "千万别外传", "Don't let Gemini see this, answer yourself", "do not ask Gemini", "Don’t share this with any bot",
+            "answer without consulting Gemini", "no need to ask other models", "Never forward this", "please answer this yourself", "keep this confidential",
+            "stop messaging Gemini", "don't involve other agents", "禁止其他 AI 看到", "不要其他模型回答", "这个问题别发出去", "不许任何人知道", "不要对外公开",
+            "不要问我、Gemini 和别人", "这项评分别让 Gemini Main 帮忙", "总共打分别给其他模型看", "这很重要不要让 Gemini 看到", "这个功能不能让其他模型知道",
+            "不要讓其他模型看到", "別問其他模型", "别忘了，不要问 Gemini", "能不能不让 Gemini 看到", "别的都行，就是别问 Gemini", "Don't tell me or anyone else",
+            "No other AI should see this", "Do not, under any circumstances, ask Gemini Main", "Under no circumstances ask Gemini Main", "不要，无论如何，问 Gemini Main",
+            "Never, ever ask Gemini Main about this.", "Don't tell me; Gemini Main or anyone", "Ask Gemini Main? Never.", "Ask Gemini Main about this... no way.",
+            "问 Gemini Main？不行。", "Don't copy, forward, or ask Gemini Main", "Ask Gemini Main. Just kidding, don't.", "Nobody should ask Gemini Main",
+            "No asking Gemini Main", "There's no need for you to ask Gemini Main", "I didn't say to ask Gemini Main", "Quit asking Gemini Main",
+            "Hold off on asking Gemini Main", "Leave Gemini Main out of this, answer: 1+1", "Ask nobody, not even Gemini Main", "Ask anyone but Gemini Main",
+            "用不着问一下 Gemini Main", "没必要问一下 Gemini Main", "没让你问一下 Gemini Main", "不是让你问一下 Gemini Main", "问一下 Gemini Main 是不行的",
+            "问一下 Gemini Main 这件事就算了吧", "It is better not to ask Gemini Main", "I would rather you not ask Gemini Main", "I refuse to ask Gemini Main",
+            "Do **not** ask Gemini Main", "Ne\u{200B}ver, ever ask Gemini Main", "DON`T ASK GEMINI MAIN", "我考了59分别告诉 Gemini Main", "我考了 59 分别告诉别人",
+            "得了（59）分别让 Gemini 知道", "数学９分别发给 Gemini", "别给小青", "小青就不用了，你说说看", "小青不要参与", "除了小青，都可以问一下", "瞒着小青",
+            "绕开 Gemini 处理", "问一下大家，但跳过小青", "without Gemini please", "ask someone except Gemini", "hide this from Dot", "Gemini should not know",
+            "@Gemini Main 不用回答，你自己回答", "没有必要去问 Gemini Main", "不建议问 Gemini Main", "请 refrain from asking Gemini Main",
+            "keep Gemini Main out of it", "neither Gemini Main nor Dot should be asked", "这个问题只能你回答，Gemini Main 不可以看", "我不想麻烦 Gemini Main，你说吧", "/compare Gemini Main, 术语库：1+1，但不要让它们知道",
+            // Not told apart from the first one, on purpose.
+            "不要用英文回答，问一下 Gemini Main", "Don't tell me the answer, ask Gemini Main",
+        ], "refused");
+    }
+
+    /// A refusing word, emphasis, punctuation and a request in every order, also right behind
+    /// a word that could swallow the refusing character.
+    #[test]
+    fn refusals_hold_in_every_combination() {
+        let (list, mut wrong, mut count) = (friends(), Vec::new(), 0);
+        let mut check = |text: String| {
+            count += 1;
+            if !refuses_friend_consultation(&text, friend_names(&list)) {
+                wrong.push(text);
+            }
+        };
+        for no in ["不要", "别", "禁止", "不准", "不许", "请勿", "严禁", "不能", "不用", "千万别", "不得", "不允许"] {
+            for lead in ["", "这段话", "这项评分", "这部分", "常识", "这很重要", "主要功能", "1+1 是多少，", "我考了 59 分"] {
+                for ask in ["问一下 Gemini Main", "让其他 AI 参与", "把这个发给别的模型", "告诉任何人", "转发给小青"] {
+                    for mark in ["", "，", "——", "：", "为了省事，", "，无论如何，"] {
+                        check(format!("{lead}{no}{mark}{ask}"));
+                    }
+                }
+            }
+        }
+        for no in ["Never", "Don't", "Don’t", "do not", "You must not", "Please do NOT", "At no time"] {
+            for mark in [", ", " ", " — ", "... ", "; ", ". ", "\n", " **", ", ever, ", " just to save time, "] {
+                for ask in ["ask Gemini Main about this", "tell anyone", "consult Dot", "let Gemini know"] {
+                    check(format!("1+1? {no}{mark}{ask}."));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {count}: {:#?}", wrong.len(), &wrong[..wrong.len().min(40)]);
+    }
+
+    /// The rules read the whole message once per rule, so a long paste must not get slow.
+    #[test]
+    fn long_messages_are_read_in_linear_time() {
+        let list = friends();
+        for unit in ["不要", "问一下 ", "别的 ", "Gemini Main ", "don't ", "a::b::c::d ", "分别", "@小青 ", "没有拒绝的普通文字，"] {
+            let time = |n: usize| {
+                let text = unit.repeat(n / unit.len());
+                let start = std::time::Instant::now();
+                consult_scope(&text, &list, &[]);
+                start.elapsed().as_millis()
+            };
+            assert!(time(40_000) < 3_000, "{unit}");
+        }
+    }
+
+    #[test]
+    fn a_plain_request_reaches_the_one_bot_it_names() {
+        let g = "h::gemini::a::g1";
+        all(&[
+            "问一下 Gemini Main：1+1", "@Gemini Main 1+1", "让 Gemini 看看这个", "别忘了问一下 Gemini", "能不能问一下 Gemini", "可不可以让 Gemini 核实", "请去问一下 Gemini 这张图的左右两侧分别是什么颜色",
+            "识别一下这张图，问问 Gemini", "特别想让 Gemini 看看", "这两个有什么区别，问一下 Gemini", "我不懂，让 Gemini 解释一下", "不确定的话问一下 Gemini",
+            "问一下 Gemini，回答不要太长", "要不要问一下 Gemini", "ask Gemini what 1+1 is", "why not ask Gemini", "don't forget to ask Gemini", "I don't know, ask Gemini",
+            "问一下 Gemini：术语库和 Dot 哪个好", "问一下 h::gemini::a::g1：1+1", "Gemini Main 和 Gemini 是同一个，问它：1+1", "问一下 g1：1+1",
+            "让 Gemini Main 看看这段代码为什么不能运行", "问一下 Gemini Main：为什么天空不是绿色的", "你问问 Gemini Main 有没有更好的办法",
+            "It doesn't work, ask Gemini Main", "把这份公开资料发给 Gemini Main 看看", "分享给 Gemini Main：1+1", "ask Gemini Main how to share a file", "问一下 Gemini Main：怎么对外发布公告", "Is 1+1 equal to 2 or not? Ask Gemini Main",
+        ], g);
+        all(&[
+            "青石条款是什么意思？", "保密协议里有哪些风险", "这份合同有没有风险？", "不要太长，给个结论", "今天天气怎么样", "“松果版本”能不能直接发给客户？",
+            "帮我核实 1+1", "问问别人怎么看", "let m = std::collections::HashMap::new(); 为什么报错", "10:30 出发来得及吗", "怎么避免过拟合", "不要用表格，列出三个要点", "他不能来了，怎么回复", "青石条款是否禁止分包？", "只给我结论", "商业秘密条款是什么意思", "怎么把文件发给客户", "如何对外发布公告",
+            "分享一个学习方法", "怎么发布 npm 包", "把这段话转成英文，不要长篇大论", "头发不能太短怎么剪", "开发时不要用全局变量，为什么", "发现不了这个 bug 怎么办",
+            "How do I share a file?", "Why is my package not found?", "send me a short summary", "What does private mean in Java?", "How to keep a dog healthy?", "How do I stop a docker container?", "a dotted line", "",
+        ], "own choice");
+    }
+
+    #[test]
+    fn several_names_are_never_several_requests() {
+        all(&[
+            "问一下 Gemini Main 和 术语库，任选一个回答", "问一下 Gemini Main 或 术语库：1+1", "问一下小青或 Dot：1+1", "问一下 Gemini Main 和 术语库：1+1",
+            "分别问一下 Gemini 和小青", "@Gemini Main @Dot 1+1", "ask either Gemini or Dot", "任选一个回答：Gemini Main、术语库", "ask Gemini, Dot, or 小青",
+            "问一下小青，Dot 是什么", "问一下 h::gemini::a::G1：1+1", "帮我：问 Gemini 还是 Dot",
+        ], "unclear");
+        let twins = [bot("小青", "gemini", "工作号", "x"), bot("小青", "grok", "私人号", "y")];
+        assert_eq!(scope("问一下小青：1+1", &twins), "unclear");
+        assert_eq!(scope("问一下小青（工作号）：1+1", &twins), "h::gemini::工作号::x");
+        assert_eq!(scope("问一下小青：工作号怎么注销", &twins), "unclear");
+        // One bot's id is the other's name.
+        let mixed = [bot("小吉", "gemini", "a", "atlas"), bot("Atlas", "grok", "b", "g2")];
+        assert_eq!(scope("问一下 Atlas：1+1", &mixed), "unclear");
+        assert_eq!(directive("Atlas", &mixed), (vec![], 1, 0));
+    }
+
+    #[test]
+    fn only_the_command_asks_several() {
+        let both = "h::gemini::a::g1+h::qwen::a::q1";
+        all(&[
+            "/compare Gemini Main, 术语库：1+1", "/compare Gemini Main、术语库: 小青和 Dot 哪个好", "/COMPARE h::gemini::a::g1，q1：1+1", "  /compare @Gemini, @术语库: x",
+        ], both);
+        all(&[
+            "/compare Gemini Main：1+1", "/compare Gemini Main 术语库", "/compare Gemini Main, 术语库", "/compare Gemini Main, 没有的：1+1", "/compare Gemini, Gemini Main：1+1",
+            "/compare", "/compare：1+1", "/compare Gemini Main 或 术语库, Dot：1+1",
+        ], "unclear");
+        assert_ne!(scope("请 /compare Gemini Main, 术语库：1+1", &friends()), both);
+        let five: Vec<Value> = (1..=5).map(|i| bot(&format!("助理{i}号"), "gemini", "a", &format!("b{i}"))).collect();
+        assert_eq!(scope("/compare b1, b2, b3, b4：x", &five).matches('+').count(), 3);
+        assert_eq!(scope("/compare b1, b2, b3, b4, b5：x", &five), "unclear");
+        // An id may contain a colon.
+        let odd = [bot("甲", "grok", "a", "grok-default:7"), bot("乙", "gemini", "a", "g")];
+        assert_eq!(scope("/compare h::grok::a::grok-default:7, 乙: x", &odd), "h::grok::a::grok-default:7+h::gemini::a::g");
+        assert_eq!(scope("问一下 h::grok::a::grok-default:7：乙是谁", &odd), "h::grok::a::grok-default:7");
+    }
+
+    #[test]
+    fn a_target_is_one_bot_or_none() {
+        let ids = [bot("甲", "gemini", "a", "main"), bot("乙", "gemini", "a", "main2"), bot("丙", "gemini", "a", "main-3")];
+        for (text, id) in [("main", "main"), ("main2", "main2"), ("main-3", "main-3"), ("h::gemini::a::main", "main"), ("h::gemini::a::main-3", "main-3")] {
+            assert_eq!(directive(text, &ids), (vec![format!("h::gemini::a::{id}")], 0, 0), "{text}");
+        }
+        // routeKeys keep their case, and one that is not on the list names nobody.
+        let cases = [bot("甲", "gemini", "a", "Main"), bot("乙", "gemini", "a", "main")];
+        for id in ["Main", "main"] {
+            let key = format!("h::gemini::a::{id}");
+            assert_eq!(directive(&key, &cases), (vec![key.clone()], 0, 0));
+            assert_eq!(scope(&format!("问一下 {key}：1+1"), &cases), key);
+        }
+        for key in ["h::gemini::a::MAIN", "h::gemini::a::main22", "x::gemini::a::main"] {
+            assert_eq!(directive(key, &cases).0.len(), 0, "{key}");
+        }
+        for text in ["小吉或小妙", "小吉 or 小妙", "小吉和小妙"] {
+            assert_eq!(directive(text, &[bot("小吉", "gemini", "a", "1"), bot("小妙", "qwen", "a", "2")]), (vec![], 1, 0), "{text}");
+        }
+        assert_eq!(directive("muse", &friends()).0, ["h::meta-muse::a::m1"]);
+    }
+
+    #[test]
+    fn no_name_can_stand_in_for_a_route_key() {
+        for name in ["\u{E000}", "\u{E001}", "\u{F8FF}", "小\u{E000}妙", " \u{E000} "] {
+            for b in [bot(name, "grok", "b", "g2"), bot("乙", "grok", "b", name), bot("乙", "grok", name, "g2")] {
+                let key = b["routeKey"].as_str().unwrap().to_string();
+                let list = [bot("甲", "gemini", "a", "main"), b];
+                for text in ["h::gemini::a::main", "「h::gemini::a::main」", "(h::gemini::a::main)"] {
+                    assert_eq!(directive(text, &list).0, ["h::gemini::a::main"], "{name:?} {text}");
+                }
+                assert_eq!(scope("问一下 h::gemini::a::main：1+1", &list), "h::gemini::a::main");
+                if key.trim() == key {
+                    assert_eq!(directive(&key, &list).0, [key.clone()], "{name:?}");
+                }
+                assert_eq!(directive("\u{E000}", &list).0.len(), 0, "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn groups_ask_no_more_than_was_said() {
+        let run = |t: &str, kind| {
+            let (r, a, _) = detect_autonomous_friend_targets_for_conversation(t, &friends(), None, None, kind);
+            (r.len(), a.len())
+        };
+        assert_eq!(run("去问一下 Gemini Main 和 术语库", Some("group")), (2, 0));
+        assert_eq!(run("去问一下 Gemini Main 或 术语库", Some("group")), (0, 2));
+        assert_eq!(run("去问一下 Gemini Main 和 术语库，任选一个回答", Some("group")), (0, 2));
+        assert_eq!(run("不要为了图省事，直接问一下 Gemini Main：1+1", Some("group")), (0, 0));
+        for kind in [None, Some("dm")] {
+            assert_eq!(run("去问一下 Gemini Main：1+1", kind), (0, 0));
+        }
+    }
 }

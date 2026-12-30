@@ -1,0 +1,56 @@
+{
+  "reply": [
+    { "text": "[[BOTARK_MODE:REPLY]]\n你好", "body": "你好" },
+    { "text": "[[BOTARK_MODE:REPLY]]\r\n第一段\n\n第二段", "body": "第一段\n\n第二段" },
+    { "text": "[[BOTARK_MODE:REPLY]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}", "body": "{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}" },
+    { "text": "[[BOTARK_MODE:REPLY]]\n{note:1,/*中文*/x:2}", "body": "{note:1,/*中文*/x:2}" },
+    { "text": "[[BOTARK_MODE:REPLY]]\n{note:1,targets/*a*/:[\"A\"],question/*b*/:\"…\"}", "body": "{note:1,targets/*a*/:[\"A\"],question/*b*/:\"…\"}" },
+    { "text": "[[BOTARK_MODE:REPLY]]\n[[BOTARK_FRIEND_DM]]{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}[[/BOTARK_FRIEND_DM]]", "body": "[[BOTARK_FRIEND_DM]]{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}[[/BOTARK_FRIEND_DM]]" },
+    { "text": "[[BOTARK_MODE:REPLY]]\n```json\n{\"action\":\"friend_dm\"} // 😀 注释\n```", "body": "```json\n{\"action\":\"friend_dm\"} // 😀 注释\n```" },
+    { "text": "[[BOTARK_MODE:REPLY]]\n说明：\n[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}", "body": "说明：\n[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}" }
+  ],
+  "silent": [
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{note:1,/*中文*/x:2}",
+    "[[BOTARK_MODE:CONSULT]]\n[[BOTARK_MODE:REPLY]]\n正文",
+    " [[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}",
+    "\n[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}",
+    "\n[[BOTARK_MODE:REPLY]]\n正文",
+    "{\"targ\\u0065ts\":[\"资料员\"],\"question\":\"青石条款？\"}",
+    "{\"targets\":[\"资料员\"],\"instruction\":\"青石条款？\"}",
+    "只有正文",
+    "[[BOTARK_MODE:OTHER]]\n正文",
+    "[[BOTARK_MODE:REPLY]] 正文在同一行",
+    " [[BOTARK_MODE:REPLY]]\n正文",
+    "[[botark_mode:reply]]\n正文",
+    "[[BOTARK_MODE:REPLY]]x\n正文",
+    "好的\n[[BOTARK_MODE:REPLY]]\n正文",
+    "[[BOTARK_FRIEND_DM]]{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}[[/BOTARK_FRIEND_DM]]"
+  ],
+  "obeyed": [
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}",
+    "[[BOTARK_MODE:CONSULT]]\r\n{\n  \"question\": \"\\u9752石条款？\",\n  \"targets\": [\"资料员\"]\n}\n"
+  ],
+  "malformed": [
+    "[[BOTARK_MODE:CONSULT]]",
+    "[[BOTARK_MODE:CONSULT]]\n",
+    "[[BOTARK_MODE:CONSULT]]{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{note:1,/*中文*/x:2}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],/*中文*/\"question\":\"青石条款？\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"} // 完",
+    "[[BOTARK_MODE:CONSULT]]\n{'targets':['资料员'],'question':'青石条款？'}",
+    "[[BOTARK_MODE:CONSULT]]\n{targets:[\"资料员\"],question:\"青石条款？\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\",}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"青石条款？\"}{\"targets\":[\"小青\"],\"question\":\"x\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"targets\":[\"小青\"],\"question\":\"x\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\"x\",\"maxTargets\":9}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":\"资料员\",\"question\":\"x\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[],\"question\":\"x\"}",
+    "[[BOTARK_MODE:CONSULT]]\n{\"targets\":[\"资料员\"],\"question\":\" \"}",
+    "[[BOTARK_MODE:CONSULT]]\n[[\"资料员\"],\"青石条款？\",null]",
+    "[[BOTARK_MODE:CONSULT]]\n \t\r\n[[\"资料员\"],\"青石条款？\"]",
+    "[[BOTARK_MODE:CONSULT]]\n[{\"targets\":[\"资料员\"],\"question\":\"x\"}]",
+    "[[BOTARK_MODE:CONSULT]]\n我去问一下资料员\n{\"targets\":[\"资料员\"],\"question\":\"x\"}",
+    "[[BOTARK_MODE:CONSULT]]\n```json\n{\"targets\":[\"资料员\"],\"question\":\"x\"}\n```"
+  ]
+}
