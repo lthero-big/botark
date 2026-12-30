@@ -453,16 +453,20 @@ export function FriendCollabRunCard({
   const mediaPresentation = resolveCollabMediaPresentation(run)
   const isActive = isFriendCollabRunActive(run.state)
   const resultUnknown = isCollabRunResultUnknown(run)
+  const checkingDelivery = !resultUnknown && run.deliveryUnverified === true
   const isError =
-    resultUnknown ||
-    run.state === 'failed' ||
-    run.state === 'timeout' ||
-    run.state === 'revoked_cancelled' ||
-    run.state === 'node_offline' ||
-    mediaPresentation.isErrorStatus
+    !checkingDelivery &&
+    (resultUnknown ||
+      run.state === 'failed' ||
+      run.state === 'timeout' ||
+      run.state === 'revoked_cancelled' ||
+      run.state === 'node_offline' ||
+      mediaPresentation.isErrorStatus)
   const statusText = resultUnknown
     ? '结果未知'
-    : mediaPresentation.isErrorStatus && run.state === 'completed'
+    : checkingDelivery
+      ? '正在核对送达状态'
+      : mediaPresentation.isErrorStatus && run.state === 'completed'
       ? mediaPresentation.status === 'source_deleted'
         ? '源附件已失效'
         : mediaPresentation.status === 'denied'
@@ -641,7 +645,7 @@ export function FriendCollabRunCard({
             </p>
           )}
 
-          {!resultUnknown && (run.errorMessage || run.errorCode) && (
+          {!resultUnknown && !checkingDelivery && (run.errorMessage || run.errorCode) && (
             <div
               role="alert"
               className="space-y-1 rounded-lg bg-status-error/10 px-2.5 py-1.5 text-[11.5px] text-status-error-ink"
@@ -739,7 +743,7 @@ export function FriendCollabRunCard({
             )}
           </div>
 
-          {!resultUnknown && (
+          {!resultUnknown && !checkingDelivery && (
             <dl className="flex flex-wrap gap-x-3 gap-y-1 border-t border-line/60 pt-1.5 font-mono text-[10px] text-ink-faint">
               <span>runId: {run.runId}</span>
               <span>threadId: {run.collabThreadId}</span>
@@ -971,7 +975,7 @@ export function CollabHistoryDrawer({
   }
 
   const handleRetryFromDrawer = async (runId: string) => {
-    await retryFriendCollabRun(runId)
+    await retryFriendCollabRun(runId, undefined, selectedThreadId ?? undefined)
     if (selectedThreadId) await loadDetail(selectedThreadId)
   }
 

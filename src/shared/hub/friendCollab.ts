@@ -301,7 +301,8 @@ type RunOutcomeFields = Pick<
   'state' | 'errorCode' | 'outboundMessageId' | 'retryable' | 'deliveryUnverified'
 >
 
-function wasDefinitelyRefused(run: RunOutcomeFields): boolean {
+/** The target certainly did not accept the request. */
+export function isCollabRunRefused(run: Pick<FriendCollabRun, 'state' | 'errorCode'>): boolean {
   return run.state === 'failed' && NOT_ACCEPTED_ERROR_CODES.has(run.errorCode ?? '')
 }
 
@@ -309,12 +310,16 @@ function wasDefinitelyRefused(run: RunOutcomeFields): boolean {
 export function isCollabRunResultUnknown(run: RunOutcomeFields): boolean {
   if (run.errorCode === 'CONSULT_RESULT_UNKNOWN') return true
   if (isFriendCollabRunActive(run.state) || run.state === 'completed') return false
-  return Boolean(run.outboundMessageId) && !wasDefinitelyRefused(run)
+  return Boolean(run.outboundMessageId) && !isCollabRunRefused(run)
 }
 
 export function canRetryCollabRun(run: RunOutcomeFields): boolean {
-  if (!run.retryable || isFriendCollabRunActive(run.state) || isCollabRunResultUnknown(run)) return false
-  return !run.deliveryUnverified || wasDefinitelyRefused(run)
+  return (
+    run.retryable &&
+    !run.deliveryUnverified &&
+    !isFriendCollabRunActive(run.state) &&
+    !isCollabRunResultUnknown(run)
+  )
 }
 
 /**

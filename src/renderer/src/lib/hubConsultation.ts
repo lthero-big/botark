@@ -101,8 +101,9 @@ function rejection(code: string | undefined): Outcome {
     case 'NODE_OFFLINE':
     case 'NODE_HEARTBEAT_TIMEOUT':
     case 'EXECUTION_NODE_OFFLINE':
-    case 'EXECUTION_NODE_DEGRADED':
       return { label: '离线', detail: '执行设备离线，没有发送请求。' }
+    case 'EXECUTION_NODE_DEGRADED':
+      return { label: '节点异常', detail: '执行设备状态异常，没有发送请求。' }
     default:
       return { label: '未发送', detail: '暂时无法咨询，没有发送请求。' }
   }

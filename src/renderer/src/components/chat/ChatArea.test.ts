@@ -1166,6 +1166,7 @@ describe('ChatArea Hub delegation conversation binding (RHEA-862)', () => {
     const route = parseRouteKeyTuple(routeKey)
     const originalOpen = useHubConnectionStore.getState().openDirectDm
     const originalWs = useHubConnectionStore.getState().wsStatus
+    if (!document.querySelector) Object.assign(document, { querySelector: () => null })
     const openDirectDm = vi.fn<typeof originalOpen>(async () => ({ ok: false, error: 'offline' }))
     useUnifiedSurfaceStore.setState({ activeSurface: 'bot' })
     useBotStore.setState({
@@ -1218,11 +1219,11 @@ describe('ChatArea Hub delegation conversation binding (RHEA-862)', () => {
       expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('bot')
 
       openDirectDm.mockImplementation(async ({ shouldActivate }) => {
-        expect(shouldActivate?.('conv-synced')).toBe(true)
+        expect(shouldActivate?.()).toBe(true)
         useHubConnectionStore.setState((st) => ({
           scopedData: { [SCOPE_KEY_A]: { ...st.scopedData[SCOPE_KEY_A]!, activeConversationId: 'conv-synced' } }
         }))
-        return { ok: true, conversationId: 'conv-synced', created: false }
+        return { ok: true, conversationId: 'conv-synced', created: false, activated: true }
       })
       await click()
       expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')

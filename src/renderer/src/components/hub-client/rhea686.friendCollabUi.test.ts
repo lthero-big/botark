@@ -890,7 +890,11 @@ describe('RHEA-686 Upgraded Collapsible Card, Ordinary List Denoising & History 
         })
       )
       const id = 'collab-history-run-card-fcr_unknown_1'
-      await vi.waitFor(() => act(async () => expect(findByTestId(container, id)).toBeDefined()))
+      await vi.waitFor(async () => {
+        // A failed assertion inside `act` would keep React from rendering what has loaded.
+        await act(async () => { await new Promise((r) => setTimeout(r, 5)) })
+        expect(findByTestId(container, id)).toBeDefined()
+      })
       act(() => clickNode(findByTestId(container, 'collab-history-run-card-toggle-fcr_unknown_1')!))
       expectUnknown(findByTestId(container, id)!)
     })
@@ -912,13 +916,84 @@ describe('RHEA-686 Upgraded Collapsible Card, Ordinary List Denoising & History 
       expect(posts).toHaveLength(1)
     })
 
+    it('says delivery is being checked, without raw fields, until a full read arrives', () => {
+      const run = { ...sentThenTimedOut, outboundMessageId: undefined, deliveryUnverified: true, stageLabel: '超时，可重试' }
+      const card = (r: typeof run) =>
+        mount(createElement(FriendCollabRunCard, { run: r, defaultOpen: true, onRetryRun: vi.fn(async () => undefined) }))
+          .container.textContent
+      const shown = card(run)
+      expect(shown).toContain('正在核对送达状态')
+      for (const hidden of ['可重试', '重试本轮', 'UPSTREAM_TIMEOUT', 'raw upstream', 'fcr_']) expect(shown).not.toContain(hidden)
+      expect(card({ ...run, deliveryUnverified: false })).toContain('重试本轮')
+    })
+
+    describe('a run the store has not loaded', () => {
+      const unsent = { ...sentThenTimedOut, runId: 'fcr_unsent', outboundMessageId: undefined }
+      const thread = makeThread()
+      const setup = (opts: { detailOk?: boolean; onDetail?: () => void } = {}) => {
+        seedHubStore({ collabThreads: [thread], collabRuns: [] })
+        const posts: string[] = []
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+          const url = String(input)
+          if (url.includes('/retry')) posts.push(url)
+          if (url.includes('/collab/threads/cth_')) {
+            opts.onDetail?.()
+            if (opts.detailOk === false) return new Response(JSON.stringify({ ok: false, code: 'X' }), { status: 503 })
+            return new Response(JSON.stringify({ ok: true, thread, runs: [sentThenTimedOut, unsent] }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ ok: true, run: unsent, runs: [], threads: [] }), { status: 200 })
+        })
+        return posts
+      }
+      const retry = (id: string, threadId?: string) =>
+        useHubConnectionStore.getState().retryFriendCollabRun(id, undefined, threadId)
+      const cached = () => useHubConnectionStore.getState().getActiveScopedData()!.collabRuns ?? []
+
+      it('is looked up first: possibly delivered is blocked, never sent is retried', async () => {
+        const posts = setup()
+        expect(await retry('fcr_unknown_1', thread.collabThreadId)).toMatchObject({ ok: false, code: 'CONSULT_RESULT_UNKNOWN' })
+        expect(posts).toEqual([])
+        useHubConnectionStore.setState((s) => ({
+          scopedData: Object.fromEntries(Object.entries(s.scopedData).map(([k, v]) => [k, { ...v, collabRuns: [] }]))
+        }))
+        expect((await retry('fcr_unsent', thread.collabThreadId)).ok).toBe(true)
+        expect(posts).toHaveLength(1)
+      })
+
+      it('is not retried when it cannot be looked up', async () => {
+        const posts = setup({ detailOk: false })
+        expect(await retry('fcr_unsent', thread.collabThreadId)).toMatchObject({ ok: false, code: 'DELIVERY_UNVERIFIED' })
+        expect(await retry('fcr_unsent')).toMatchObject({ ok: false, code: 'DELIVERY_UNVERIFIED' })
+        expect(posts).toEqual([])
+      })
+
+      it('is not retried from another account when the user switches during the lookup', async () => {
+        const posts = setup({ onDetail: () => useHubConnectionStore.setState({ activeAccountId: 'someone-else' }) })
+        expect(await retry('fcr_unsent', thread.collabThreadId)).toMatchObject({ ok: false, code: 'SCOPE_CHANGED' })
+        expect(posts).toEqual([])
+      })
+
+      it('is kept from the thread detail, unless a live event was newer', async () => {
+        setup()
+        const newer = { ...unsent, state: 'completed' as const, updatedAtMs: unsent.updatedAtMs + 1 }
+        useHubConnectionStore.setState((s) => ({
+          scopedData: Object.fromEntries(Object.entries(s.scopedData).map(([k, v]) => [k, { ...v, collabRuns: [newer] }]))
+        }))
+        await useHubConnectionStore.getState().fetchCollabThreadDetailById(thread.collabThreadId)
+        expect(cached().find((r) => r.runId === 'fcr_unknown_1')?.outboundMessageId).toBe('msg_out_1')
+        expect(cached().find((r) => r.runId === 'fcr_unsent')?.state).toBe('completed')
+      })
+    })
+
     it('waits for a full read when a live event ends a run, because events omit whether it was sent', async () => {
       const active = makeRun({ runId: 'fcr_live', state: 'waiting_reply', updatedAtMs: 1 })
       const ended = { ...active, state: 'timeout' as const, retryable: true, isActive: false, updatedAtMs: 2 }
       const [run] = mergeCollabRunUpdate([active], ended as unknown as CollabRunUpdatedPayload, HUB_ID)
       expect(run!.deliveryUnverified).toBe(true)
       expect(canRetryCollabRun(run!)).toBe(false)
-      expect(canRetryCollabRun({ ...run!, state: 'failed', errorCode: 'DISPATCH_NOT_SENT' })).toBe(true)
+      const refused = { ...ended, state: 'failed' as const, errorCode: 'DISPATCH_NOT_SENT' }
+      const [refusedRun] = mergeCollabRunUpdate([active], refused as unknown as CollabRunUpdatedPayload, HUB_ID)
+      expect(canRetryCollabRun(refusedRun!)).toBe(true)
 
       seedHubStore({ collabRuns: [run!] })
       const urls: string[] = []

@@ -86,6 +86,8 @@ describe('parseHubConsultation', () => {
     ['CONNECTOR_LOGIN_REQUIRED', '需要重新登录'],
     ['CONNECTOR_ERROR', '连接异常'],
     ['EXECUTION_NODE_OFFLINE', '离线'],
+    ['NODE_HEARTBEAT_TIMEOUT', '离线'],
+    ['EXECUTION_NODE_DEGRADED', '节点异常'],
     ['SOMETHING_NEW', '未发送']
   ])('tells refusal %s apart', (errorCode, label) => {
     const item = parse({ rejectedTargets: [{ target: 'Dot', errorCode }] })!.items[0]!

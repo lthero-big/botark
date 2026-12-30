@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
+import type { OpenShareEventDetail } from '@/components/chat/ShareConversationDialog'
 import { Button } from '@/components/ui/Button'
 import { resolveCanonicalLocalDmTarget } from '@/lib/botRouteMapping'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
+import { useOverlayStore } from '@/lib/overlay'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePeerSelection } from '@/services/peerSelection'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 
 /**
- * Tracks whether the user is still on this local chat while a request runs. Leaving it, even for a
- * moment, cancels the request's right to navigate for good; so does `cancel`.
+ * Tracks whether the user is still on this local chat while a request runs. Leaving it or opening
+ * something on top, even for a moment, cancels the request's right to navigate for good.
  */
 function watchLocalChat(botId: string, initialConversationId: string | null) {
   const scopeKey = useHubConnectionStore.getState().getActiveScopeKey()
-  let allowedConversationId = initialConversationId
+  // A menu may still be closing when the button is pressed; only later ones count.
+  let overlays = useOverlayStore.getState().count
   let here = true
 
   const check = () => {
@@ -22,15 +25,17 @@ function watchLocalChat(botId: string, initialConversationId: string | null) {
     const hub = useHubConnectionStore.getState()
     const surface = useUnifiedSurfaceStore.getState()
     const peers = usePeerSelection.getState()
+    const overlayCount = useOverlayStore.getState().count
     here =
       hub.getActiveScopeKey() === scopeKey &&
-      (hub.getActiveScopedData()?.activeConversationId ?? null) === allowedConversationId &&
+      (hub.getActiveScopedData()?.activeConversationId ?? null) === initialConversationId &&
       !hub.pendingPermalinkJump &&
       bots.selectedBotId === botId &&
       surface.activeSurface === 'bot' &&
       !(
         surface.hubOpsDrawer ||
         surface.newHubConversationOpen ||
+        surface.contextInspectorOpen ||
         bots.settingsOpen ||
         bots.canvasOpen ||
         bots.liveRunsOpen ||
@@ -41,24 +46,32 @@ function watchLocalChat(botId: string, initialConversationId: string | null) {
         peers.creatingRoom ||
         peers.pairingOpen ||
         peers.selectedRoomId ||
-        peers.selectedPeerId
+        peers.selectedPeerId ||
+        overlayCount > overlays ||
+        // Viewers that keep their state to themselves, such as an enlarged image.
+        document.querySelector('[aria-modal="true"]:not([data-state="closed"])')
       )
+    overlays = Math.min(overlays, overlayCount)
     return here
   }
-  const stops = [useBotStore, useHubConnectionStore, useUnifiedSurfaceStore, usePeerSelection].map(
-    (store) => store.subscribe(() => void check())
-  )
+  const onOpenShare = (event: Event) => {
+    const target = (event as CustomEvent<OpenShareEventDetail | undefined>).detail?.botId
+    if (!target || target === botId) here = false
+  }
+  const stops = [
+    useBotStore,
+    useHubConnectionStore,
+    useUnifiedSurfaceStore,
+    usePeerSelection,
+    useOverlayStore
+  ].map((store) => store.subscribe(() => void check()))
+  window.addEventListener('bothub:open-share', onOpenShare)
   return {
     check,
-    /** The store asks this right before it activates the DM, which then counts as expected. */
-    allowConversation: (conversationId: string) => {
-      if (!check()) return false
-      allowedConversationId = conversationId
-      return true
-    },
     cancel: () => {
       here = false
       for (const stop of stops) stop()
+      window.removeEventListener('bothub:open-share', onOpenShare)
     }
   }
 }
@@ -106,10 +119,9 @@ export function ContinueInSyncedDm({
       const res = await openDirectDm({
         targetRoute: target.route,
         targetRouteKey: target.routeKey,
-        shouldActivate: isHere.allowConversation
+        shouldActivate: isHere.check
       })
-      if (res.ok && isHere.check()) {
-        isHere.cancel()
+      if (res.ok && res.activated) {
         useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
       }
     } finally {
