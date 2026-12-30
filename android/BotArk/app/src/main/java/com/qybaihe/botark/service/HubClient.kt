@@ -1514,19 +1514,25 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
             "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。"
     }
 
-    private fun isRevokedOrUnauthorizedRejection(errorCode: String?): Boolean =
-        errorCode?.trim()?.uppercase() in setOf(
+    private fun isDmRoomLocked(room: String): Boolean =
+        state.previews.firstOrNull { it.jsonObject.field("conversationId") == room }
+            ?.jsonObject
+            ?.string("kind") == "dm"
+
+    private fun isRevokedOrUnauthorizedRejection(errorCode: String?, isDmRoom: Boolean): Boolean =
+        when (errorCode?.trim()?.uppercase()) {
             "MAIN_SESSION_NOT_AUTHORIZED",
             "MAIN_SESSION_AUTH_REQUIRED",
             "MAIN_SESSION_AUTH_REVOKED",
             "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN",
-            "MAIN_SESSION_AGENT_MISMATCH",
+            "MAIN_SESSION_AGENT_MISMATCH" -> true
             "COLLAB_PERMISSION_REVOKED",
-            "ISOLATED_ACCOUNT_DENIED"
-        )
+            "ISOLATED_ACCOUNT_DENIED" -> isDmRoom
+            else -> false
+        }
 
     private fun handleIsolatedDraftLocked(room: String, text: String, errorCode: String?) {
-        if (isRevokedOrUnauthorizedRejection(errorCode)) {
+        if (isRevokedOrUnauthorizedRejection(errorCode, isDmRoomLocked(room))) {
             rejectedDraftsByRoom.remove(room)
         } else {
             recordRejectedDraftLocked(room, text)
@@ -2554,23 +2560,43 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         // Read after the Bots, so that a group created in between is known here.
         val groups = optional { call("bot-groups", token()) }
         val parsedList = readBotList(profile, bots, groups, state.previews, now())
+        val disabledBotRoutes = readDisabledBotRoutes(profile, bots)
         val (reconciledList, nextFloors) = parsedList.reconcileMainSessionAuthVersions(
             revokedFloors = state.revokedMainSessionVersions,
             previousBots = state.botList?.bots.orEmpty()
         )
-        val blockedBotRoutes = reconciledList.bots
-            .filter { it.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED }
-            .mapTo(mutableSetOf()) { it.route }
+        val activeBotRoutes = reconciledList.bots.mapTo(mutableSetOf()) { it.route }
+        val removedPreviousRoutes = state.botList?.bots.orEmpty()
+            .asSequence()
+            .map { it.route }
+            .filter { it !in activeBotRoutes }
+            .toSet()
+        val blockedBotRoutes = buildSet {
+            reconciledList.bots
+                .filter { it.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED }
+                .forEach { add(it.route) }
+            addAll(disabledBotRoutes)
+            addAll(removedPreviousRoutes)
+        }
         val blockedDmRooms = buildSet {
             blockedBotRoutes.forEach { r ->
                 state.canonicalDirectDmRooms[r.key]?.let { add(it) }
+                state.botList?.chats?.get(r.key)?.room?.let { add(it) }
                 reconciledList.chats[r.key]?.room?.let { add(it) }
             }
             state.previews.forEach { elem ->
                 val obj = elem.jsonObject
                 if (obj.string("kind") == "dm") {
                     val primary = (obj["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
-                    if (primary != null && primary in blockedBotRoutes) add(obj.field("conversationId"))
+                    if (primary != null && (
+                        primary in blockedBotRoutes ||
+                            (primary.account == profile.accountId &&
+                                requiresMainSessionForDirectDm(primary.provider) &&
+                                primary !in activeBotRoutes)
+                        )
+                    ) {
+                        add(obj.field("conversationId"))
+                    }
                 }
             }
         }

@@ -2530,4 +2530,331 @@ class MainSessionDirectDmTest {
             legacyMentionClient.consumeRejectedDraft("grp_p23")
         )
     }
+
+    // --- Pre-release final minimal closure (`RHEA-955` N1 / N2 / N4 · `RHEA-956`) ---
+
+    @Test fun n1GroupCollabAndIsolatedDeniedPreserveDraftsWhileDmErrorCodesClearDrafts() {
+        val grok = route("grok-n1")
+        val cloud = route("gem-n1", provider = "gemini")
+        val foreignCloud = route("foreign-gem-n1", provider = "gemini", account = "other")
+        bots += listOf(
+            localGrokBotJson(grok, "Grok", authorized = true, authVersion = 2L),
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+        chats += buildJsonObject {
+            put("conversationId", "grp_n1")
+            put("hubId", "h")
+            put("accountId", "u")
+            put("title", "Group N1")
+            put("unreadCount", 0)
+            put("kind", "group")
+            put("lastActivityAtMs", 1000L)
+        }
+
+        val c = client()
+        c.refreshBots()
+        val grokDm = c.openDirectDm(grok)
+
+        // 1. N1 (Group room): pre-existing unrelated group draft + @mention rejected with
+        //    COLLAB_PERMISSION_REVOKED and ISOLATED_ACCOUNT_DENIED MUST preserve BOTH the
+        //    pre-existing group draft AND the current rejected message text.
+        c.enqueue("grp_n1", "existing unrelated group secret draft")
+        messageSendOverride = { _, _ -> throw HubRejected(422, "SECRET_REJECTED", "secret") }
+        c.sync("grp_n1")
+        messageSendOverride = null
+        assertEquals(1, c.pendingRejectedDraftCount("grp_n1"))
+
+        c.enqueue("grp_n1", "group msg mentioning disabled bot", mentions = listOf(cloud))
+        sentMessages.clear()
+        messageSendOverride = { _, _ ->
+            throw HubRejected(403, "COLLAB_PERMISSION_REVOKED", "mentioned bot disabled")
+        }
+        c.sync("grp_n1")
+        messageSendOverride = null
+        assertTrue(sentMessages.isEmpty())
+        assertTrue(c.state.queue.isEmpty())
+        assertEquals("该 Bot 已禁用或授权已撤销，无法发起私聊。", c.nodeNotice)
+        assertEquals(
+            "Group COLLAB_PERMISSION_REVOKED must keep both existing group draft and rejected text",
+            2,
+            c.pendingRejectedDraftCount("grp_n1")
+        )
+
+        c.enqueue("grp_n1", "group msg mentioning isolated bot", mentions = listOf(foreignCloud))
+        sentMessages.clear()
+        messageSendOverride = { _, _ ->
+            throw HubRejected(403, "ISOLATED_ACCOUNT_DENIED", "isolated foreign bot")
+        }
+        c.sync("grp_n1")
+        messageSendOverride = null
+        assertTrue(sentMessages.isEmpty())
+        assertTrue(c.state.queue.isEmpty())
+        assertEquals("跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。", c.nodeNotice)
+        assertEquals(
+            "Group ISOLATED_ACCOUNT_DENIED must keep existing group drafts and rejected text",
+            3,
+            c.pendingRejectedDraftCount("grp_n1")
+        )
+        assertEquals(
+            "existing unrelated group secret draft\n\ngroup msg mentioning disabled bot\n\ngroup msg mentioning isolated bot",
+            c.consumeRejectedDraft("grp_n1")
+        )
+        assertNull(c.consumeRejectedDraft("grp_n1"))
+
+        // 2. N1 + N4 (DM room): ALL 4 previously-untested error codes MUST clear pre-existing DM drafts
+        //    and MUST NOT retain the rejected message text in a DM room.
+        val dmClearCases = listOf(
+            "MAIN_SESSION_AGENT_MISMATCH" to "桌面端当前绑定的 Bot 身份与授权记录不一致，请在桌面端重新确认授权。",
+            "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" to "主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。",
+            "COLLAB_PERMISSION_REVOKED" to "该 Bot 已禁用或授权已撤销，无法发起私聊。",
+            "ISOLATED_ACCOUNT_DENIED" to "跨账号访问已拒绝：该 Bot 仅限所属账号本人使用。"
+        )
+        for ((errorCode, expectedNotice) in dmClearCases) {
+            c.enqueue(grokDm.conversationId, "pre-existing dm draft before $errorCode")
+            messageSendOverride = { _, _ -> throw HubRejected(422, "SECRET_REJECTED", "secret") }
+            c.sync(grokDm.conversationId)
+            messageSendOverride = null
+            assertEquals(1, c.pendingRejectedDraftCount(grokDm.conversationId))
+
+            c.enqueue(grokDm.conversationId, "dm msg hitting $errorCode")
+            sentMessages.clear()
+            messageSendOverride = { _, _ -> throw HubRejected(403, errorCode, "server rejected $errorCode") }
+            c.sync(grokDm.conversationId)
+            messageSendOverride = null
+
+            assertTrue("DM $errorCode must send 0 upstream messages", sentMessages.isEmpty())
+            assertTrue("DM $errorCode must remove queued message", c.state.queue.isEmpty())
+            assertEquals(expectedNotice, c.nodeNotice)
+            assertEquals(
+                "DM $errorCode must wipe pending draft count",
+                0,
+                c.pendingRejectedDraftCount(grokDm.conversationId)
+            )
+            assertNull(
+                "DM $errorCode must clear pre-existing draft and never retain rejected text",
+                c.consumeRejectedDraft(grokDm.conversationId)
+            )
+        }
+    }
+
+    @Test fun n2EmptyQueueDisabledOrRemovedBotDirectoryRefreshClearsDmDraftWithoutAffectingOthersOrFailedRefresh() {
+        val grokA = route("grok-n2-a")
+        val grokB = route("grok-n2-b")
+        val cloud = route("gem-n2", provider = "gemini")
+        bots += listOf(
+            localGrokBotJson(grokA, "Grok", authorized = true, authVersion = 2L),
+            localGrokBotJson(grokB, "Grok", authorized = true, authVersion = 2L),
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+        chats += buildJsonObject {
+            put("conversationId", "grp_n2")
+            put("hubId", "h")
+            put("accountId", "u")
+            put("title", "Group N2")
+            put("unreadCount", 0)
+            put("kind", "group")
+            put("lastActivityAtMs", 1000L)
+        }
+
+        val c = client()
+        c.refreshBots()
+        val dmA = c.openDirectDm(grokA)
+        val dmB = c.openDirectDm(grokB)
+        val cloudDm = c.openDirectDm(cloud)
+
+        // Seed rejected drafts in all 4 rooms, then verify queue is EMPTY.
+        c.enqueue(dmA.conversationId, "grokA isolated draft")
+        c.enqueue(dmB.conversationId, "grokB same-name isolated draft")
+        c.enqueue(cloudDm.conversationId, "cloud isolated draft")
+        c.enqueue("grp_n2", "group isolated draft")
+        messageSendOverride = { _, _ -> throw HubRejected(422, "SECRET_REJECTED", "secret") }
+        c.sync(dmA.conversationId)
+        messageSendOverride = null
+
+        assertTrue("Queue must be empty before N2 refreshBots checks", c.state.queue.isEmpty())
+        assertEquals(1, c.pendingRejectedDraftCount(dmA.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount(dmB.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount(cloudDm.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount("grp_n2"))
+
+        // 1. Disable grokA on server (`enabled = false`), but refreshBots() FAILS ->
+        //    MUST NOT clear any drafts (neither grokA nor other healthy bots/groups).
+        bots[0] = JsonObject(bots[0] + ("enabled" to JsonPrimitive(false)))
+        botsReadOverride = { throw IOException("transient refreshBots failure") }
+        assertThrows(IOException::class.java) { c.refreshBots() }
+        botsReadOverride = null
+        assertEquals(1, c.pendingRejectedDraftCount(dmA.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount(dmB.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount(cloudDm.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount("grp_n2"))
+
+        // 2. Successful refreshBots() with EMPTY queue: grokA (`enabled = false`, omitted by readBotList)
+        //    MUST immediately clear dmA's in-memory draft while preserving same-name grokB, cloudDm, and grp_n2.
+        c.refreshBots()
+        assertTrue(c.state.queue.isEmpty())
+        assertEquals(0, c.pendingRejectedDraftCount(dmA.conversationId))
+        assertNull("Disabled grokA draft must be cleared immediately on refreshBots() even with empty queue", c.consumeRejectedDraft(dmA.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount(dmB.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount(cloudDm.conversationId))
+        assertEquals(1, c.pendingRejectedDraftCount("grp_n2"))
+
+        // Re-enabling and re-authorizing grokA MUST NOT resurrect the cleared draft.
+        bots[0] = localGrokBotJson(grokA, "Grok", authorized = true, authVersion = 3L)
+        c.refreshBots()
+        assertNull(c.consumeRejectedDraft(dmA.conversationId))
+
+        // 3. Removing grokB completely from the server directory with EMPTY queue ->
+        //    refreshBots() clears dmB's draft while preserving cloudDm and grp_n2.
+        bots.removeAt(1)
+        c.refreshBots()
+        assertEquals(0, c.pendingRejectedDraftCount(dmB.conversationId))
+        assertNull("Removed grokB draft must be cleared on refreshBots() even with empty queue", c.consumeRejectedDraft(dmB.conversationId))
+        assertEquals("cloud isolated draft", c.consumeRejectedDraft(cloudDm.conversationId))
+        assertEquals("group isolated draft", c.consumeRejectedDraft("grp_n2"))
+
+        // 4. Cold-start (`botList == null`) with EMPTY queue: cloud bot explicitly disabled (`enabled = false`)
+        //    in fresh directory response clears its DM draft on first refreshBots() while leaving group draft intact.
+        val cold = HubClient(
+            initial = c.state.copy(botList = null, queue = emptyList()),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+        cold.enqueue(cloudDm.conversationId, "cold cloud draft before disable")
+        cold.enqueue("grp_n2", "cold group draft kept")
+        messageSendOverride = { _, _ -> throw HubRejected(422, "SECRET_REJECTED", "secret") }
+        cold.sync(cloudDm.conversationId)
+        messageSendOverride = null
+        assertNull(cold.state.botList)
+        assertTrue(cold.state.queue.isEmpty())
+        assertEquals(1, cold.pendingRejectedDraftCount(cloudDm.conversationId))
+
+        val cloudIdx = bots.indexOfFirst { it.getValue("route").jsonObject.botRoute() == cloud }
+        bots[cloudIdx] = JsonObject(bots[cloudIdx] + ("enabled" to JsonPrimitive(false)))
+        cold.refreshBots()
+        assertNull(cold.consumeRejectedDraft(cloudDm.conversationId))
+        assertEquals("cold group draft kept", cold.consumeRejectedDraft("grp_n2"))
+    }
+
+    @Test fun n4ColdStartGroupMentionLegacyQueueFailsClosedOnRefreshFailureAndAfterRefresh() {
+        val grok = route("grok-n4-cold")
+        val cloud = route("gem-n4-cold", provider = "gemini")
+        bots += listOf(
+            localGrokBotJson(grok, "Grok", authorized = true, authVersion = 3L),
+            buildJsonObject {
+                put("route", Json.encodeToJsonElement(cloud))
+                put("displayName", "Gemini")
+                put("enabled", true)
+                put("onlineStatus", "online")
+                put("locality", "cloud_bot")
+                put("groupId", "g1")
+            }
+        )
+        availabilityOverrides[cloud.key] = buildJsonObject {
+            put("directDmAvailable", true)
+            put("directDmExecutionCapability", "cloud_direct")
+            put("directDmState", "cloud_ready")
+            put("isAvailable", true)
+        }
+        chats += buildJsonObject {
+            put("conversationId", "grp_n4_cold")
+            put("hubId", "h")
+            put("accountId", "u")
+            put("title", "Group N4 Cold")
+            put("unreadCount", 0)
+            put("kind", "group")
+            put("lastActivityAtMs", 1000L)
+        }
+
+        val bootstrap = client()
+        bootstrap.refreshBots()
+        val cloudDm = bootstrap.openDirectDm(cloud)
+
+        // True cold-start (`botList == null`) with a legacy `mainSessionAuthVersion == null` group message
+        // carrying `@mention` of local Grok (`HubClient.kt:1254-1262` cold-start path).
+        val cold = HubClient(
+            initial = bootstrap.state.copy(
+                botList = null,
+                queue = listOf(
+                    Pending(
+                        room = "grp_n4_cold",
+                        text = "cold-start group @grok legacy msg",
+                        mentions = listOf(grok),
+                        mainSessionAuthVersion = null
+                    ),
+                    Pending(
+                        room = cloudDm.conversationId,
+                        text = "cloud ok during cold-start group mention refresh failure",
+                        mainSessionAuthVersion = null
+                    )
+                )
+            ),
+            port = port,
+            version = "0.28.0",
+            now = { 1000L }
+        ) { saved = it }
+
+        // 1. Transient refresh failure on cold start: holds group @mention fail-closed (0 upstream sends),
+        //    keeps botList null, and still delivers unrelated cloud message.
+        paths.clear()
+        sentMessages.clear()
+        botsReadOverride = { throw IOException("transient cold-start refresh failure") }
+        cold.sync(cloudDm.conversationId)
+        botsReadOverride = null
+
+        assertTrue(
+            "Cold-start group @mention must force directory refresh",
+            paths.any { it.contains("directory/bots") }
+        )
+        assertEquals(
+            listOf(cloudDm.conversationId to "cloud ok during cold-start group mention refresh failure"),
+            sentMessages
+        )
+        assertNull(cold.state.botList)
+        assertEquals(listOf("grp_n4_cold"), cold.state.queue.map { it.room })
+        assertEquals("正在核验 Bot 授权状态，暂未发送待发消息。", cold.nodeNotice)
+        assertNull(cold.consumeRejectedDraft("grp_n4_cold"))
+
+        // 2. Refresh succeeds on cold start: group @mention is pruned with ZERO upstream sends
+        //    and preserves the group message draft for user editing.
+        paths.clear()
+        sentMessages.clear()
+        cold.sync("grp_n4_cold")
+
+        assertTrue(paths.any { it.contains("directory/bots") })
+        assertNotNull(cold.state.botList)
+        assertTrue("Cold-start group @mention must send 0 upstream messages", sentMessages.isEmpty())
+        assertTrue(cold.state.queue.isEmpty())
+        assertEquals(
+            "该条待发消息因主会话直聊权限或会话范围限制未发送，已从队列移除，不影响其他会话。",
+            cold.nodeNotice
+        )
+        assertEquals("cold-start group @grok legacy msg", cold.consumeRejectedDraft("grp_n4_cold"))
+    }
 }
