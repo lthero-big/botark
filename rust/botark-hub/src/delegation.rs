@@ -288,6 +288,10 @@ pub struct AutonomousFriendDmInput {
     pub caller_display_name: Option<String>,
     pub user_prompt: String,
     pub explicit_target_routes: Option<Vec<BotRouteTuple>>,
+    /// Set by the Hub only: consult exactly `explicit_target_routes`, never targets mentioned in
+    /// the text, each under its own idempotency key (by route key), whatever their order.
+    #[serde(skip)]
+    pub pinned_target_keys: Option<HashMap<String, String>>,
     pub trace: Option<Vec<DelegationTraceHop>>,
     pub default_timeout_ms: Option<u64>,
     pub max_retries: Option<usize>,
@@ -3217,25 +3221,43 @@ impl DelegationEngine {
         };
 
         // 5. Dispatching -> WaitingReply
-        if hub
-            .transition_collab_run_state(
-                &tenant_id,
-                &run_id,
-                &device_id,
-                FriendCollabRunState::WaitingReply,
-                &format!("等待 {} 回复", prepared.permission.target_display_name),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?
-            .is_none()
-        {
-            let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
-                .unwrap_or(prepared.run);
-            return Ok((latest, None));
+        let waiting = hub.transition_collab_run_state(
+            &tenant_id,
+            &run_id,
+            &device_id,
+            FriendCollabRunState::WaitingReply,
+            &format!("等待 {} 回复", prepared.permission.target_display_name),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        match waiting {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let latest = Self::current_collab_run_snapshot(hub, &tenant_id, &run_id)
+                    .unwrap_or(prepared.run);
+                return Ok((latest, None));
+            }
+            Err(e) => {
+                // The request message is stored but was never sent, so asking again is safe.
+                let _ = hub.transition_collab_run_state(
+                    &tenant_id,
+                    &run_id,
+                    &device_id,
+                    FriendCollabRunState::Failed,
+                    "未发送",
+                    Some("DISPATCH_NOT_SENT".to_string()),
+                    None,
+                    Some(true),
+                    Some("retry_turn".to_string()),
+                    None,
+                    None,
+                );
+                return Err(e);
+            }
         }
 
         // 6. Execute upstream call (enrolled connector OR lab synthetic relay) inside cancellable select!
@@ -3637,14 +3659,17 @@ impl DelegationEngine {
                 .map(|c| c.kind.clone())
         });
 
-        let (matched_routes, ambiguous_names, trigger_mode) =
+        let (matched_routes, ambiguous_names, trigger_mode) = if input.pinned_target_keys.is_some() {
+            (Vec::new(), Vec::new(), "none".to_string())
+        } else {
             detect_autonomous_friend_targets_for_conversation(
                 trimmed,
                 &discovered_friends,
                 input.caller_display_name.as_deref(),
                 Some(&input.caller_route.bot_id),
                 effective_conv_kind.as_deref(),
-            );
+            )
+        };
 
         let caller_label = input
             .caller_display_name
@@ -3814,12 +3839,17 @@ impl DelegationEngine {
             target_specs.into_iter().enumerate()
         {
             let target_rk = target_route.route_key();
+            let pinned_key = input
+                .pinned_target_keys
+                .as_ref()
+                .and_then(|m| m.get(&target_rk));
             let target_idem = match input
                 .idempotency_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
+                _ if pinned_key.is_some() => pinned_key.cloned().unwrap_or_default(),
                 Some(k) if single_target => k.to_string(),
                 Some(k) => format!("{}:{}", k, idx),
                 None => format!("fdm_auto_{}_{}", generate_uuid_v7(now), idx),

@@ -4878,18 +4878,30 @@ async fn handle_relay(
             state
                 .hub
                 .update_job(&ctx, node, lease, &body, uri.path().ends_with("/complete"))?;
+        state.hub.spawn_pending_relay_consults(&state.delegation);
         return Ok(json_ok(StatusCode::OK, result));
     }
     let wait = body["waitMs"].as_i64().unwrap_or(20_000).clamp(0, 25_000);
     // Register before inspecting either queue so notify_waiters cannot race the check.
     let signal = state.hub.relay_signal(&ctx.tenant_id);
-    let changed = signal.notified();
-    let mut leases = state.hub.claim(&ctx, node, &body)?;
-    if leases.is_empty() && wait > 0 {
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(wait as u64), changed).await;
+    let mut changed = Box::pin(signal.notified());
+    let ticket = state.hub.relay_claim_ticket();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait as u64);
+    let claim = |ctx: &RequestContext, woken: bool| {
+        state.hub.relay_claim_step(&state.delegation, ctx, node, &body, ticket, woken)
+    };
+    let (mut leases, _) = claim(&ctx, false)?;
+    let mut waiting = leases.is_empty() && wait > 0;
+    while waiting {
+        let expired = tokio::time::timeout_at(deadline, &mut changed).await.is_err();
+        changed = Box::pin(signal.notified());
         // Recheck expiry, token rotation, scope and device binding before issuing a lease.
         let (_, current) = auth_device(&state.hub, &headers, "sync:write")?;
-        leases = state.hub.claim(&current, node, &body)?;
+        // Withdrawing one bot must not refuse this request for the others: keep waiting, because
+        // the node would only repeat it with the old list until its next heartbeat.
+        let keep_waiting;
+        (leases, keep_waiting) = claim(&current, true)?;
+        waiting = keep_waiting && !expired;
     }
     Ok(json_ok(
         StatusCode::OK,
@@ -6054,6 +6066,7 @@ async fn handle_connector_run(
                             caller_display_name: Some(task_view.alias.clone()),
                             user_prompt: task_prompt.clone(),
                             explicit_target_routes: None,
+                            pinned_target_keys: None,
                             trace: collab_trace.clone(),
                             default_timeout_ms: None,
                             max_retries: None,
@@ -6328,6 +6341,7 @@ async fn handle_connector_run(
                                     caller_display_name: Some(task_view.alias.clone()),
                                     user_prompt: directive.question,
                                     explicit_target_routes: Some(delegatable_routes),
+                                    pinned_target_keys: None,
                                     trace: collab_trace.clone(),
                                     default_timeout_ms: None,
                                     max_retries: None,
@@ -7082,6 +7096,7 @@ async fn handle_friends_autonomous_dm(
             .map(String::from),
         user_prompt,
         explicit_target_routes,
+        pinned_target_keys: None,
         trace,
         default_timeout_ms: obj.get("defaultTimeoutMs").and_then(|v| v.as_u64()),
         max_retries: obj
