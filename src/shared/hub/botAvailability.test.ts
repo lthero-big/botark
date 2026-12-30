@@ -421,5 +421,18 @@ describe('Scheme B Main Session Direct DM Availability Contract (RHEA-923)', () 
     expect(sharedRes.directDmAvailable).toBe(false)
     expect(sharedRes.directDmState).toBe('main_session_auth_required')
     expect(localDirectDmRelayReady(sharedGrok, [mainReadyNode], NOW)).toBe(false)
+
+    // P2-2: Degraded node advertising the bot aligns with Rust `degraded_error` (not `waiting_local_node`)
+    const degradedMainNode: HubExecutionNodeStatus = {
+      ...mainReadyNode,
+      status: 'degraded'
+    }
+    const degradedRes = resolveHubBotAvailability({
+      bot: authorizedGrok,
+      nodes: [degradedMainNode],
+      nowMs: NOW
+    })
+    expect(degradedRes.directDmAvailable).toBe(false)
+    expect(degradedRes.directDmState).toBe('degraded_error')
   })
 })

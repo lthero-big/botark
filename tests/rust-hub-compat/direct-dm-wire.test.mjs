@@ -435,7 +435,30 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       if (response.url.endsWith('/conversations/direct')) statuses.push(response.status)
       return response
     })
-    for (const [i, p] of providers.entries()) {
+    // Scheme B (RHEA-923): Grok DM is Main-session-only (default-closed, no isolated fresh session);
+    // verify unauthorized Grok fails closed with MAIN_SESSION_NOT_AUTHORIZED while the legacy
+    // Electron worker remains online for co-hosted isolated providers (`meta-muse`, `gemini-web`).
+    const grokId = (await open(mac, 0)).conversation.conversationId
+    ids.push(grokId)
+    await wait(() =>
+      expect(
+        live.events.some((e) => e.type === 'conversation.created' && e.conversationId === grokId),
+      ).toBe(true),
+    )
+    expect((await open(owner, 0)).conversation.conversationId).toBe(grokId)
+    expect(statuses.slice(-2)).toEqual([201, 200])
+    const grokBlocked = await send(0, 'grok before auth', { idempotencyKey: 'wire-grok-unauth' }, owner)
+    expect(grokBlocked.routingReceipts[0]).toMatchObject({
+      deliveryStatus: 'capability_restricted',
+      errorCode: 'MAIN_SESSION_NOT_AUTHORIZED',
+    })
+    expect(grokBlocked.relayJobs).toBeUndefined()
+
+    const isolatedProviders = [
+      [1, 'meta-muse'],
+      [2, 'gemini-web'],
+    ]
+    for (const [i, p] of isolatedProviders) {
       // Round 1 starts from Mac creating/opening the canonical DM while Web WS is ALREADY open
       // WITHOUT prior subscribe(id) or page refresh (`RHEA-788` no-refresh bidirectional sync).
       const id = (await open(mac, i)).conversation.conversationId
@@ -540,7 +563,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       ),
     ).toBe(false)
     expect(histories.get('desktop-primary')).toEqual(['private history sentinel'])
-    for (const p of providers) {
+    for (const [, p] of isolatedProviders) {
       expect(histories.get('iso-' + p)).toHaveLength(2)
       expect(histories.get('iso-' + p)[1]).not.toContain('question 1')
     }
@@ -555,7 +578,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       await wait(() => expect(beats.some((b) => b.id === l.leaseId && b.res.acceptedAtMs)).toBe(true))
       return l
     }
-    const stalled = await running(0, 'disconnect')
+    const stalled = await running(1, 'disconnect')
     worker.stop()
     const fence = beats.find((b) => b.id === stalled.leaseId && b.res.acceptedAtMs).res.acceptedAtMs
     const timeout = await raw(path(stalled, 'complete'), mac, { outcome: 'timeout' })
@@ -565,12 +588,12 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       useHubConnectionStore.getState().scopedData[makeHubScopeKey(hubId, accountId)]
         ?.directDmRelayJobsByConversationId
     await wait(() =>
-      expect(uiJobs()?.[ids[0]]?.find((j) => j.jobId === stalled.jobId)?.state).toBe('timeout'),
+      expect(uiJobs()?.[ids[1]]?.find((j) => j.jobId === stalled.jobId)?.state).toBe('timeout'),
     )
-    expect(interruptions).toEqual(['InterruptGrokBotAgentRun'])
+    expect(interruptions).toEqual(['chat.cancel'])
     const beforeCancel = interruptions.length
     console.log('3 accepted timeout passed')
-    for (const [i, p] of providers.entries()) {
+    for (const [i, p] of isolatedProviders) {
       const l = await running(i, 'cancel ' + p)
       await web.cancelHubRelayJob(owner, ids[i], l.jobId)
       const done = await completed(l, 'cancelled')
@@ -578,8 +601,8 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       expect(done.res.cancellationOutcome).toBe(i === 2 ? 'local_wait_aborted' : 'remote_interrupted')
       expect((await raw(path(l, 'complete'), mac, late, 409)).code).toBe('RUN_ALREADY_TERMINAL')
     }
-    expect(interruptions.slice(beforeCancel)).toEqual(['InterruptGrokBotAgentRun', 'chat.cancel'])
-    expect(sends).toHaveLength(10)
+    expect(interruptions.slice(beforeCancel)).toEqual(['chat.cancel'])
+    expect(sends).toHaveLength(7)
     console.log('4 cancellation passed')
     hold = false
     await manager.setOffline()
@@ -647,7 +670,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       catalogBotKeys: keys.filter((k) => k !== keys[2]),
       directDmBotKeys: keys.slice(0, 2),
     })
-    const probe = await running(0, 'guard')
+    const probe = await running(1, 'guard')
     for (const secret of [
       '__Secure-1PSID=synthetic123',
       'persist:synthetic',
@@ -663,7 +686,11 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         status: 403,
         code: 'LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN',
       })
-      expect((await raw('conversations/' + ids[0] + '/messages', owner, { text: secret }, 403)).code).toBe(
+      await expect(send(1, secret)).rejects.toMatchObject({
+        status: 403,
+        code: 'LOCAL_CREDENTIAL_UPLOAD_FORBIDDEN',
+      })
+      expect((await raw('conversations/' + ids[1] + '/messages', owner, { text: secret }, 403)).code).toBe(
         'SECRET_REJECTED',
       )
       expect(
@@ -676,15 +703,15 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         'SECRET_REJECTED',
       )
     }
-    await web.cancelHubRelayJob(owner, ids[0], probe.jobId)
+    await web.cancelHubRelayJob(owner, ids[1], probe.jobId)
     await completed(probe, 'cancelled')
     hold = false
     preview = reply = 'persist:synthetic'
-    const unsafe = await claimed(await send(0, 'unsafe provider output'))
+    const unsafe = await claimed(await send(1, 'unsafe provider output'))
     await completed(unsafe, 'failed')
     expect(JSON.stringify([beats, finals])).not.toContain(preview)
     expect(other.events.some((e) => e.type === 'bot.revoked')).toBe(false)
-    expect(leases.some((l) => l.targetRouteKey === keys[3])).toBe(false)
+    expect(leases.some((l) => l.targetRouteKey === keys[0] || l.targetRouteKey === keys[3])).toBe(false)
     expect(failures).toEqual([])
     console.log('7 isolation, delegation and credential rejection passed')
   } finally {

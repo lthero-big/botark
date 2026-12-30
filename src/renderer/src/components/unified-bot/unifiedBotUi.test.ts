@@ -107,12 +107,32 @@ describe('RHEA-770 deterministic identity mapping, sync defaults & unslop-ui pri
       providerId: 'dot', directDmCapability: 'catalog_only_manual_bridge'
     }
 
-    const grokDm = summarizeHubBotAvailability(grokBot, [node], true, 'direct_dm', now)
+    // Scheme B (RHEA-923): Unauthorized Grok is default-closed (`main_session_auth_required`)
+    // and never falls back to legacy `directDmBotKeys`.
+    const grokDmUnauthorized = summarizeHubBotAvailability(grokBot, [node], true, 'direct_dm', now)
+    expect(grokDmUnauthorized.selectable).toBe(false)
+    expect(grokDmUnauthorized.isHealthyNormal).toBe(false)
+    expect(grokDmUnauthorized.canDirectDm).toBe(false)
+    expect(grokDmUnauthorized.shortReason).toBe('未授权')
+
+    // Once explicitly authorized for owner_only main-session Direct DM AND published via
+    // `mainSessionDirectDmBotKeys`, direct_dm is selectable while group_or_collab remains closed.
+    const authorizedNode: HubExecutionNodeStatus = {
+      ...node,
+      mainSessionDirectDmBotKeys: [grokBot.routeKey]
+    }
+    const authorizedGrokBot: HubBotDirectoryItem = {
+      ...grokBot,
+      visibilityScope: 'owner_only',
+      mainSessionDirectDmAuthorized: true,
+      mainSessionAuthVersion: 1
+    }
+    const grokDm = summarizeHubBotAvailability(authorizedGrokBot, [authorizedNode], true, 'direct_dm', now)
     expect(grokDm.selectable).toBe(true)
     expect(grokDm.isHealthyNormal).toBe(true)
     expect(grokDm.shortReason).toBeUndefined()
 
-    const grokCollab = summarizeHubBotAvailability(grokBot, [node], true, 'group_or_collab', now)
+    const grokCollab = summarizeHubBotAvailability(authorizedGrokBot, [authorizedNode], true, 'group_or_collab', now)
     expect(grokCollab.selectable).toBe(false)
     expect(grokCollab.shortReason).toBe('暂不支持协作')
 
@@ -120,7 +140,7 @@ describe('RHEA-770 deterministic identity mapping, sync defaults & unslop-ui pri
     expect(dotDm.selectable).toBe(false)
     expect(dotDm.shortReason).toBe('仅本机/官网')
 
-    const grokOffline = summarizeHubBotAvailability(grokBot, [{ ...node, status: 'offline' }], true, 'direct_dm', now)
+    const grokOffline = summarizeHubBotAvailability(authorizedGrokBot, [{ ...authorizedNode, status: 'offline' }], true, 'direct_dm', now)
     expect(grokOffline.isHealthyNormal).toBe(false)
     expect(grokOffline.shortReason).toBe('节点离线')
   })

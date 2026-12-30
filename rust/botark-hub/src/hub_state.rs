@@ -12134,25 +12134,27 @@ impl HubEngine {
             bot_id: bid.to_string(),
         };
         let route_key = route.route_key();
-        let existing_meta = inner
+        let existing_pos = inner
             .event_log
             .bots
             .iter()
-            .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == route_key)
-            .map(|b| {
-                (
-                    b.avatar.clone(),
-                    b.role.clone(),
-                    b.group_id.clone(),
-                    b.config_version,
-                    b.display_name.clone(),
-                    b.visibility_scope.clone(),
-                    b.connector_state.clone(),
-                    b.execution_node_id.clone(),
-                    b.main_session_direct_dm_authorized,
-                    b.main_session_auth_version,
-                )
-            });
+            .position(|b| b.tenant_id == ctx.tenant_id && b.route_key == route_key);
+        let mut reg_undo = existing_pos.map(|p| undo::BotUndo::capture(&inner.event_log, p, ctx));
+        let existing_meta = existing_pos.map(|p| {
+            let b = &inner.event_log.bots[p];
+            (
+                b.avatar.clone(),
+                b.role.clone(),
+                b.group_id.clone(),
+                b.config_version,
+                b.display_name.clone(),
+                b.visibility_scope.clone(),
+                b.connector_state.clone(),
+                b.execution_node_id.clone(),
+                b.main_session_direct_dm_authorized,
+                b.main_session_auth_version,
+            )
+        });
         let (
             prev_avatar,
             prev_role,
@@ -12345,12 +12347,8 @@ impl HubEngine {
             ),
         };
 
-        let pos = if let Some(pos) = inner
-            .event_log
-            .bots
-            .iter()
-            .position(|b| b.tenant_id == ctx.tenant_id && b.route_key == route_key)
-        {
+        inner.evicted_config = Some(Vec::new());
+        let pos = if let Some(pos) = existing_pos {
             inner.event_log.bots[pos] = record.clone();
             pos
         } else {
@@ -12359,7 +12357,9 @@ impl HubEngine {
         };
 
         // P1-1: Atomically revoke main-session authorization on scope widening, node rebind, or disable.
-        let main_revocation_staged = if should_revoke_main {
+        let mut staged_hub_events: Vec<HubEvent> = Vec::new();
+        let mut staged_config_events: Vec<ConfigSyncEventRecord> = Vec::new();
+        if should_revoke_main {
             let reason = if node_rebound {
                 "bot_execution_node_rebound"
             } else if scope_widened_from_owner_only {
@@ -12367,7 +12367,7 @@ impl HubEngine {
             } else {
                 "bot_disabled_on_register"
             };
-            Some(self.revoke_main_session_locked(
+            let main_staged = self.revoke_main_session_locked(
                 &mut inner,
                 &ctx.tenant_id,
                 &ctx.account_id,
@@ -12377,15 +12377,19 @@ impl HubEngine {
                 reason,
                 false,
                 now,
-            ))
-        } else {
-            None
-        };
+            );
+            if let Some(ref mut undo) = reg_undo {
+                undo.main_session_nodes
+                    .extend(main_staged.pruned_node_keys);
+            }
+            staged_hub_events.extend(main_staged.hub_events);
+            staged_config_events.extend(main_staged.config_events);
+        }
 
         let bot_after_revoke = inner.event_log.bots[pos].clone();
         let hydrated_for_event =
             Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, &bot_after_revoke);
-        let cfg_seq = self.project_bot_update_and_broadcast_locked(
+        let (cfg_seq, projected_cfg_events) = self.project_bot_update_staged_locked(
             &mut inner,
             ctx,
             &hydrated_for_event,
@@ -12394,20 +12398,27 @@ impl HubEngine {
             false,
             now,
         );
+        staged_config_events.extend(projected_cfg_events);
         inner.event_log.bots[pos].config_version = cfg_seq;
+        if let Err(e) = self.persist_event_log(&inner) {
+            if let Some(undo) = reg_undo {
+                undo.restore(&mut inner, ctx);
+            } else {
+                inner.evicted_config = None;
+            }
+            return Err(e);
+        }
+        inner.evicted_config = None;
         let out = Self::hydrate_bot_directory_item_locked(
             &inner,
             &ctx.tenant_id,
             &inner.event_log.bots[pos],
         );
-        self.persist_event_log(&inner)?;
-        if let Some(staged) = main_revocation_staged {
-            for ev in &staged.hub_events {
-                self.broadcast_event_locked(&inner, ev);
-            }
-            for cfg_rec in &staged.config_events {
-                self.broadcast_config_event_locked(&inner, cfg_rec);
-            }
+        for ev in &staged_hub_events {
+            self.broadcast_event_locked(&inner, ev);
+        }
+        for cfg_rec in &staged_config_events {
+            self.broadcast_config_event_locked(&inner, cfg_rec);
         }
         Ok((out, cfg_seq))
     }
@@ -12945,7 +12956,10 @@ impl HubEngine {
                 }
             );
         }
-        if !stores_user_name && (ignored_name.is_some() || group_requested) {
+        if !stores_user_name
+            && (ignored_name.is_some() || group_requested)
+            && revoke_main_session_reason.is_none()
+        {
             // Compare without the fields the Hub derives itself.
             let mut current = inner.event_log.bots[pos].clone();
             current.execution_capability = next.execution_capability.clone();
@@ -14047,6 +14061,8 @@ impl HubEngine {
             let mut item = Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, bot);
             if !is_self {
                 item.group_id = None;
+                item.main_session_direct_dm_authorized = false;
+                item.main_session_auth_version = 0;
             }
             out.push(item);
         }
@@ -14239,6 +14255,13 @@ impl HubEngine {
         let mut deduped_main_session_keys: Vec<String> =
             Vec::with_capacity(main_session_direct_dm_bot_keys.len());
         let mut deduped_catalog_keys: Vec<String> = Vec::with_capacity(catalog_bot_keys.len());
+        // P0-1: Legacy desktops require every reported Grok key in `directDmBotKeys` / `exposedBotKeys`
+        // to be echoed back in the owner heartbeat response or they call `relay.stop()` and kill
+        // co-hosted `meta-muse` / `gemini-web` relays. Track those legacy keys ONLY for the owner's
+        // heartbeat response echo; persisted node records, effective routing, claim grants, and
+        // collaborator views NEVER retain them.
+        let mut legacy_ack_direct_dm_keys: Vec<String> = Vec::new();
+        let mut legacy_ack_exposed_keys: Vec<String> = Vec::new();
         for raw_k in catalog_bot_keys {
             let clean_k = raw_k.trim().to_string();
             if clean_k.is_empty() {
@@ -14277,14 +14300,25 @@ impl HubEngine {
                 continue;
             }
             assert_no_secrets(&clean_k, None)?;
-            // Server-authoritative enforcement (`RHEA-769` P1-2 / `RHEA-923` P1-3):
+            // Server-authoritative enforcement (`RHEA-769` P1-2 / `RHEA-923` P0-1 & P1-3):
             // ONLY isolated fresh-session Direct DM providers (`gemini-web`, `meta-muse`) may appear
-            // in `direct_dm_bot_keys`; `grok` (main-session-only) and unverified providers are downgraded
-            // to `catalog_bot_keys` only.
+            // in persisted `direct_dm_bot_keys`; `grok` (main-session-only) is downgraded to
+            // `catalog_bot_keys` in persisted state and echoed as a no-authority ack ONLY in the
+            // reporting owner's heartbeat response.
             let provider_from_key = clean_k.split("::").nth(1).unwrap_or("");
             if !provider_from_key.is_empty()
-                && (!crate::availability::supports_local_direct_dm_relay(provider_from_key)
-                    || crate::availability::requires_main_session_for_direct_dm(provider_from_key))
+                && crate::availability::requires_main_session_for_direct_dm(provider_from_key)
+            {
+                if !legacy_ack_direct_dm_keys.contains(&clean_k) {
+                    legacy_ack_direct_dm_keys.push(clean_k.clone());
+                }
+                if !deduped_catalog_keys.contains(&clean_k) {
+                    deduped_catalog_keys.push(clean_k);
+                }
+                continue;
+            }
+            if !provider_from_key.is_empty()
+                && !crate::availability::supports_local_direct_dm_relay(provider_from_key)
             {
                 if !deduped_catalog_keys.contains(&clean_k) {
                     deduped_catalog_keys.push(clean_k);
@@ -14304,11 +14338,23 @@ impl HubEngine {
                 continue;
             }
             assert_no_secrets(&clean_k, None)?;
-            // Server-authoritative enforcement (`RHEA-760` / `RHEA-789`): only verified isolated
-            // auto-collab relay providers (`gemini-web`, `grok`, `meta-muse`) with `enabled && accepts_delegation`
-            // may appear in `exposed_bot_keys`; unverified or delegation-disabled bots are downgraded
-            // to `catalog_bot_keys` only (while keeping `direct_dm_bot_keys` strictly orthogonal).
+            // Server-authoritative enforcement (`RHEA-760` / `RHEA-789` / `RHEA-923` P0-1):
+            // Only verified isolated auto-collab relay providers (`gemini-web`, `meta-muse`) with
+            // `enabled && accepts_delegation` may appear in persisted `exposed_bot_keys`. Legacy
+            // main-session-only keys (`grok`) with `enabled && accepts_delegation` are echoed ONLY
+            // in the owner's heartbeat response (zero execution authority) so legacy desktops stay up.
             let provider_from_key = clean_k.split("::").nth(1).unwrap_or("");
+            if !provider_from_key.is_empty()
+                && crate::availability::requires_main_session_for_direct_dm(provider_from_key)
+            {
+                if !legacy_ack_exposed_keys.contains(&clean_k) {
+                    legacy_ack_exposed_keys.push(clean_k.clone());
+                }
+                if !deduped_catalog_keys.contains(&clean_k) {
+                    deduped_catalog_keys.push(clean_k);
+                }
+                continue;
+            }
             if !provider_from_key.is_empty()
                 && !crate::availability::supports_local_auto_collab_relay(provider_from_key)
             {
@@ -14396,6 +14442,16 @@ impl HubEngine {
                     n.live_heartbeat.fetch_max(now, Ordering::Relaxed);
                     let mut view = n.clone();
                     view.last_heartbeat_at_ms = n.heartbeat_ms();
+                    for k in &legacy_ack_direct_dm_keys {
+                        if !view.direct_dm_bot_keys.contains(k) {
+                            view.direct_dm_bot_keys.push(k.clone());
+                        }
+                    }
+                    for k in &legacy_ack_exposed_keys {
+                        if allowed(&inner, k) && !view.exposed_bot_keys.contains(k) {
+                            view.exposed_bot_keys.push(k.clone());
+                        }
+                    }
                     return Ok(view);
                 }
             }
@@ -14405,6 +14461,7 @@ impl HubEngine {
             self.reconcile_pending_compensation_locked(&mut inner)?;
             let now = now_ms();
             deduped_exposed_keys.retain(|k| allowed(&inner, k));
+            legacy_ack_exposed_keys.retain(|k| allowed(&inner, k));
             deduped_main_session_keys.retain(|k| main_session_allowed(&inner, k));
 
             let (
@@ -14660,7 +14717,20 @@ impl HubEngine {
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
             self.relay_signal(&ctx.tenant_id).notify_waiters();
-            (rec, removed_keys)
+            // P0-1: Echo legacy main-only keys ONLY in the owner's heartbeat HTTP response
+            // (persisted `execution_nodes` and WS/collaborator payloads remain strictly stripped).
+            let mut owner_view = rec;
+            for k in &legacy_ack_direct_dm_keys {
+                if !owner_view.direct_dm_bot_keys.contains(k) {
+                    owner_view.direct_dm_bot_keys.push(k.clone());
+                }
+            }
+            for k in &legacy_ack_exposed_keys {
+                if !owner_view.exposed_bot_keys.contains(k) {
+                    owner_view.exposed_bot_keys.push(k.clone());
+                }
+            }
+            (owner_view, removed_keys)
         };
 
         if !removed_keys.is_empty() {

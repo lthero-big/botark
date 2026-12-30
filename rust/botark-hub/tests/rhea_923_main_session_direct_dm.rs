@@ -18,12 +18,19 @@ use botark_hub::{
     server::{build_router, AppState},
     storage::{EncryptedFileStorageBackend, StorageBackend},
 };
+use botark_hub::{
+    error::HubResult,
+    models::{
+        ContentSlotsSnapshot, SecurityStateSnapshot, UserAuthStateSnapshot, VaultSnapshotFile,
+    },
+    replay::ReplaySnapshot,
+};
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 use tokio::net::TcpListener;
@@ -796,8 +803,23 @@ async fn test_4_to_7_p1_3_through_p1_8_counterexamples_and_startup_recovery() {
             .is_none_or(|a| a.is_empty()),
         "Unauthorized keys MUST be stripped on heartbeat: {hb_unauth}"
     );
-    // Grok must also NOT appear in directDmBotKeys
-    assert_eq!(hb_unauth["node"]["directDmBotKeys"], json!([muse_rk]));
+    // P0-1: Legacy Grok key in `directDmBotKeys` is echoed ONLY in the owner's heartbeat HTTP
+    // response so legacy desktops pass `every(...)` without stopping `meta-muse` / `gemini-web`,
+    // while persisted node state strictly strips Grok.
+    assert_eq!(
+        hb_unauth["node"]["directDmBotKeys"],
+        json!([muse_rk, grok_a_rk])
+    );
+    {
+        let persisted_log = backend.load_event_log().unwrap().unwrap();
+        let persisted_node = persisted_log
+            .execution_nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .unwrap();
+        assert_eq!(persisted_node.direct_dm_bot_keys, vec![muse_rk.clone()]);
+        assert!(persisted_node.main_session_direct_dm_bot_keys.is_empty());
+    }
 
     // Authorize ONLY grok-a on Mac
     let (st, _) = patch_json(
@@ -1285,6 +1307,1160 @@ async fn test_4_to_7_p1_3_through_p1_8_counterexamples_and_startup_recovery() {
         .find(|j| j.job_id == q_job_id)
         .unwrap();
     assert_eq!(j_ok.state, GroupRelayJobState::QueuedOffline);
+
+    handle.abort();
+}
+
+// ===========================================================================
+// Test 4 (P0-1 & P2-3): Legacy Desktop Heartbeat/Claim Compat + Collab Strip
+// ===========================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_4_p0_1_legacy_desktop_heartbeat_claim_and_collaborator_sanitization() {
+    let hub_id = "hub-r923-p01";
+    let (base, hub, backend, _dir, handle) = start_hub(hub_id).await;
+    let api = format!("{}/api/hub/v1", base);
+    let client = reqwest::Client::new();
+
+    hub.create_user(
+        "owner_p01",
+        "OwnerPass!923",
+        Some("Owner"),
+        Some("default"),
+        Some("acct_p01_a"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    hub.create_user(
+        "peer_p01",
+        "PeerPass!923",
+        Some("Peer"),
+        Some("default"),
+        Some("acct_p01_b"),
+        None,
+        Some("user"),
+    )
+    .unwrap();
+    let (mac_tok, _) = login(&client, &base, "owner_p01", "OwnerPass!923", "Legacy Mac", "mac").await;
+    let (web_tok, _) = login(&client, &base, "owner_p01", "OwnerPass!923", "Owner Web", "web").await;
+    let (peer_tok, _) = login(&client, &base, "peer_p01", "PeerPass!923", "Peer Web", "web").await;
+
+    // Create shared workspace so peer can collaborate and see shared bots
+    let (st, ws_res) = post_json(
+        &client,
+        &format!("{}/workspaces", api),
+        &web_tok,
+        json!({ "name": "P0-1 Lab" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{ws_res}");
+    let ws_id = ws_res["workspace"]["workspaceId"].as_str().unwrap().to_string();
+    let (st, inv) = post_json(
+        &client,
+        &format!("{}/workspaces/{}/invites", api, ws_id),
+        &web_tok,
+        json!({ "targetUsername": "peer_p01" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{inv}");
+    let inv_id = inv["invite"]["inviteId"].as_str().unwrap().to_string();
+    let (st, acc) = post_json(
+        &client,
+        &format!("{}/workspaces/invites/{}/accept", api, inv_id),
+        &peer_tok,
+        json!({ "activate": true }),
+    )
+    .await;
+    assert_eq!(st, 200, "{acc}");
+
+    let node_id = "node_legacy_mac";
+    let (_, r_grok) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "grok",
+            "botId": "grok-leg",
+            "displayName": "Grok Legacy",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "acceptsDelegation": false,
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    let grok_rk = r_grok["bot"]["routeKey"].as_str().unwrap().to_string();
+
+    let (_, r_muse) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "meta-muse",
+            "botId": "muse-leg",
+            "displayName": "Muse Legacy",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "shared_workspace",
+            "workspaceId": ws_id,
+            "acceptsDelegation": true,
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    let muse_rk = r_muse["bot"]["routeKey"].as_str().unwrap().to_string();
+
+    let (_, r_gem) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "gemini-web",
+            "botId": "gem-leg",
+            "displayName": "Gemini Legacy",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "acceptsDelegation": true,
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    let gem_rk = r_gem["bot"]["routeKey"].as_str().unwrap().to_string();
+
+    // Legacy desktop sends heartbeat advertising [grok, muse, gemini-web] in directDmBotKeys & exposedBotKeys
+    let all_three = vec![grok_rk.clone(), muse_rk.clone(), gem_rk.clone()];
+    for round in 0..2 {
+        // round 0 = write path, round 1 = fast-return read path
+        let (st, hb) = post_json(
+            &client,
+            &format!("{}/nodes/status", api),
+            &mac_tok,
+            json!({
+                "nodeId": node_id,
+                "displayName": "Legacy Mac",
+                "platform": "mac",
+                "status": "online",
+                "catalogBotKeys": all_three,
+                "directDmBotKeys": all_three,
+                "exposedBotKeys": all_three
+            }),
+        )
+        .await;
+        assert_eq!(st, 200, "round={round} hb={hb}");
+        let resp_dm = hb["node"]["directDmBotKeys"].as_array().unwrap();
+        // 1) Owner heartbeat response echoes all 3 in directDmBotKeys so old desktop `every(...)` passes!
+        for k in &all_three {
+            assert!(
+                resp_dm.iter().any(|x| x.as_str() == Some(k.as_str())),
+                "round={round} missing {k} in owner directDmBotKeys echo: {hb}"
+            );
+        }
+        // `grok` has `acceptsDelegation=false` so exposedBotKeys still strips grok (RHEA-789)
+        let resp_exp = hb["node"]["exposedBotKeys"].as_array().unwrap();
+        assert!(!resp_exp.iter().any(|x| x.as_str() == Some(grok_rk.as_str())));
+        assert!(resp_exp.iter().any(|x| x.as_str() == Some(muse_rk.as_str())));
+        assert!(resp_exp.iter().any(|x| x.as_str() == Some(gem_rk.as_str())));
+    }
+
+    // Also verify persisted node state NEVER retains Grok in direct_dm_bot_keys or exposed_bot_keys!
+    {
+        let persisted = backend.load_event_log().unwrap().unwrap();
+        let pnode = persisted
+            .execution_nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .unwrap();
+        assert!(!pnode.direct_dm_bot_keys.contains(&grok_rk));
+        assert!(!pnode.exposed_bot_keys.contains(&grok_rk));
+        assert!(pnode.direct_dm_bot_keys.contains(&muse_rk));
+        assert!(pnode.direct_dm_bot_keys.contains(&gem_rk));
+    }
+
+    // P2-3: Authorize grok on Mac (version becomes 1), then verify collaborator directory strips
+    // `mainSessionDirectDmAuthorized` and `mainSessionAuthVersion` (and never exposes grok keys).
+    let (st, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+        &mac_tok,
+        json!({ "mainSessionDirectDmAuthorized": true }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    // Simulate a non-self bot that previously had non-zero main_session_auth_version on shared muse
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == muse_rk)
+            .unwrap()
+            .main_session_auth_version = 7;
+    }
+    let (st, peer_dir) = get_json(&client, &format!("{}/directory/bots", api), &peer_tok).await;
+    assert_eq!(st, 200, "{peer_dir}");
+    let peer_muse = peer_dir["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["routeKey"].as_str() == Some(muse_rk.as_str()))
+        .expect("peer should see shared muse bot");
+    assert_eq!(peer_muse["mainSessionDirectDmAuthorized"], json!(false));
+    assert_eq!(peer_muse["mainSessionAuthVersion"], json!(0));
+    let (st, peer_av) =
+        get_json(&client, &format!("{}/directory/bots/availability", api), &peer_tok).await;
+    assert_eq!(st, 200, "{peer_av}");
+    let peer_muse_av = peer_av["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["routeKey"].as_str() == Some(muse_rk.as_str()))
+        .expect("peer should see shared muse availability");
+    assert_eq!(peer_muse_av["availability"]["mainSessionDirectDmAuthorized"], json!(false));
+    assert_eq!(peer_muse_av["availability"]["mainSessionAuthVersion"], json!(0));
+
+    // Open DMs for muse, gemini-web, and grok; enqueue messages to all 3
+    let (_, dm_muse) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &web_tok,
+        json!({ "targetRouteKey": muse_rk }),
+    )
+    .await;
+    let conv_muse = dm_muse["conversation"]["conversationId"].as_str().unwrap().to_string();
+    let (_, dm_gem) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &web_tok,
+        json!({ "targetRouteKey": gem_rk }),
+    )
+    .await;
+    let conv_gem = dm_gem["conversation"]["conversationId"].as_str().unwrap().to_string();
+    let (_, dm_grok) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &web_tok,
+        json!({ "targetRouteKey": grok_rk }),
+    )
+    .await;
+    let conv_grok = dm_grok["conversation"]["conversationId"].as_str().unwrap().to_string();
+
+    assert_eq!(
+        post_json(&client, &format!("{}/conversations/{}/messages", api, conv_muse), &web_tok, json!({ "text": "hi muse" })).await.0,
+        201
+    );
+    assert_eq!(
+        post_json(&client, &format!("{}/conversations/{}/messages", api, conv_gem), &web_tok, json!({ "text": "hi gem" })).await.0,
+        201
+    );
+    // Grok is authorized, node doesn't advertise mainSessionDirectDmBotKeys -> offline queueable
+    assert_eq!(
+        post_json(
+            &client,
+            &format!("{}/conversations/{}/messages", api, conv_grok),
+            &web_tok,
+            json!({ "text": "hi grok", "offlineQueuePolicy": "queue_cancellable", "offlineQueueTtlMs": 120000 })
+        )
+        .await
+        .0,
+        201
+    );
+
+    // 2) Legacy desktop claims with [grok, muse, gemini-web] in directDmBotKeys and [muse, gemini-web] in exposedBotKeys:
+    // MUST succeed (200), claim BOTH muse & gemini-web, and NEVER claim grok!
+    let (st, claimed) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({
+            "waitMs": 0,
+            "maxJobs": 4,
+            "directDmBotKeys": all_three,
+            "exposedBotKeys": [muse_rk, gem_rk],
+            "supportedProviders": ["grok", "meta-muse", "gemini-web"]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "Legacy claim MUST NOT 403 due to legacy grok key: {claimed}");
+    let leases = claimed["leases"].as_array().unwrap();
+    let leased_keys: Vec<&str> = leases
+        .iter()
+        .filter_map(|l| l["targetRouteKey"].as_str())
+        .collect();
+    assert!(leased_keys.contains(&muse_rk.as_str()), "missing muse: {leases:?}");
+    assert!(leased_keys.contains(&gem_rk.as_str()), "missing gemini-web: {leases:?}");
+    assert!(!leased_keys.contains(&grok_rk.as_str()), "legacy claim MUST NEVER lease grok: {leases:?}");
+
+    // 3) Unregistered bogus Grok key in claim STILL returns 403 NODE_LEASE_MISMATCH
+    let bogus_grok = format!("{hub_id}::grok::acct_p01_a::nobody");
+    let (st, bad) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({
+            "waitMs": 0,
+            "directDmBotKeys": [bogus_grok]
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "Bogus unregistered grok key must still fail closed: {bad}");
+
+    handle.abort();
+}
+
+// ===========================================================================
+// Test 5 (P1-A): PATCH Revocation Not Bypassed by Unchanged groupId or Protected Name
+// ===========================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_5_p1_a_patch_revocation_with_unchanged_group_or_protected_name() {
+    let hub_id = "hub-r923-p1a";
+    let (base, hub, _backend, _dir, handle) = start_hub(hub_id).await;
+    let api = format!("{}/api/hub/v1", base);
+    let client = reqwest::Client::new();
+
+    hub.create_user(
+        "owner_p1a",
+        "OwnerPass!923",
+        Some("Owner"),
+        Some("default"),
+        Some("acct_p1a"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    let (mac_tok, _) = login(&client, &base, "owner_p1a", "OwnerPass!923", "Mac", "mac").await;
+    let (web_tok, _) = login(&client, &base, "owner_p1a", "OwnerPass!923", "Web", "web").await;
+
+    let node_id = "node_p1a_mac";
+    let (_, r_grok) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "grok",
+            "botId": "grok-p1a",
+            "displayName": "Grok Orig",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    let grok_rk = r_grok["bot"]["routeKey"].as_str().unwrap().to_string();
+
+    // Create bot group and assign it + protect user displayName
+    let (st, g_res) = post_json(
+        &client,
+        &format!("{}/bot-groups", api),
+        &web_tok,
+        json!({ "name": "Group A" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{g_res}");
+    let group_id = g_res["group"]["groupId"].as_str().unwrap().to_string();
+    let (st, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+        &web_tok,
+        json!({ "groupId": group_id, "displayName": "My Custom Grok", "userRename": true }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (_, dm_res) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &web_tok,
+        json!({ "targetRouteKey": grok_rk }),
+    )
+    .await;
+    let conv_id = dm_res["conversation"]["conversationId"].as_str().unwrap().to_string();
+
+    // Run BOTH subcases: (1) unchanged groupId, (2) name-protected automatic displayName
+    let cases = [
+        ("unchanged_group", json!({ "mainSessionDirectDmAuthorized": false, "groupId": group_id })),
+        ("protected_name", json!({ "mainSessionDirectDmAuthorized": false, "displayName": "Grok Orig" })),
+    ];
+    let mut expected_ver = 0u64;
+    for (label, revoke_patch) in cases {
+        // Bring node online, authorize Main DM, advertise mainSessionDirectDmBotKeys
+        let (st, _) = post_json(
+            &client,
+            &format!("{}/nodes/status", api),
+            &mac_tok,
+            json!({ "nodeId": node_id, "displayName": "Mac", "platform": "mac", "status": "online" }),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (st, auth_res) = patch_json(
+            &client,
+            &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+            &mac_tok,
+            json!({ "mainSessionDirectDmAuthorized": true }),
+        )
+        .await;
+        assert_eq!(st, 200, "{label}: {auth_res}");
+        expected_ver += 1;
+        assert_eq!(auth_res["bot"]["mainSessionAuthVersion"], json!(expected_ver));
+        let (st, _) = post_json(
+            &client,
+            &format!("{}/nodes/status", api),
+            &mac_tok,
+            json!({
+                "nodeId": node_id,
+                "displayName": "Mac",
+                "platform": "mac",
+                "status": "online",
+                "mainSessionDirectDmBotKeys": [grok_rk]
+            }),
+        )
+        .await;
+        assert_eq!(st, 200);
+
+        // Enqueue an active Main job
+        let (st, m_act) = post_json(
+            &client,
+            &format!("{}/conversations/{}/messages", api, conv_id),
+            &web_tok,
+            json!({ "text": format!("active {label}") }),
+        )
+        .await;
+        assert_eq!(st, 201, "{m_act}");
+        let active_job_id = m_act["routingReceipts"][0]["relayJobId"].as_str().unwrap().to_string();
+
+        // Also seed a QueuedOffline Main job by cloning the active one in QueuedOffline state
+        let offline_job_id = format!("grj_offline_{label}");
+        {
+            let mut inner = hub.inner.write().unwrap();
+            let mut q = inner
+                .event_log
+                .group_relay_jobs
+                .iter()
+                .find(|j| j.job_id == active_job_id)
+                .unwrap()
+                .clone();
+            q.job_id = offline_job_id.clone();
+            q.state = GroupRelayJobState::QueuedOffline;
+            inner.event_log.group_relay_jobs.push(q);
+        }
+
+        // Execute PATCH revocation with unchanged groupId / protected displayName
+        let (st, rev_res) = patch_json(
+            &client,
+            &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+            &mac_tok,
+            revoke_patch,
+        )
+        .await;
+        assert_eq!(st, 200, "{label}: {rev_res}");
+        expected_ver += 1;
+        assert_eq!(
+            rev_res["bot"]["mainSessionDirectDmAuthorized"],
+            json!(false),
+            "{label}: revocation MUST NOT be bypassed!"
+        );
+        assert_eq!(
+            rev_res["bot"]["mainSessionAuthVersion"],
+            json!(expected_ver),
+            "{label}: version must increment"
+        );
+
+        let inner = hub.inner.read().unwrap();
+        let node = inner
+            .event_log
+            .execution_nodes
+            .iter()
+            .find(|n| n.node_id == node_id)
+            .unwrap();
+        assert!(
+            node.main_session_direct_dm_bot_keys.is_empty(),
+            "{label}: node Main keys must be pruned"
+        );
+        for jid in [&active_job_id, &offline_job_id] {
+            let j = inner
+                .event_log
+                .group_relay_jobs
+                .iter()
+                .find(|x| &x.job_id == jid)
+                .unwrap();
+            assert_eq!(j.state, GroupRelayJobState::RevokedCancelled, "{label} {jid}");
+            assert_eq!(j.error_code.as_deref(), Some("MAIN_SESSION_AUTH_REVOKED"), "{label} {jid}");
+        }
+    }
+
+    handle.abort();
+}
+
+// ===========================================================================
+// Test 6 (P1-B): Legacy Pre-Upgrade Queued Grok DirectDm (`session_kind: None`) Rejected
+// ===========================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_6_p1_b_legacy_queued_grok_direct_dm_without_session_kind_rejected() {
+    let hub_id = "hub-r923-p1b";
+    let (base, hub, backend, _dir, handle) = start_hub(hub_id).await;
+    let api = format!("{}/api/hub/v1", base);
+    let client = reqwest::Client::new();
+
+    hub.create_user(
+        "owner_p1b",
+        "OwnerPass!923",
+        Some("Owner"),
+        Some("default"),
+        Some("acct_p1b"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    let (mac_tok, _) = login(&client, &base, "owner_p1b", "OwnerPass!923", "Mac", "mac").await;
+    let (web_tok, _) = login(&client, &base, "owner_p1b", "OwnerPass!923", "Web", "web").await;
+
+    let node_id = "node_p1b_mac";
+    let (_, r_grok) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "grok",
+            "botId": "grok-p1b",
+            "displayName": "Grok P1B",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    let grok_rk = r_grok["bot"]["routeKey"].as_str().unwrap().to_string();
+    let (_, dm_res) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &web_tok,
+        json!({ "targetRouteKey": grok_rk }),
+    )
+    .await;
+    let conv_id = dm_res["conversation"]["conversationId"].as_str().unwrap().to_string();
+    let (st, m_res) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "pre-upgrade prompt" }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let msg_id = m_res["data"]["messageId"].as_str().unwrap().to_string();
+
+    // Synthesize a pre-upgrade Grok DirectDm job (`session_kind: None` in JSON snapshot)
+    let now = now_ms();
+    let legacy_job_json = json!({
+        "jobId": "grj_legacy_grok_pre_upgrade",
+        "tenantId": "default",
+        "conversationId": conv_id,
+        "sourceMessageId": msg_id,
+        "sourceActorId": hub.inner.read().unwrap().event_log.conversations[0].created_by,
+        "sourceAccountId": "acct_p1b",
+        "sourceDeviceId": "dev_legacy",
+        "targetRoute": {
+            "hubId": hub_id,
+            "providerId": "grok",
+            "accountId": "acct_p1b",
+            "botId": "grok-p1b"
+        },
+        "targetRouteKey": grok_rk,
+        "targetDisplayName": "Grok P1B",
+        "targetAccountAlias": "acct_p1b",
+        "executionNodeId": node_id,
+        "isolatedSessionMode": "fresh_session",
+        "includesFullHistory": false,
+        "prompt": "pre-upgrade prompt",
+        "dedupKey": "dedup_legacy_grok_pre_upgrade",
+        "jobPurpose": "direct_dm",
+        "initiatedByHuman": true,
+        "state": "queued_offline",
+        "timeoutMs": 120000,
+        "createdAtMs": now - 1000,
+        "updatedAtMs": now - 1000,
+        "deadlineAtMs": now + 120_000,
+        "expiresAtMs": now + 120_000
+    });
+    let legacy_job: botark_hub::models::GroupRelayJobRecord =
+        serde_json::from_value(legacy_job_json).unwrap();
+    assert_eq!(legacy_job.session_kind, None);
+
+    // 1) Startup recovery MUST auto-cancel the legacy `session_kind: None` Grok DirectDm job!
+    let mut snap = backend.load_event_log().unwrap().unwrap();
+    snap.group_relay_jobs.push(legacy_job.clone());
+    let changed = HubEngine::reconcile_group_relay_jobs_on_startup_locked(&mut snap, now_ms());
+    assert!(changed >= 1);
+    let rec = snap
+        .group_relay_jobs
+        .iter()
+        .find(|j| j.job_id == "grj_legacy_grok_pre_upgrade")
+        .unwrap();
+    assert_eq!(rec.state, GroupRelayJobState::RevokedCancelled);
+    assert_eq!(rec.error_code.as_deref(), Some("MAIN_SESSION_NOT_AUTHORIZED"));
+
+    // 2) Live ACL check during claim MUST ALSO reject a `Queued` legacy `session_kind: None` Grok job!
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/nodes/status", api),
+        &mac_tok,
+        json!({
+            "nodeId": node_id,
+            "displayName": "Legacy Mac",
+            "platform": "mac",
+            "status": "online",
+            "directDmBotKeys": [grok_rk]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    {
+        let mut inner = hub.inner.write().unwrap();
+        // Even if node somehow held grok in direct_dm_bot_keys before first heartbeat:
+        inner.event_log.execution_nodes[0]
+            .direct_dm_bot_keys
+            .push(grok_rk.clone());
+        let mut live_legacy = legacy_job;
+        live_legacy.job_id = "grj_legacy_grok_live".into();
+        live_legacy.state = GroupRelayJobState::Queued;
+        inner.event_log.group_relay_jobs.push(live_legacy);
+    }
+    let (st, claimed) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({
+            "waitMs": 0,
+            "maxJobs": 4,
+            "directDmBotKeys": [grok_rk],
+            "supportedProviders": ["grok"]
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{claimed}");
+    assert!(
+        claimed["leases"].as_array().unwrap().is_empty(),
+        "Legacy desktop MUST NOT claim session_kind:None Grok job: {claimed}"
+    );
+
+    handle.abort();
+}
+
+// ===========================================================================
+// Test 7 (P1-C & P2-4): 5-Checkpoint Counterexamples, Heartbeat Prune & Persist Rollback
+// ===========================================================================
+struct FaultBackend {
+    inner: Arc<EncryptedFileStorageBackend>,
+    fail_event_log: Arc<AtomicBool>,
+}
+
+impl StorageBackend for FaultBackend {
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+    fn load_event_log(&self) -> HubResult<Option<EventLogSnapshot>> {
+        self.inner.load_event_log()
+    }
+    fn save_event_log(&self, s: &EventLogSnapshot) -> HubResult<()> {
+        if self.fail_event_log.load(Ordering::SeqCst) {
+            return Err(botark_hub::error::HubError::internal("injected save_event_log failure"));
+        }
+        self.inner.save_event_log(s)
+    }
+    fn load_content_slots(&self) -> HubResult<Option<ContentSlotsSnapshot>> {
+        self.inner.load_content_slots()
+    }
+    fn save_content_slots(&self, s: &ContentSlotsSnapshot) -> HubResult<()> {
+        self.inner.save_content_slots(s)
+    }
+    fn load_security_state(&self) -> HubResult<Option<SecurityStateSnapshot>> {
+        self.inner.load_security_state()
+    }
+    fn save_security_state(&self, s: &SecurityStateSnapshot) -> HubResult<()> {
+        self.inner.save_security_state(s)
+    }
+    fn load_users_state(&self) -> HubResult<Option<UserAuthStateSnapshot>> {
+        self.inner.load_users_state()
+    }
+    fn backup_users_v1(&self) -> HubResult<()> {
+        self.inner.backup_users_v1()
+    }
+    fn save_users_state(&self, s: &UserAuthStateSnapshot) -> HubResult<()> {
+        self.inner.save_users_state(s)
+    }
+    fn load_connectors_vault(&self) -> HubResult<Option<VaultSnapshotFile>> {
+        self.inner.load_connectors_vault()
+    }
+    fn save_connectors_vault(&self, s: &VaultSnapshotFile) -> HubResult<()> {
+        self.inner.save_connectors_vault(s)
+    }
+    fn save_replay(&self, s: &ReplaySnapshot) -> HubResult<bool> {
+        self.inner.save_replay(s)
+    }
+    fn put_attachment_blob(&self, id: &str, aad: &str, b: &[u8]) -> HubResult<()> {
+        self.inner.put_attachment_blob(id, aad, b)
+    }
+    fn get_attachment_blob(&self, id: &str, aad: &str) -> HubResult<Option<Vec<u8>>> {
+        self.inner.get_attachment_blob(id, aad)
+    }
+    fn delete_attachment_blob(&self, id: &str) -> HubResult<()> {
+        self.inner.delete_attachment_blob(id)
+    }
+    fn list_attachment_blob_ids(&self) -> HubResult<Vec<String>> {
+        self.inner.list_attachment_blob_ids()
+    }
+    fn export_attachment_envelope(&self, id: &str) -> HubResult<Option<String>> {
+        self.inner.export_attachment_envelope(id)
+    }
+    fn import_attachment_envelope(&self, id: &str, e: &str) -> HubResult<()> {
+        self.inner.import_attachment_envelope(id, e)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_7_p1_c_five_checkpoints_heartbeat_prune_and_persist_failure_rollback() {
+    let hub_id = "hub-r923-p1c";
+    let dir = std::env::temp_dir().join(format!("botark-r923-p1c-{}", random_hex(6)));
+    fs::create_dir_all(&dir).unwrap();
+    let master = generate_master_key_base64url();
+    let files = Arc::new(EncryptedFileStorageBackend::new(&dir, &master, hub_id).unwrap());
+    let fail_event_log = Arc::new(AtomicBool::new(false));
+    let fault_backend = Arc::new(FaultBackend {
+        inner: files.clone(),
+        fail_event_log: fail_event_log.clone(),
+    });
+    let hub = HubEngine::new(
+        HubConfig {
+            hub_id: hub_id.to_string(),
+            ..HubConfig::default()
+        },
+        fault_backend,
+    )
+    .unwrap();
+    let app = build_router(AppState {
+        hub: hub.clone(),
+        delegation: DelegationEngine::new(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let api = format!("{}/api/hub/v1", base);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let client = reqwest::Client::new();
+
+    hub.create_user(
+        "owner_p1c",
+        "OwnerPass!923",
+        Some("Owner"),
+        Some("default"),
+        Some("acct_p1c"),
+        None,
+        Some("owner"),
+    )
+    .unwrap();
+    let (mac_tok, _) = login(&client, &base, "owner_p1c", "OwnerPass!923", "Mac", "mac").await;
+    let (web_tok, _) = login(&client, &base, "owner_p1c", "OwnerPass!923", "Web", "web").await;
+
+    let node_id = "node_p1c_mac";
+    let (_, r_grok) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "grok",
+            "botId": "grok-p1c",
+            "displayName": "Grok P1C",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "connectorState": "ready"
+        }),
+    )
+    .await;
+    let grok_rk = r_grok["bot"]["routeKey"].as_str().unwrap().to_string();
+    let (_, dm_res) = post_json(
+        &client,
+        &format!("{}/conversations/direct", api),
+        &web_tok,
+        json!({ "targetRouteKey": grok_rk }),
+    )
+    .await;
+    let conv_id = dm_res["conversation"]["conversationId"].as_str().unwrap().to_string();
+
+    let bring_online = || async {
+        let (st, _) = post_json(
+            &client,
+            &format!("{}/nodes/status", api),
+            &mac_tok,
+            json!({
+                "nodeId": node_id,
+                "displayName": "Mac",
+                "platform": "mac",
+                "status": "online",
+                "mainSessionDirectDmBotKeys": [grok_rk]
+            }),
+        )
+        .await;
+        assert_eq!(st, 200);
+    };
+    let foreign_participant = || HubParticipant {
+        participant_id: "usr_intruder".into(),
+        kind: "human".into(),
+        role: "member".into(),
+        display_name: "Intruder".into(),
+        platform_id: None,
+        account_id: Some("acct_intruder".into()),
+        account_alias: None,
+        route: None,
+        muted: None,
+        joined_at_ms: now_ms(),
+        left_at_ms: None,
+    };
+
+    // Bring online first so Mac can authorize Main DM
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/nodes/status", api),
+        &mac_tok,
+        json!({ "nodeId": node_id, "displayName": "Mac", "platform": "mac", "status": "online" }),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // --- (A) Persist-failure rollback on PATCH enable (false -> true) ---
+    fail_event_log.store(true, Ordering::SeqCst);
+    let (st, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+        &mac_tok,
+        json!({ "mainSessionDirectDmAuthorized": true }),
+    )
+    .await;
+    assert_eq!(st, 500);
+    fail_event_log.store(false, Ordering::SeqCst);
+    {
+        let inner = hub.inner.read().unwrap();
+        let b = inner.event_log.bots.iter().find(|b| b.route_key == grok_rk).unwrap();
+        assert!(!b.main_session_direct_dm_authorized);
+        assert_eq!(b.main_session_auth_version, 0);
+    }
+
+    // Now authorize cleanly and advertise Main key
+    assert_eq!(
+        patch_json(
+            &client,
+            &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+            &mac_tok,
+            json!({ "mainSessionDirectDmAuthorized": true }),
+        )
+        .await
+        .0,
+        200
+    );
+    bring_online().await;
+
+    // --- (B) Heartbeat removing Main key cancels BOTH active & QueuedOffline Main jobs ---
+    let (st, m1) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "hb prune test" }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let hb_active_id = m1["routingReceipts"][0]["relayJobId"].as_str().unwrap().to_string();
+    let hb_offline_id = "grj_hb_prune_offline".to_string();
+    {
+        let mut inner = hub.inner.write().unwrap();
+        let mut q = inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .find(|j| j.job_id == hb_active_id)
+            .unwrap()
+            .clone();
+        q.job_id = hb_offline_id.clone();
+        q.state = GroupRelayJobState::QueuedOffline;
+        inner.event_log.group_relay_jobs.push(q);
+    }
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/nodes/status", api),
+        &mac_tok,
+        json!({
+            "nodeId": node_id,
+            "displayName": "Mac",
+            "platform": "mac",
+            "status": "online",
+            "mainSessionDirectDmBotKeys": []
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    {
+        let inner = hub.inner.read().unwrap();
+        for jid in [&hb_active_id, &hb_offline_id] {
+            let j = inner.event_log.group_relay_jobs.iter().find(|x| &x.job_id == jid).unwrap();
+            assert_eq!(j.state, GroupRelayJobState::RevokedCancelled, "hb prune {jid}");
+            assert_eq!(j.error_code.as_deref(), Some("MAIN_SESSION_AUTH_REVOKED"));
+        }
+    }
+    bring_online().await;
+
+    // --- (C) Persist-failure rollback on PATCH revoke AND register_bot_with_metadata revoke ---
+    let (st, m_rb) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "rollback job" }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let rb_job_id = m_rb["routingReceipts"][0]["relayJobId"].as_str().unwrap().to_string();
+
+    // C1: PATCH revoke fails to persist -> memory must keep authorized=true, version=1, node key, job Queued
+    fail_event_log.store(true, Ordering::SeqCst);
+    let (st, _) = patch_json(
+        &client,
+        &format!("{}/directory/bots/{}", api, encode_rk(&grok_rk)),
+        &web_tok,
+        json!({ "mainSessionDirectDmAuthorized": false }),
+    )
+    .await;
+    assert_eq!(st, 500);
+    fail_event_log.store(false, Ordering::SeqCst);
+    {
+        let inner = hub.inner.read().unwrap();
+        let b = inner.event_log.bots.iter().find(|b| b.route_key == grok_rk).unwrap();
+        assert!(b.main_session_direct_dm_authorized);
+        assert_eq!(b.main_session_auth_version, 1);
+        assert!(inner.event_log.execution_nodes[0].main_session_direct_dm_bot_keys.contains(&grok_rk));
+        let j = inner.event_log.group_relay_jobs.iter().find(|j| j.job_id == rb_job_id).unwrap();
+        assert_eq!(j.state, GroupRelayJobState::Queued);
+    }
+
+    // C2 (P2-4): register_bot_with_metadata disabling bot fails to persist -> memory rolls back completely
+    fail_event_log.store(true, Ordering::SeqCst);
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/directory/bots", api),
+        &mac_tok,
+        json!({
+            "providerId": "grok",
+            "botId": "grok-p1c",
+            "displayName": "Grok P1C",
+            "locality": "desktop_local_node",
+            "executionNodeId": node_id,
+            "visibilityScope": "owner_only",
+            "connectorState": "ready",
+            "enabled": false
+        }),
+    )
+    .await;
+    assert_eq!(st, 500);
+    fail_event_log.store(false, Ordering::SeqCst);
+    {
+        let inner = hub.inner.read().unwrap();
+        let b = inner.event_log.bots.iter().find(|b| b.route_key == grok_rk).unwrap();
+        assert!(b.enabled && b.main_session_direct_dm_authorized);
+        assert_eq!(b.main_session_auth_version, 1);
+        assert!(inner.event_log.execution_nodes[0].main_session_direct_dm_bot_keys.contains(&grok_rk));
+        let j = inner.event_log.group_relay_jobs.iter().find(|j| j.job_id == rb_job_id).unwrap();
+        assert_eq!(j.state, GroupRelayJobState::Queued);
+    }
+
+    // --- (D) Checkpoints #2 (claim), #3 (heartbeat), #4 (complete) with foreign member & in-flight revoke ---
+    // Checkpoint #2 (claim): inject foreign participant while rb_job_id is Queued -> claim cancels it
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner.event_log.conversations[0].participants.push(foreign_participant());
+    }
+    let (st, cl_for) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({ "waitMs": 0, "mainSessionDirectDmBotKeys": [grok_rk] }),
+    )
+    .await;
+    assert_eq!(st, 200, "{cl_for}");
+    assert!(cl_for["leases"].as_array().unwrap().is_empty());
+    {
+        let inner = hub.inner.read().unwrap();
+        let j = inner.event_log.group_relay_jobs.iter().find(|j| j.job_id == rb_job_id).unwrap();
+        assert_eq!(j.state, GroupRelayJobState::RevokedCancelled);
+        assert_eq!(j.error_code.as_deref(), Some("MAIN_SESSION_SHARED_SCOPE_FORBIDDEN"));
+    }
+    // Remove foreign participant for next checkpoint tests
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner.event_log.conversations[0]
+            .participants
+            .retain(|p| p.participant_id != "usr_intruder");
+    }
+
+    // Checkpoint #3 (heartbeat) & #4 (complete): claim a fresh job, then inject foreign participant
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "checkpoint 3 and 4 foreign" }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, cl_ok) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({ "waitMs": 0, "mainSessionDirectDmBotKeys": [grok_rk] }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let lease_for = cl_ok["leases"][0]["leaseId"].as_str().unwrap().to_string();
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner.event_log.conversations[0].participants.push(foreign_participant());
+    }
+    // Checkpoint #3 (heartbeat) with foreign participant: Hub immediately revokes & signals cancel
+    let (st, hb_for) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/{}/heartbeat", api, node_id, lease_for),
+        &mac_tok,
+        json!({ "phase": "streaming" }),
+    )
+    .await;
+    assert_eq!(st, 200, "heartbeat with foreign member must return cancel directive: {hb_for}");
+    assert_eq!(hb_for["revoked"], json!(true), "{hb_for}");
+    assert_eq!(hb_for["cancelRequested"], json!(true), "{hb_for}");
+    assert_eq!(hb_for["runState"], json!("revoked_cancelled"), "{hb_for}");
+    assert_eq!(hb_for["cancelReason"], json!("MAIN_SESSION_SHARED_SCOPE_FORBIDDEN"), "{hb_for}");
+    // Subsequent complete on that revoked lease is rejected with 403
+    let (st, cmp_for) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/{}/complete", api, node_id, lease_for),
+        &mac_tok,
+        json!({ "outcome": "completed", "replyText": "should not post" }),
+    )
+    .await;
+    assert_eq!(st, 403, "complete after foreign-member revoke must fail: {cmp_for}");
+    assert_eq!(cmp_for["code"], json!("MAIN_SESSION_SHARED_SCOPE_FORBIDDEN"));
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner.event_log.conversations[0]
+            .participants
+            .retain(|p| p.participant_id != "usr_intruder");
+    }
+
+    // Checkpoint #4 (complete directly without prior heartbeat) with foreign participant
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "checkpoint 4 direct foreign" }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, cl_for2) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({ "waitMs": 0, "mainSessionDirectDmBotKeys": [grok_rk] }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let lease_for2 = cl_for2["leases"][0]["leaseId"].as_str().unwrap().to_string();
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner.event_log.conversations[0].participants.push(foreign_participant());
+    }
+    let (st, cmp_for2) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/{}/complete", api, node_id, lease_for2),
+        &mac_tok,
+        json!({ "outcome": "completed", "replyText": "should not post direct" }),
+    )
+    .await;
+    assert_eq!(st, 403, "direct complete with foreign member must fail: {cmp_for2}");
+    assert_eq!(cmp_for2["code"], json!("MAIN_SESSION_SHARED_SCOPE_FORBIDDEN"));
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner.event_log.conversations[0]
+            .participants
+            .retain(|p| p.participant_id != "usr_intruder");
+    }
+
+    // Checkpoints #3 (heartbeat) & #4 (complete) with in-flight revocation
+    let (st, _) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "checkpoint 3 and 4 revoke" }),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let (st, cl_rev) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({ "waitMs": 0, "mainSessionDirectDmBotKeys": [grok_rk] }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let lease_rev = cl_rev["leases"][0]["leaseId"].as_str().unwrap().to_string();
+    // Revoke authorization mid-flight (flag flipped directly to test heartbeat/complete live ACL even before cancel)
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == grok_rk)
+            .unwrap()
+            .main_session_direct_dm_authorized = false;
+    }
+    let (st, hb_rev) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/{}/heartbeat", api, node_id, lease_rev),
+        &mac_tok,
+        json!({ "phase": "streaming" }),
+    )
+    .await;
+    assert_eq!(st, 200, "heartbeat after revoke must return cancel directive: {hb_rev}");
+    assert_eq!(hb_rev["revoked"], json!(true), "{hb_rev}");
+    assert_eq!(hb_rev["cancelRequested"], json!(true), "{hb_rev}");
+    assert_eq!(hb_rev["runState"], json!("revoked_cancelled"), "{hb_rev}");
+    assert_eq!(hb_rev["cancelReason"], json!("MAIN_SESSION_AUTH_REVOKED"), "{hb_rev}");
+    let (st, cmp_rev) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/{}/complete", api, node_id, lease_rev),
+        &mac_tok,
+        json!({ "outcome": "completed", "replyText": "should not post" }),
+    )
+    .await;
+    assert_eq!(st, 403, "complete after revoke must fail: {cmp_rev}");
+    assert_eq!(cmp_rev["code"], json!("MAIN_SESSION_AUTH_REVOKED"));
+
+    // Verify zero bot messages were posted from rejected completes
+    let (_, snap_after) = get_json(
+        &client,
+        &format!("{}/conversations/{}/snapshot", api, conv_id),
+        &web_tok,
+    )
+    .await;
+    let bot_msgs: Vec<&Value> = snap_after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["authorKind"].as_str() == Some("bot"))
+        .collect();
+    assert!(bot_msgs.is_empty(), "No bot message may be posted after rejected completes: {bot_msgs:?}");
 
     handle.abort();
 }

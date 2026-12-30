@@ -517,11 +517,13 @@ async fn test_direct_dm_idempotent_orthogonal_isolation_and_multi_device_continu
     assert_eq!(st, 200, "{node_resp}");
     let exp_keys = node_resp["node"]["exposedBotKeys"].as_array().unwrap();
     assert_eq!(exp_keys, &vec![json!(gw_rk)]);
+    // P0-1: Legacy Grok key is echoed in the owner heartbeat response `directDmBotKeys`
+    // (no execution authority; dot/hark still stripped) while persisted state strips Grok.
     let dm_keys = node_resp["node"]["directDmBotKeys"].as_array().unwrap();
-    assert_eq!(dm_keys.len(), 2);
+    assert_eq!(dm_keys.len(), 3);
+    assert!(dm_keys.contains(&json!(grok_rk)));
     assert!(dm_keys.contains(&json!(muse_rk)));
     assert!(dm_keys.contains(&json!(gw_rk)));
-    assert!(!dm_keys.contains(&json!(grok_rk)));
     assert!(!dm_keys.contains(&json!(dot_rk)));
     assert!(!dm_keys.contains(&json!(hark_rk)));
 

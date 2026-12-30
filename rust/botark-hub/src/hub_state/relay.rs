@@ -648,6 +648,23 @@ impl HubEngine {
         let mut newest = slot.lock().unwrap_or_else(|e| e.into_inner());
         let mut jobs = self.relay.lock().unwrap();
         let node = self.relay_node(ctx, nid)?;
+        // P0-1: Legacy desktops may still include main-session-only provider keys (e.g. grok)
+        // in `exposedBotKeys` or `directDmBotKeys` after reporting them in heartbeat (`catalog_bot_keys`).
+        // Silently ignore those legacy keys before counting `asked` so they NEVER trigger a whole-request
+        // 403 `NODE_LEASE_MISMATCH` that would starve co-hosted `meta-muse` / `gemini-web` bots, while
+        // NEVER granting them execution authority. Unknown/unregistered keys still fail with 403.
+        let is_legacy_main_only = |k: &Value| {
+            k.as_str().is_some_and(|s| {
+                s.split("::")
+                    .nth(1)
+                    .is_some_and(crate::availability::requires_main_session_for_direct_dm)
+                    && node.catalog_bot_keys.iter().any(|c| c == s)
+            })
+        };
+        let legacy_ignored = keys.iter().filter(|k| is_legacy_main_only(k)).count()
+            + direct_dm_keys.iter().filter(|k| is_legacy_main_only(k)).count();
+        keys.retain(|k| !is_legacy_main_only(k));
+        direct_dm_keys.retain(|k| !is_legacy_main_only(k));
         let asked = keys.len() + direct_dm_keys.len();
         let exposed = |k: &Value| node.exposed_bot_keys.iter().any(|x| k == x);
         keys.retain(exposed);
@@ -669,7 +686,7 @@ impl HubEngine {
         if withdrawn && (!woken || (offered == 0 && main_offered == 0)) {
             return Err(denied("NODE_LEASE_MISMATCH"));
         }
-        if asked == 0 && main_asked > 0 && main_offered == 0 {
+        if asked == 0 && main_offered == 0 && (main_asked > 0 || legacy_ignored > 0) {
             return Ok((Vec::new(), false));
         }
         // A node has one request open at a time, so an older one was abandoned, perhaps behind a
@@ -1579,26 +1596,26 @@ impl HubEngine {
     ) -> usize {
         let mut transitioned: Vec<(String, String, String, serde_json::Map<String, Value>)> =
             Vec::new();
-        let enabled_bot_keys: HashSet<(String, String)> = event_log
-            .bots
+        // P2-1: Use disjoint immutable field borrows on `event_log` instead of cloning snapshots
+        // (zero memory overhead under the 192M ceiling even when conversations/messages are large).
+        let bots_ref = &event_log.bots;
+        let nodes_ref = &event_log.execution_nodes;
+        let convs_ref = &event_log.conversations;
+        let collab_threads_ref = &event_log.collab_threads;
+        let delegations_ref = &event_log.delegations;
+        let messages_ref = &event_log.messages_by_conversation;
+        let enabled_bot_keys: HashSet<(&str, &str)> = bots_ref
             .iter()
             .filter(|b| b.enabled)
-            .map(|b| (b.tenant_id.clone(), b.route_key.clone()))
+            .map(|b| (b.tenant_id.as_str(), b.route_key.as_str()))
             .collect();
-        // Snapshot immutable read views for P1-7 checkpoint #5 (startup recovery of QueuedOffline Main jobs).
-        let bots_snap = event_log.bots.clone();
-        let nodes_snap = event_log.execution_nodes.clone();
-        let convs_snap = event_log.conversations.clone();
-        let collab_threads_snap = event_log.collab_threads.clone();
-        let delegations_snap = event_log.delegations.clone();
-        let messages_snap = event_log.messages_by_conversation.clone();
 
         for job in &mut event_log.group_relay_jobs {
             if job.state == GroupRelayJobState::QueuedOffline {
                 let expired = job.expires_at_ms.is_some_and(|exp| exp <= at_ms)
                     || job.deadline_at_ms <= at_ms;
                 let bot_still_enabled = enabled_bot_keys
-                    .contains(&(job.tenant_id.clone(), job.target_route_key.clone()));
+                    .contains(&(job.tenant_id.as_str(), job.target_route_key.as_str()));
                 if expired {
                     job.state = GroupRelayJobState::Timeout;
                     job.error_code = Some("OFFLINE_QUEUE_TTL_EXPIRED".to_string());
@@ -1624,7 +1641,7 @@ impl HubEngine {
                         {
                             return Err("MAIN_SESSION_AUTOMATION_FORBIDDEN");
                         }
-                        let Some(bot) = bots_snap.iter().find(|b| {
+                        let Some(bot) = bots_ref.iter().find(|b| {
                             b.tenant_id == job.tenant_id && b.route_key == job.target_route_key
                         }) else {
                             return Err("MAIN_SESSION_AUTH_REVOKED");
@@ -1647,7 +1664,7 @@ impl HubEngine {
                         {
                             return Err("MAIN_SESSION_AUTH_REVOKED");
                         }
-                        let node_ok = nodes_snap.iter().any(|n| {
+                        let node_ok = nodes_ref.iter().any(|n| {
                             n.tenant_id == job.tenant_id
                                 && n.node_id == job.execution_node_id
                                 && n.account_id == bot.route.account_id
@@ -1656,15 +1673,15 @@ impl HubEngine {
                         if !node_ok {
                             return Err("MAIN_SESSION_AUTH_REVOKED");
                         }
-                        let Some(conv) = convs_snap.iter().find(|c| {
+                        let Some(conv) = convs_ref.iter().find(|c| {
                             c.tenant_id == job.tenant_id && c.conversation_id == job.conversation_id
                         }) else {
                             return Err("MAIN_SESSION_AUTOMATION_FORBIDDEN");
                         };
-                        let is_internal_collab = collab_threads_snap.iter().any(|t| {
+                        let is_internal_collab = collab_threads_ref.iter().any(|t| {
                             t.tenant_id == job.tenant_id
                                 && t.backing_conversation_id == job.conversation_id
-                        }) || delegations_snap.iter().any(|d| {
+                        }) || delegations_ref.iter().any(|d| {
                             d.tenant_id == job.tenant_id
                                 && d.delegation_conversation_id == job.conversation_id
                         });
@@ -1706,7 +1723,7 @@ impl HubEngine {
                         }
                         let msg_key = conv_composite_key(&job.tenant_id, &job.conversation_id);
                         let src_ok = job.source_message_id.as_deref().is_some_and(|mid| {
-                            messages_snap
+                            messages_ref
                                 .get(&msg_key)
                                 .and_then(|list| {
                                     list.iter().find(|m| m.message_id == mid && m.status == "active")
@@ -1738,6 +1755,36 @@ impl HubEngine {
                             payload,
                         ));
                     }
+                } else if job.job_purpose == RelayJobPurpose::DirectDm
+                    && (crate::availability::requires_main_session_for_direct_dm(
+                        &job.target_route.provider_id,
+                    ) || bots_ref.iter().any(|b| {
+                        b.tenant_id == job.tenant_id
+                            && b.route_key == job.target_route_key
+                            && crate::availability::requires_main_session_for_direct_dm(
+                                &b.provider_id,
+                            )
+                    }))
+                {
+                    // P1-B: Pre-upgrade DirectDm jobs for main-session-only providers (`session_kind: None`
+                    // or `Some(Named)`) MUST be auto-cancelled on startup so they cannot bypass explicit
+                    // per-bot Main authorization.
+                    job.state = GroupRelayJobState::RevokedCancelled;
+                    job.error_code = Some("MAIN_SESSION_NOT_AUTHORIZED".to_string());
+                    job.error_message = Some(
+                        "Legacy queued Direct DM relay job for a main-session-only provider cannot run without explicit main-session authorization."
+                            .to_string(),
+                    );
+                    job.cancellation_outcome = Some("revoked_cancelled".to_string());
+                    job.completed_at_ms = Some(at_ms);
+                    job.updated_at_ms = at_ms;
+                    let payload = Self::build_group_relay_job_ws_payload(job);
+                    transitioned.push((
+                        job.tenant_id.clone(),
+                        job.conversation_id.clone(),
+                        job.source_actor_id.clone(),
+                        payload,
+                    ));
                 } else if !bot_still_enabled {
                     job.state = GroupRelayJobState::RevokedCancelled;
                     job.error_code = Some("COLLAB_PERMISSION_REVOKED".to_string());
@@ -2633,11 +2680,18 @@ impl HubEngine {
             return Ok(bot.clone());
         }
 
-        // RHEA-769 P1-2: Strict orthogonal capability & purpose boundary enforcement
+        // RHEA-769 P1-2 & RHEA-923 P1-B: Strict orthogonal capability & purpose boundary enforcement
         match job.job_purpose {
             RelayJobPurpose::DirectDm => {
                 if !job.initiated_by_human {
                     return Err("DIRECT_DM_AUTOMATION_FORBIDDEN");
+                }
+                if crate::availability::requires_main_session_for_direct_dm(&bot.provider_id)
+                    || crate::availability::requires_main_session_for_direct_dm(
+                        &job.target_route.provider_id,
+                    )
+                {
+                    return Err("MAIN_SESSION_NOT_AUTHORIZED");
                 }
                 if !crate::availability::supports_local_direct_dm_relay(&bot.provider_id) {
                     return Err("COLLAB_PERMISSION_REVOKED");

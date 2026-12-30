@@ -616,18 +616,25 @@ export function resolveHubBotAvailability(input: {
   if (requiresMain) {
     const authRequired = !mainSessionAuthorized || bot.visibilityScope !== 'owner_only'
     const connNotReady = bot.connectorState !== undefined && bot.connectorState !== 'ready'
+    const nodeDegraded =
+      matchedNode?.status === 'degraded' &&
+      Boolean(matchedNode.mainSessionDirectDmBotKeys?.includes(bot.routeKey))
     const directDmState: BotAvailabilityResolution['directDmState'] = authRequired
       ? 'main_session_auth_required'
       : connNotReady
         ? bot.connectorState === 'auth_expired' || bot.connectorState === 'error'
           ? 'degraded_error'
           : 'unconnected'
-        : 'waiting_local_node'
+        : nodeDegraded
+          ? 'degraded_error'
+          : 'waiting_local_node'
     const label = authRequired
       ? '未开启主会话跨端直聊'
       : connNotReady
         ? '请在桌面重新登录'
-        : '等待本地节点'
+        : nodeDegraded
+          ? resolved.label
+          : '等待本地节点'
     return {
       ...resolved,
       ...mainSessionProjection,
@@ -650,7 +657,21 @@ export function resolveHubBotAvailability(input: {
     }
   }
   const manual = !supportsLocalDirectDmRelay(bot.providerId) || directDmCap !== 'remote_isolated_relay'
-  const label = manual ? '仅目录可见 · 手工桥接' : bot.connectorState !== 'ready' ? '请在桌面重新登录' : '等待本地节点'
+  const nodeDegraded =
+    !manual &&
+    bot.connectorState === 'ready' &&
+    matchedNode?.status === 'degraded' &&
+    Boolean(
+      matchedNode.directDmBotKeys?.includes(bot.routeKey) ||
+        matchedNode.exposedBotKeys.includes(bot.routeKey)
+    )
+  const label = manual
+    ? '仅目录可见 · 手工桥接'
+    : bot.connectorState !== 'ready'
+      ? '请在桌面重新登录'
+      : nodeDegraded
+        ? resolved.label
+        : '等待本地节点'
   return {
     ...resolved,
     ...mainSessionProjection,
@@ -658,18 +679,24 @@ export function resolveHubBotAvailability(input: {
     executionCapability: autoCollabCap,
     directDmExecutionCapability: directDmCap,
     directDmAvailable: false,
-    directDmState: manual ? 'catalog_only_manual_bridge' : bot.connectorState !== 'ready' ? 'unconnected' : 'waiting_local_node',
+    directDmState: manual
+      ? 'catalog_only_manual_bridge'
+      : bot.connectorState !== 'ready'
+        ? (bot.connectorState === 'auth_expired' || bot.connectorState === 'error' ? 'degraded_error' : 'unconnected')
+        : nodeDegraded
+          ? 'degraded_error'
+          : 'waiting_local_node',
     autoCollabExecutionCapability: autoCollabCap,
     autoCollabAvailable: false,
     isAvailable: false,
     isHealthyNormal: false,
-    dotTone: 'offline',
-    state: 'waiting_local_node',
+    dotTone: nodeDegraded ? resolved.dotTone : 'offline',
+    state: nodeDegraded ? resolved.state : 'waiting_local_node',
     label,
     compactLabel: label,
     detail: label,
-    recoveryAction: 'none',
-    recoveryLabel: undefined
+    recoveryAction: nodeDegraded ? resolved.recoveryAction : 'none',
+    recoveryLabel: nodeDegraded ? resolved.recoveryLabel : undefined
   }
 }
 
