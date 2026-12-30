@@ -2,11 +2,18 @@ import { execFileSync } from 'node:child_process'
 import { X509Certificate } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import http from 'node:http'
 import https, { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { claimHttpsAgent, postCollabJob, hubHttpsAgent, sendSecureHubJsonRequest } from './hubTransport'
+import {
+  claimHttpsAgent,
+  DesktopHubTransportError,
+  postCollabJob,
+  hubHttpsAgent,
+  sendSecureHubJsonRequest
+} from './hubTransport'
 
 it('reuses at most four sockets per TLS origin', () => {
   expect(hubHttpsAgent).toMatchObject({ keepAlive: true, maxSockets: 4, maxCachedSessions: 0 })
@@ -65,5 +72,43 @@ it('isolates long claims from the normal TLS pool and 8s timeout', async () => {
     }
   } finally {
     request.mockRestore()
+  }
+})
+
+it('RHEA-941 P2 #2: postCollabJob preserves serverCode (e.g. RUN_ALREADY_TERMINAL) on 409 rejections', async () => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(409, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: false, code: 'RUN_ALREADY_TERMINAL', message: 'Relay job already terminal' }))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') throw new Error('Expected TCP address')
+    await expect(
+      postCollabJob(
+        {
+          endpointUrl: `http://127.0.0.1:${addr.port}`,
+          allowIsolatedLoopback: true,
+          accessToken: 'synthetic',
+          nodeId: 'node',
+          platform: 'linux',
+          status: 'online',
+          displayName: 'node',
+          exposedBotKeys: []
+        },
+        'complete',
+        { outcome: 'completed', replyText: 'ok' },
+        'njl_409'
+      )
+    ).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof DesktopHubTransportError &&
+        err.code === 'relay_rejected' &&
+        err.statusCode === 409 &&
+        err.serverCode === 'RUN_ALREADY_TERMINAL'
+    )
+  } finally {
+    server.close()
   }
 })

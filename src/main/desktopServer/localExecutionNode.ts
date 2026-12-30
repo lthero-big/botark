@@ -17,6 +17,7 @@ import type {
 } from '@shared/desktopServerBridge'
 import {
   DesktopHubTransportError,
+  fetchCollabJobState,
   postExecutionNodeStatus,
   postCollabJob,
   type PostExecutionNodeStatusParams,
@@ -232,11 +233,13 @@ export class LocalExecutionNodeManager {
     if (targetChanged || oldNode !== this.nodeId || !sameKeys(oldRoots, this.authorizedWorkspaceRoots)) {
       this.relay?.stop()
     } else {
-      // P1-10: Removing a Main-session bot aborts ONLY that bot's in-flight jobs without stopping other bots.
+      // P1-10 & RHEA-941 P2 #7: Removing a Main-session bot during `configure` (e.g., temporary
+      // account non-readiness, NOT explicit user revocation) stops waiting locally WITHOUT sending
+      // an upstream `InterruptGrokBotAgentRun`. Explicit revocation uses `revokeMainSessionBotRoute`.
       const nextMainSet = new Set(this.mainSessionDirectDmBotKeys)
       for (const prevKey of oldMain) {
         if (!nextMainSet.has(prevKey)) {
-          this.relay?.abortRoute(prevKey, 'main_session_revoked')
+          this.relay?.abortRoute(prevKey, 'main_session_key_removed')
         }
       }
       if (
@@ -531,7 +534,8 @@ export class LocalRelayWorker {
 
   constructor(
     private readonly adapters: ReadonlyMap<string, IsolatedExecutor>,
-    private readonly post = postCollabJob
+    private readonly post = postCollabJob,
+    private readonly queryJobState: typeof fetchCollabJobState = fetchCollabJobState
   ) {}
 
   isRunning(): boolean {
@@ -1103,11 +1107,39 @@ export class LocalRelayWorker {
               ...(safeErrorMessage ? { errorMessage: safeErrorMessage } : {})
             }
 
-      // P1-C (`RHEA-940`): Bounded retry on transient /complete transport errors (never retry
-      // terminal 401/403/409 rejections). Mark `hubDeliveryConfirmed` ONLY after Hub confirms.
+      // P1-C (`RHEA-940`) & RHEA-941 P2 #2 / P2 #5:
+      // - Bounded retry on transient /complete transport errors (never retry terminal 400/401/403/404/409).
+      // - P2 #5: Re-check revocation & main-session authorization BEFORE every retry attempt so a
+      //   local revocation during backoff aborts upload immediately.
+      // - P2 #2: On retry (`attempt > 1`) hitting `409 RUN_ALREADY_TERMINAL`, query the Hub job
+      //   state to verify whether the earlier attempt actually committed (`state === 'completed'`)
+      //   before deciding `hubDeliveryConfirmed` (avoids false local restore / double bubble).
+      const isRouteStillAuthorized = (): boolean => {
+        if (revoked || !isSamePinnedTarget()) return false
+        if (
+          controller.signal.aborted &&
+          (controller.signal.reason === 'revoked' ||
+            controller.signal.reason === 'main_session_revoked' ||
+            controller.signal.reason === 'route_revoked')
+        ) {
+          return false
+        }
+        if (
+          job.sessionKind === 'main' &&
+          !(this.params?.mainSessionDirectDmBotKeys?.includes(routeKey))
+        ) {
+          return false
+        }
+        return true
+      }
+
       const maxCompleteAttempts = result.outcome === 'completed' ? 3 : 1
       let lastCompleteError: unknown
       for (let attempt = 1; attempt <= maxCompleteAttempts; attempt += 1) {
+        if (!isRouteStillAuthorized()) {
+          lastCompleteError = undefined
+          break
+        }
         try {
           await postWithTokenRefresh('complete', body)
           if (result.outcome === 'completed') {
@@ -1117,6 +1149,28 @@ export class LocalRelayWorker {
           break
         } catch (error: unknown) {
           lastCompleteError = error
+          const isAlreadyTerminal409 =
+            result.outcome === 'completed' &&
+            attempt > 1 &&
+            error instanceof DesktopHubTransportError &&
+            error.statusCode === 409 &&
+            error.serverCode === 'RUN_ALREADY_TERMINAL'
+          if (isAlreadyTerminal409 && job.conversationId && job.jobId) {
+            try {
+              const serverState = await this.queryJobState(
+                buildLeaseParams(activeAccessToken),
+                job.conversationId,
+                job.jobId
+              )
+              if (serverState === 'completed') {
+                hubDeliveryConfirmed = true
+                lastCompleteError = undefined
+              }
+            } catch {
+              /* conservative: if lookup fails, leave hubDeliveryConfirmed = false */
+            }
+            break
+          }
           const isTerminal =
             error instanceof DesktopHubTransportError &&
             (error.statusCode === 400 ||
@@ -1124,13 +1178,18 @@ export class LocalRelayWorker {
               error.statusCode === 403 ||
               error.statusCode === 404 ||
               error.statusCode === 409)
-          if (isTerminal || attempt >= maxCompleteAttempts || !isSamePinnedTarget()) {
+          if (isTerminal || attempt >= maxCompleteAttempts || !isRouteStillAuthorized()) {
             break
           }
           await new Promise<void>((resolve) => {
             const delayTimer = setTimeout(resolve, attempt * 250)
             delayTimer.unref?.()
           })
+          // P2 #5: Re-check after backoff sleep before issuing the next retry!
+          if (!isRouteStillAuthorized()) {
+            lastCompleteError = undefined
+            break
+          }
         }
       }
       if (lastCompleteError !== undefined) {

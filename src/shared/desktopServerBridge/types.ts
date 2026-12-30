@@ -346,6 +346,8 @@ export interface DesktopRevokeMainSessionGrantInput {
   readonly routeKey: string
   /** Persist a pending Hub revoke marker so reconnect/reconcile retries if Hub PATCH fails (`RHEA-940 P1-E`). */
   readonly markPendingHubRevoke?: boolean
+  /** Hub `mainSessionAuthVersion` observed when revocation started; prevents stale snapshots from clearing pending revokes (`RHEA-941 P1-E`). */
+  readonly baseAuthVersion?: number
   /** Clear a previously persisted pending Hub revoke marker after Hub confirms `PATCH false`. */
   readonly clearPendingHubRevoke?: boolean
 }

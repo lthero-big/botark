@@ -706,6 +706,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       input.routeKey,
       {
         ...(input.markPendingHubRevoke ? { markPendingHubRevoke: true } : {}),
+        ...(typeof input.baseAuthVersion === 'number' ? { baseAuthVersion: input.baseAuthVersion } : {}),
         ...(input.clearPendingHubRevoke ? { clearPendingHubRevoke: true } : {})
       }
     )

@@ -629,51 +629,216 @@ describe('Scheme B PR-2 UI, canonical convergence & native thread link regressio
     delete (globalThis.window as { electron?: unknown }).electron
   })
 
-  it('P1-E: Desktop revocation is local-first (works when Hub PATCH fails/offline, persists pending Hub revoke, keeps Drawer revoke button enabled offline)', async () => {
-    seedHubState(makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 2 }))
-    const revokeSpy = vi.fn(async () => ({ ok: true }))
-    ;(globalThis.window as { botark?: unknown }).botark = {
-      executionNode: {
-        beginMainSessionGrant: vi.fn(async () => ({ ok: true })),
-        confirmMainSessionGrant: vi.fn(async () => ({ ok: true })),
-        revokeMainSessionGrant: revokeSpy
+  it('RHEA-941 P1-E real-store E2E: Desktop offline revoke preserves authoritative scope.bots, persists pendingHubRevoke in real RelayMainSessionGrantStore, and syncLocalNode retries PATCH before clearing', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { RelayMainSessionGrantStore } = await import('../../../../main/desktopServer/relayMainSessionGrantStore')
+    const { localRoutes } = await import('@/services/localNodeAccess')
+
+    const dir = mkdtempSync(join(tmpdir(), 'botark-p1e-real-store-'))
+    const realGrantStore = new RelayMainSessionGrantStore({ userDataDir: dir })
+
+    const grants = [
+      {
+        localAccountId: 'loc-grok-p1e',
+        botId: 'b-grok-p1e',
+        displayName: 'Grok 助手',
+        providerId: 'grok' as const,
+        selectedAgentId: 'agent_synth_42',
+        connectorState: 'ready' as const
       }
-    }
+    ]
+    const computed = await localRoutes(HUB_ID, ACCOUNT_ID, 'dev-mac-1', grants)
+    const realRouteKey = computed.routes[0]!.routeKey
+    const realBotId = computed.routes[0]!.botId
 
-    // Drawer keeps revoke button enabled on Desktop even when `connected: false`!
-    const hostOffline = mount(
-      createElement(BotDetailDrawer, {
-        hubBot: makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 2 }),
-        connected: false,
-        onClose: vi.fn()
-      })
-    )
-    const revokeBtn = findByTestId(hostOffline, 'main-session-auth-revoke-btn')
-    expect(revokeBtn).toBeDefined()
-    expect(revokeBtn?.getAttribute('disabled')).toBeNull()
+    // 1. Seed real RelayMainSessionGrantStore with confirmed authVersion=1
+    realGrantStore.beginGrant({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      routeKey: realRouteKey,
+      localAccountId: 'loc-grok-p1e',
+      agentId: 'agent_synth_42',
+      authorizedByDeviceId: 'dev-mac-1'
+    })
+    realGrantStore.confirmGrant({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      routeKey: realRouteKey,
+      authVersion: 1
+    })
 
-    // Simulate Hub PATCH failing with network error -> local revoke MUST STILL run FIRST with markPendingHubRevoke: true!
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Network offline'))
-    try {
-      const res = await useHubConnectionStore.getState().setMainSessionDirectDmAuth(GROK_ROUTE_KEY, false)
-      expect(revokeSpy).toHaveBeenCalledWith({
+    const hubBotOn = makeGrokHubBot({
+      route: { hubId: HUB_ID, providerId: 'grok', accountId: ACCOUNT_ID, botId: realBotId },
+      routeKey: realRouteKey,
+      executionNodeId: computed.nodeId,
+      mainSessionDirectDmAuthorized: true,
+      mainSessionAuthVersion: 1
+    })
+    seedHubState(hubBotOn)
+
+    const localBindings = new Map([
+      [
+        realRouteKey,
+        { routeKey: realRouteKey, localAccountId: 'loc-grok-p1e', selectedAgentId: 'agent_synth_42' }
+      ]
+    ])
+
+    const realBridge = {
+      getStatus: vi.fn(async () => ({
+        enabled: true,
         hubId: HUB_ID,
         accountId: ACCOUNT_ID,
-        routeKey: GROK_ROUTE_KEY,
-        markPendingHubRevoke: true
-      })
+        namespaceKey: `${HUB_ID}::${ACCOUNT_ID}` as const,
+        nodeId: computed.nodeId,
+        displayName: 'BotArk Desktop',
+        platform: 'mac' as const,
+        status: 'online' as const,
+        catalogBotKeys: [realRouteKey],
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [realRouteKey],
+        authorizedWorkspaceRoots: [],
+        relayActive: true,
+        lastHeartbeatAtMs: Date.now(),
+        legacyLanIndependent: true as const
+      })),
+      configure: vi.fn(async (cfg) => ({
+        enabled: true,
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        namespaceKey: `${HUB_ID}::${ACCOUNT_ID}` as const,
+        nodeId: cfg.nodeId ?? computed.nodeId,
+        displayName: 'BotArk Desktop',
+        platform: 'mac' as const,
+        status: 'online' as const,
+        catalogBotKeys: cfg.catalogBotKeys ?? [],
+        exposedBotKeys: cfg.exposedBotKeys ?? [],
+        directDmBotKeys: cfg.directDmBotKeys ?? [],
+        mainSessionDirectDmBotKeys: cfg.mainSessionDirectDmBotKeys ?? [],
+        authorizedWorkspaceRoots: [],
+        relayActive: true,
+        lastHeartbeatAtMs: Date.now(),
+        legacyLanIndependent: true as const
+      })),
+      heartbeatNow: vi.fn(),
+      setOffline: vi.fn(),
+      onStatusChanged: () => () => {},
+      beginMainSessionGrant: vi.fn(async (input) => realGrantStore.beginGrant(input)),
+      confirmMainSessionGrant: vi.fn(async (input) => realGrantStore.confirmGrant(input)),
+      revokeMainSessionGrant: vi.fn(async (input) =>
+        realGrantStore.revokeGrant(input.hubId, input.accountId, input.routeKey, {
+          markPendingHubRevoke: input.markPendingHubRevoke,
+          baseAuthVersion: input.baseAuthVersion
+        })
+      ),
+      reconcileMainSessionGrants: vi.fn(async (input) =>
+        realGrantStore.reconcileWithHubSnapshot({
+          hubId: input.hubId,
+          accountId: input.accountId,
+          hubBots: input.hubBots,
+          localBindingsByRouteKey: localBindings,
+          clearedHubRevokeRouteKeys: input.clearedHubRevokeRouteKeys
+        })
+      )
+    }
+    ;(globalThis.window as { botark?: unknown }).botark = { executionNode: realBridge }
+
+    try {
+      // Drawer keeps revoke button enabled on Desktop even when `connected: false`!
+      const hostOffline = mount(
+        createElement(BotDetailDrawer, {
+          hubBot: hubBotOn,
+          connected: false,
+          onClose: vi.fn()
+        })
+      )
+      const revokeBtn = findByTestId(hostOffline, 'main-session-auth-revoke-btn')
+      expect(revokeBtn).toBeDefined()
+      expect(revokeBtn?.getAttribute('disabled')).toBeNull()
+
+      // 2. Hub PATCH fails (network offline) -> local store revokes FIRST & persists pendingHubRevoke
+      const fetchFail = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Network offline'))
+      let res: Awaited<ReturnType<ReturnType<typeof useHubConnectionStore.getState>['setMainSessionDirectDmAuth']>>
+      try {
+        res = await useHubConnectionStore.getState().setMainSessionDirectDmAuth(realRouteKey, false)
+      } finally {
+        fetchFail.mockRestore()
+      }
+
       expect(res.ok).toBe(true)
       expect(res.pendingHubSync).toBe(true)
       expect(res.notice).toContain('本机已停止')
-      expect(res.notice).toContain('待同步')
-      // Local store immediately reflects revoked state
-      const botAfter = useHubConnectionStore
-        .getState()
-        .getActiveScopedData()
-        ?.bots.find((b) => b.routeKey === GROK_ROUTE_KEY)
-      expect(botAfter?.mainSessionDirectDmAuthorized).toBe(false)
+
+      // CRITICAL RHEA-941 P1-E ASSERTIONS:
+      // a) Real RelayMainSessionGrantStore revoked local grant AND persisted pendingHubRevoke(baseAuthVersion=1)
+      expect(realGrantStore.hasGrantForRoute(HUB_ID, ACCOUNT_ID, realRouteKey)).toBe(false)
+      expect(realGrantStore.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toEqual([
+        expect.objectContaining({ routeKey: realRouteKey, baseAuthVersion: 1 })
+      ])
+      // b) Authoritative `scope.bots` MUST NOT be optimistically mutated to false before Hub confirms!
+      const scopeAfterFail = useHubConnectionStore.getState().getActiveScopedData()
+      expect(scopeAfterFail?.bots.find((b) => b.routeKey === realRouteKey)?.mainSessionDirectDmAuthorized).toBe(true)
+      // c) Local pending marker IS set separately and BotDetailDrawer reflects local-pending state!
+      expect(scopeAfterFail?.pendingMainSessionRevokeByRouteKey?.[realRouteKey]).toBe(true)
+      const hostPending = mount(
+        createElement(BotDetailDrawer, {
+          hubBot: hubBotOn,
+          connected: false,
+          onClose: vi.fn()
+        })
+      )
+      expect(findByTestId(hostPending, 'main-session-auth-pending-revoke')?.textContent).toContain('服务器撤权待同步')
+
+      // 3. Reconnect & run real syncLocalNode with Hub STILL reporting authorized=true (v1) while PATCH now succeeds (200, v2)!
+      const patchPayloads: Array<Record<string, unknown>> = []
+      const fetchRecover = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const url = String(input)
+        if ((init?.method ?? 'GET').toUpperCase() === 'PATCH' && url.includes('/directory/bots/')) {
+          patchPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              data: {
+                ...hubBotOn,
+                mainSessionDirectDmAuthorized: false,
+                mainSessionAuthVersion: 2
+              }
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      })
+
+      try {
+        await syncLocalNode(
+          realBridge as never,
+          { endpointUrl: 'https://hub.synth.invalid', accessToken: 'tok-1' } as never,
+          HUB_ID,
+          ACCOUNT_ID,
+          'dev-mac-1',
+          grants,
+          () => true,
+          {
+            publish: false,
+            directory: [hubBotOn]
+          }
+        )
+      } finally {
+        fetchRecover.mockRestore()
+      }
+
+      // Real PATCH { mainSessionDirectDmAuthorized: false } WAS automatically retried!
+      expect(patchPayloads).toContainEqual(expect.objectContaining({ mainSessionDirectDmAuthorized: false }))
+      // ONLY AFTER real PATCH succeeded is pendingHubRevokes cleared in real RelayMainSessionGrantStore!
+      expect(realGrantStore.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toEqual([])
+      expect(realBridge.configure).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mainSessionDirectDmBotKeys: [] })
+      )
     } finally {
-      fetchSpy.mockRestore()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 

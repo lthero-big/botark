@@ -99,9 +99,24 @@ export type GrokSendRefusalCheck =
   | { readonly refused: true; readonly code: string; readonly message: string }
 
 export type GrokSendStatusCheck =
-  | { readonly state: 'accepted'; readonly echoEntryId?: string; readonly completed?: boolean }
+  | {
+      readonly state: 'accepted'
+      readonly echoEntryId?: string
+      readonly completed?: boolean
+      readonly running?: boolean
+    }
   | { readonly state: 'refused'; readonly code?: string }
   | { readonly state: 'unknown' }
+
+const EXACT_RUNNING_STATUSES = new Set([
+  'RUNNING',
+  'PROCESSING',
+  'IN_PROGRESS',
+  'STATUS_RUNNING',
+  'STATUS_PROCESSING',
+  'SEND_STATUS_RUNNING',
+  'SEND_STATUS_PROCESSING'
+])
 
 const EXACT_REFUSED_STATUSES = new Set([
   'REFUSED',
@@ -247,10 +262,12 @@ export function inspectGrokSendStatus(data: unknown): GrokSendStatusCheck {
     EXACT_ACCEPTED_STATUSES.has(statusRaw)
   if (echoEntryId || acceptedBool || statusAccepted) {
     const completed = EXACT_COMPLETED_STATUSES.has(statusRaw)
+    const running = EXACT_RUNNING_STATUSES.has(statusRaw)
     return {
       state: 'accepted',
       ...(echoEntryId ? { echoEntryId } : {}),
-      ...(completed ? { completed: true } : {})
+      ...(completed ? { completed: true } : {}),
+      ...(running ? { running: true } : {})
     }
   }
   return { state: 'unknown' }
@@ -616,6 +633,13 @@ export class GrokMainSessionCoordinator {
     strictPersist = true
   ): MainSessionSendLedgerEntry {
     const id = entry.grokMessageId.trim()
+    const prev = this.ledger.get(id)
+    // RHEA-941 P2 #1: Preserve and persist opaque `assistantEntryIds` (IDs only, zero message bodies)
+    // so `isDeliveredRelayTranscriptEntry` deduplicates assistant bubbles even when `requestId` differs
+    // from `grokMessageId` / `echoEntryId`.
+    const cleanAssistantIds = Array.isArray(entry.assistantEntryIds)
+      ? Array.from(new Set(entry.assistantEntryIds.map((v) => cleanStr(v)).filter(Boolean)))
+      : prev?.assistantEntryIds
     const next: MainSessionSendLedgerEntry = {
       grokMessageId: id,
       hubId: entry.hubId.trim(),
@@ -624,10 +648,16 @@ export class GrokMainSessionCoordinator {
       localAccountId: entry.localAccountId.trim(),
       agentId: entry.agentId.trim(),
       state: entry.state,
-      ...(entry.echoEntryId?.trim() ? { echoEntryId: entry.echoEntryId.trim() } : {}),
+      ...(entry.echoEntryId?.trim()
+        ? { echoEntryId: entry.echoEntryId.trim() }
+        : prev?.echoEntryId
+          ? { echoEntryId: prev.echoEntryId }
+          : {}),
+      ...(cleanAssistantIds && cleanAssistantIds.length > 0
+        ? { assistantEntryIds: cleanAssistantIds }
+        : {}),
       updatedAtMs: this.now()
     }
-    const prev = this.ledger.get(id)
     this.ledger.delete(id)
     this.ledger.set(id, next)
     this.evictLedgerOverflow()

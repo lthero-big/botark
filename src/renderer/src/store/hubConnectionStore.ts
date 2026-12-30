@@ -390,6 +390,12 @@ export interface ScopedHubData {
   readonly snapshotErrorByConversationId?: Record<string, string>
   readonly botGroups?: readonly HubBotGroupRecord[]
   readonly bots: readonly HubBotDirectoryItem[]
+  /**
+   * Local UI indicator for Grok bots revoked locally on Desktop whose Hub `PATCH false` is
+   * still pending sync (`RHEA-941 P1-E`). Kept strictly separate from `bots` so authoritative
+   * Hub directory snapshots are NEVER overwritten with optimistic `false`.
+   */
+  readonly pendingMainSessionRevokeByRouteKey?: Record<string, true>
   readonly workspaceList?: WorkspaceList
   readonly nodes: readonly HubExecutionNodeStatus[]
   readonly connectors?: readonly HubCloudConnectorView[]
@@ -1409,6 +1415,12 @@ export interface HubConnectionStoreState {
   readonly syncing: boolean
   /** The scope whose Bot groups the last directory sync read. Not persisted: a saved list may be older than deletions here. */
   readonly botGroupsReadFor: string | null
+  /**
+   * Non-null while a WS reconnect / disconnect recovery is waiting for a fresh authoritative
+   * `syncActiveHub()` directory snapshot (`RHEA-941 P1-E`). Prevents `useLocalDirectory` from
+   * reconciling against a stale pre-disconnect `scope.bots` snapshot.
+   */
+  readonly directoryRefreshPendingFor: string | null
   readonly openingDirectDm: boolean
   readonly activeBotRunsByConversationId: Record<string, readonly ActiveHubBotRun[]>
   readonly pendingSwitch: PendingSwitchRequest | null
@@ -3829,6 +3841,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     wsLastRevokeReason: null,
     syncing: false,
     botGroupsReadFor: null,
+    directoryRefreshPendingFor: null,
     openingDirectDm: false,
     activeBotRunsByConversationId: {},
     pendingSwitch: null,
@@ -6442,10 +6455,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             }
           }
           if (patchRes.bot && get().getActiveScopeKey() === key) {
-            updateScopeData(hubId, accountId, (prev) => ({
-              ...prev,
-              bots: prev.bots.map((b) => (b.routeKey === routeKey ? patchRes.bot! : b))
-            }))
+            updateScopeData(hubId, accountId, (prev) => {
+              const nextPending = { ...(prev.pendingMainSessionRevokeByRouteKey ?? {}) }
+              delete nextPending[routeKey]
+              return {
+                ...prev,
+                pendingMainSessionRevokeByRouteKey: Object.keys(nextPending).length ? nextPending : undefined,
+                bots: prev.bots.map((b) => (b.routeKey === routeKey ? patchRes.bot! : b))
+              }
+            })
           }
           if (get().getActiveScopeKey() === key) {
             await get().syncActiveHub({ quiet: true }).catch(() => undefined)
@@ -6459,29 +6477,35 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           }
         }
       } else {
-        // P1-E (`RHEA-940`): Local-first revocation on Desktop!
-        // Revoke local grant + abort this bot's in-flight jobs + persist pending Hub revoke FIRST
-        // (works even when Hub is offline/unreachable), then notify Hub and clear the pending marker
-        // on success. If Hub fails, surface explicit "本机已停止，服务器待同步" and keep retrying on reconcile.
+        // P1-E (`RHEA-940` / `RHEA-941`): Local-first revocation on Desktop!
+        // 1. Revoke local grant + abort this bot's in-flight jobs + persist pending Hub revoke
+        //    with the current `baseAuthVersion` FIRST (works even when Hub is offline).
+        // 2. Mark ONLY the separate UI map `pendingMainSessionRevokeByRouteKey` — NEVER overwrite
+        //    `scope.bots` with an optimistic `false`, otherwise reconciliation would mistake it
+        //    for an authoritative Hub revocation and drop the pending retry!
+        // 3. Notify Hub (`PATCH false`); clear pending marker ONLY after Hub confirms success.
         let localPersistErr: string | undefined
+        const baseAuthVersion =
+          typeof targetBot?.mainSessionAuthVersion === 'number' ? targetBot.mainSessionAuthVersion : 0
         if (bridge?.revokeMainSessionGrant) {
           const localRevokeRes = await bridge.revokeMainSessionGrant({
             hubId,
             accountId,
             routeKey,
-            markPendingHubRevoke: true
+            markPendingHubRevoke: true,
+            baseAuthVersion
           })
           if (!localRevokeRes.ok) {
             localPersistErr =
               localRevokeRes.errorMessage || '本地撤权写盘失败（已在内存中拒绝后续执行，请检查磁盘权限）'
           }
-          // Immediately reflect local stop in UI even before Hub responds.
           if (get().getActiveScopeKey() === key) {
             updateScopeData(hubId, accountId, (prev) => ({
               ...prev,
-              bots: prev.bots.map((b) =>
-                b.routeKey === routeKey ? { ...b, mainSessionDirectDmAuthorized: false } : b
-              )
+              pendingMainSessionRevokeByRouteKey: {
+                ...(prev.pendingMainSessionRevokeByRouteKey ?? {}),
+                [routeKey]: true as const
+              }
             }))
           }
         }
@@ -6501,11 +6525,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                 clearRes.errorMessage || '本地撤权写盘失败（已在内存中拒绝后续执行，请检查磁盘权限）'
             }
           }
-          if (patchRes.bot && get().getActiveScopeKey() === key) {
-            updateScopeData(hubId, accountId, (prev) => ({
-              ...prev,
-              bots: prev.bots.map((b) => (b.routeKey === routeKey ? patchRes.bot! : b))
-            }))
+          if (get().getActiveScopeKey() === key) {
+            updateScopeData(hubId, accountId, (prev) => {
+              const nextPending = { ...(prev.pendingMainSessionRevokeByRouteKey ?? {}) }
+              delete nextPending[routeKey]
+              return {
+                ...prev,
+                pendingMainSessionRevokeByRouteKey: Object.keys(nextPending).length ? nextPending : undefined,
+                ...(patchRes.bot
+                  ? { bots: prev.bots.map((b) => (b.routeKey === routeKey ? patchRes.bot! : b)) }
+                  : {})
+              }
+            })
           }
           if (get().getActiveScopeKey() === key) {
             await get().syncActiveHub({ quiet: true }).catch(() => undefined)
@@ -6830,10 +6861,31 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                 }
               : {}),
             activeConversationId: resolvedActiveConvId,
+            ...(prev.pendingMainSessionRevokeByRouteKey
+              ? (() => {
+                  const nextPending: Record<string, true> = {}
+                  for (const rk of Object.keys(prev.pendingMainSessionRevokeByRouteKey)) {
+                    const freshBot = bots.find((b) => b.routeKey === rk)
+                    if (freshBot && freshBot.enabled && freshBot.mainSessionDirectDmAuthorized === true) {
+                      nextPending[rk] = true
+                    }
+                  }
+                  return {
+                    pendingMainSessionRevokeByRouteKey: Object.keys(nextPending).length
+                      ? nextPending
+                      : undefined
+                  }
+                })()
+              : {}),
             lastSyncedAtMs: Date.now()
           })
         })
-        set({ botGroupsReadFor: botGroups ? activeScopeKeyForSync : null })
+        set({
+          botGroupsReadFor: botGroups ? activeScopeKeyForSync : null,
+          ...(get().directoryRefreshPendingFor === activeScopeKeyForSync
+            ? { directoryRefreshPendingFor: null }
+            : {})
+        })
         directorySynced = true
         if (snapshot?.epoch === epoch) snapshot = undefined
 
@@ -7030,8 +7082,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           onReady: (frame) => {
             wsReconnectAttempt = 0
             // A read that started before the connection dropped may have finished since, or may still be running.
+            // RHEA-941 P1-E: Gate local directory reconciliation on a fresh authoritative directory read.
             directoryEpoch++
-            set({ wsStatus: 'connected', wsManualDisconnected: false, botGroupsReadFor: null })
+            set({
+              wsStatus: 'connected',
+              wsManualDisconnected: false,
+              botGroupsReadFor: null,
+              directoryRefreshPendingFor: scopeKey
+            })
             if (get().getActiveScopeKey() === scopeKey) {
               const latestActiveConvId = get().scopedData[scopeKey]?.activeConversationId
               if (latestActiveConvId && latestActiveConvId !== targetConvId) {
@@ -7135,7 +7193,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             if (generation !== wsGeneration || wsManualClosed || code === 4401 || code === 4403 || activeWsScope !== scopeKey) {
               return
             }
-            set({ wsStatus: 'reconnecting', botGroupsReadFor: null })
+            set({ wsStatus: 'reconnecting', botGroupsReadFor: null, directoryRefreshPendingFor: scopeKey })
             const delayMs = wsRetryDelay(wsReconnectAttempt)
             wsReconnectAttempt += 1
             scheduleDebouncedWsReconnect(scopeKey, delayMs)

@@ -22,6 +22,13 @@ export interface PendingHubMainSessionRevoke {
   readonly hubId: string
   readonly accountId: string
   readonly routeKey: string
+  /**
+   * Authoritative Hub `mainSessionAuthVersion` observed when local revocation was recorded
+   * (`RHEA-941 P1-E`). Reconcile may clear this pending revoke ONLY on explicit `PATCH false`
+   * confirmation (`clearedHubRevokeRouteKeys`), bot removal/disablement, or a server snapshot
+   * with `mainSessionDirectDmAuthorized !== true` AND `mainSessionAuthVersion > baseAuthVersion`.
+   */
+  readonly baseAuthVersion: number
   readonly updatedAtMs: number
 }
 
@@ -274,12 +281,17 @@ export class RelayMainSessionGrantStore {
       authorizedAtMs: this.now()
     }
     this.grants.set(key, next)
+    // RHEA-941 P2 #6: Re-authorizing this Bot MUST clear any stale pending Hub revoke so the
+    // next reconcile pass does not silently turn off the newly confirmed grant!
+    const prevPendingRevoke = this.pendingHubRevokes.get(key)
+    this.pendingHubRevokes.delete(key)
     try {
       this.persistToDisk()
       return { ok: true, grant: next }
     } catch (error) {
       // Enable confirm write failure => rollback to NOT authorized (`RHEA-919 P2`).
       this.grants.delete(key)
+      if (prevPendingRevoke) this.pendingHubRevokes.set(key, prevPendingRevoke)
       return {
         ok: false,
         errorCode: 'GRANT_PERSIST_FAILED',
@@ -303,7 +315,11 @@ export class RelayMainSessionGrantStore {
     hubId: string,
     accountId: string,
     routeKey: string,
-    options?: { readonly markPendingHubRevoke?: boolean; readonly clearPendingHubRevoke?: boolean }
+    options?: {
+      readonly markPendingHubRevoke?: boolean
+      readonly baseAuthVersion?: number
+      readonly clearPendingHubRevoke?: boolean
+    }
   ): MainSessionGrantMutationResult {
     const cleanHub = normalizeId(hubId)
     const cleanAccount = normalizeId(accountId)
@@ -312,6 +328,7 @@ export class RelayMainSessionGrantStore {
       return { ok: false, errorCode: 'INVALID_GRANT_INPUT', errorMessage: 'Missing identifiers.' }
     }
     const key = grantKey(cleanHub, cleanAccount, cleanRoute)
+    const prevGrant = this.grants.get(key)
     const existed = this.grants.delete(key)
     const wasDeniedInMemory = this.inMemoryDenied.has(key)
     this.inMemoryDenied.add(key)
@@ -320,10 +337,21 @@ export class RelayMainSessionGrantStore {
     if (options?.clearPendingHubRevoke) {
       if (this.pendingHubRevokes.delete(key)) pendingChanged = true
     } else if (options?.markPendingHubRevoke) {
+      const prevPending = this.pendingHubRevokes.get(key)
+      const suppliedBase =
+        typeof options.baseAuthVersion === 'number' && Number.isFinite(options.baseAuthVersion) && options.baseAuthVersion >= 0
+          ? Math.floor(options.baseAuthVersion)
+          : 0
+      const baseAuthVersion = Math.max(
+        prevGrant?.authVersion ?? 0,
+        prevPending?.baseAuthVersion ?? 0,
+        suppliedBase
+      )
       this.pendingHubRevokes.set(key, {
         hubId: cleanHub,
         accountId: cleanAccount,
         routeKey: cleanRoute,
+        baseAuthVersion,
         updatedAtMs: this.now()
       })
       pendingChanged = true
@@ -455,13 +483,26 @@ export class RelayMainSessionGrantStore {
       }
     }
 
-    // Reconcile persisted pending Hub revokes first (`RHEA-940 P1-E` & `P2-3`):
-    // if Hub still reports authorized=true, emit in `needsHubRevokeRouteKeys`;
-    // once Hub reflects false/disabled/removed, clear the pending marker cleanly.
+    // Reconcile persisted pending Hub revokes first (`RHEA-940 P1-E` / `RHEA-941 P1-E` & `P2-3`):
+    // NEVER clear a pending revoke based on a stale or optimistic `authorized === false` snapshot!
+    // Clear ONLY when:
+    //   1. `clearedHubRevokeRouteKeys` confirmed real `PATCH false` success (handled above), OR
+    //   2. the bot is deleted/disabled on Hub, OR
+    //   3. Hub reports `mainSessionDirectDmAuthorized !== true` at a STRICTLY HIGHER
+    //      `mainSessionAuthVersion > pending.baseAuthVersion`.
     for (const [key, pending] of [...this.pendingHubRevokes.entries()]) {
       if (pending.hubId !== hubId || pending.accountId !== accountId) continue
       const hubBot = hubByRoute.get(pending.routeKey)
-      if (!hubBot || !hubBot.enabled || hubBot.mainSessionDirectDmAuthorized !== true) {
+      const hubVersion =
+        typeof hubBot?.mainSessionAuthVersion === 'number' && Number.isFinite(hubBot.mainSessionAuthVersion)
+          ? Math.floor(hubBot.mainSessionAuthVersion)
+          : 0
+      const confirmedByServerDeletion = !hubBot || !hubBot.enabled
+      const confirmedByNewerVersion =
+        Boolean(hubBot) &&
+        hubBot!.mainSessionDirectDmAuthorized !== true &&
+        hubVersion > pending.baseAuthVersion
+      if (confirmedByServerDeletion || confirmedByNewerVersion) {
         this.pendingHubRevokes.delete(key)
         dirty = true
       } else if (!needsHubRevokeRouteKeys.includes(pending.routeKey)) {
@@ -497,6 +538,7 @@ export class RelayMainSessionGrantStore {
             hubId,
             accountId,
             routeKey: grant.routeKey,
+            baseAuthVersion: Math.max(grant.authVersion, hubVersion),
             updatedAtMs: this.now()
           })
           if (!needsHubRevokeRouteKeys.includes(grant.routeKey)) {
@@ -560,11 +602,16 @@ export class RelayMainSessionGrantStore {
       const binding = input.localBindingsByRouteKey.get(bot.routeKey)
       if (binding && !normalizeId(binding.selectedAgentId)) {
         const key = grantKey(hubId, accountId, bot.routeKey)
+        const hubVersion =
+          typeof bot.mainSessionAuthVersion === 'number' && Number.isFinite(bot.mainSessionAuthVersion)
+            ? Math.floor(bot.mainSessionAuthVersion)
+            : 0
         if (!this.pendingHubRevokes.has(key)) {
           this.pendingHubRevokes.set(key, {
             hubId,
             accountId,
             routeKey: bot.routeKey,
+            baseAuthVersion: hubVersion,
             updatedAtMs: this.now()
           })
           dirty = true
@@ -659,10 +706,15 @@ export class RelayMainSessionGrantStore {
           if (parts.length !== 4 || parts[0] !== hubId || parts[1] !== 'grok' || parts[2] !== accountId) {
             continue
           }
+          const baseAuthVersion =
+            typeof rec.baseAuthVersion === 'number' && Number.isFinite(rec.baseAuthVersion) && rec.baseAuthVersion >= 0
+              ? Math.floor(rec.baseAuthVersion)
+              : 0
           this.pendingHubRevokes.set(grantKey(hubId, accountId, routeKey), {
             hubId,
             accountId,
             routeKey,
+            baseAuthVersion,
             updatedAtMs:
               typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
                 ? rec.updatedAtMs

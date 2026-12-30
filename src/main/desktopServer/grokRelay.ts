@@ -547,6 +547,84 @@ export function grokRelay(
           await report({ phase: 'accepted_by_platform', acceptedAtMs })
         } catch (err) {
           if (signal.aborted) {
+            // RHEA-941 P2 #4: If explicit user cancel or revocation occurred mid-flight during
+            // `sendUserMessage`, probe `getSendStatus` ONCE to check whether upstream accepted
+            // the message. Record `accepted` in ledger if accepted, and interrupt ONLY when
+            // confirmed actively running while still holding the turn mutex.
+            if (
+              isExplicitUserCancelOrRevokeReason(signal.reason) &&
+              typeof client.getSendStatus === 'function'
+            ) {
+              try {
+                const statusRaw = await client.getSendStatus(
+                  { agentId, sessionId: '', messageId: grokMessageId },
+                  AbortSignal.timeout(2_000)
+                )
+                const statusCheck = inspectGrokSendStatus(statusRaw)
+                if (statusCheck.state === 'accepted') {
+                  acceptedAtMs = now()
+                  if (statusCheck.echoEntryId) {
+                    coordinator.bindRelayTurnIdentifiers({
+                      localAccountId,
+                      agentId,
+                      grokMessageId,
+                      echoEntryId: statusCheck.echoEntryId
+                    })
+                  }
+                  coordinator.recordSendLedgerState(
+                    {
+                      grokMessageId,
+                      hubId: lease.targetRoute.hubId,
+                      accountId: lease.targetRoute.accountId,
+                      routeKey,
+                      localAccountId,
+                      agentId,
+                      state: 'accepted',
+                      ...(statusCheck.echoEntryId ? { echoEntryId: statusCheck.echoEntryId } : {})
+                    },
+                    false
+                  )
+                  coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+                  registeredSuppression = false
+                  if (
+                    statusCheck.running === true &&
+                    coordinator.isTurnMutexHeldBy(localAccountId, agentId, lease.leaseId, grokMessageId)
+                  ) {
+                    try {
+                      await client.unary(
+                        'InterruptGrokBotAgentRun',
+                        { agent_id: agentId, session_id: '', reason: 'user_interrupt' },
+                        'grokbot',
+                        AbortSignal.timeout(4_000)
+                      )
+                      return { outcome: 'cancelled', cancellationOutcome: 'remote_interrupted' }
+                    } catch {
+                      return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+                    }
+                  }
+                  return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
+                }
+                if (statusCheck.state === 'refused') {
+                  coordinator.recordSendLedgerState(
+                    {
+                      grokMessageId,
+                      hubId: lease.targetRoute.hubId,
+                      accountId: lease.targetRoute.accountId,
+                      routeKey,
+                      localAccountId,
+                      agentId,
+                      state: 'refused'
+                    },
+                    false
+                  )
+                  coordinator.clearSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
+                  registeredSuppression = false
+                  return { outcome: 'cancelled', cancellationOutcome: 'queued_cancelled' }
+                }
+              } catch {
+                /* status probe failed; fall through to restore suppression without blind interrupt */
+              }
+            }
             coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
             registeredSuppression = false
             return { outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' }
@@ -632,6 +710,9 @@ export function grokRelay(
         await report({ phase: 'accepted_by_platform', acceptedAtMs })
       }
 
+      let observedActiveRunning = false
+      let observedFollowingUserEntry = false
+
       try {
         const watched = await watchReply(client, {
           accountId: localAccountId,
@@ -643,6 +724,15 @@ export function grokRelay(
           signal,
           suppressBroadcast: true,
           onEntryObserved: (info) => {
+            if (info.isFollowingUserTurn) {
+              observedFollowingUserEntry = true
+              observedActiveRunning = false
+              return
+            }
+            if (info.role === 'assistant') {
+              if (info.isStreaming === true) observedActiveRunning = true
+              else if (info.isStreaming === false) observedActiveRunning = false
+            }
             coordinator.bindRelayTurnIdentifiers({
               localAccountId,
               agentId,
@@ -653,6 +743,7 @@ export function grokRelay(
             })
           },
           onDelta: ({ text: deltaText, done }) => {
+            observedActiveRunning = !done
             if (!done && deltaText.trim()) {
               void report({
                 phase: 'streaming',
@@ -757,16 +848,21 @@ export function grokRelay(
             coordinator.restoreSuppressedRelayTurn(localAccountId, agentId, grokMessageId)
             registeredSuppression = false
           }
-          // P1-B (`RHEA-940`) & Risk ⑥: ONLY trigger upstream `InterruptGrokBotAgentRun` on
-          // explicit user cancel or revocation — NEVER on timeout, lease expiry, or disconnect —
-          // and ONLY while holding the turn mutex AND verifying our own turn has not already ended.
+          // P1-B (`RHEA-940`), RHEA-941 P2 #3 & Risk ⑥:
+          // ONLY trigger upstream `InterruptGrokBotAgentRun` on explicit user cancel or revocation,
+          // NEVER on timeout/lease_expired/disconnect/key_removed, AND ONLY when we have POSITIVE
+          // confirmation that THIS turn is still running (never blindly interrupt when `getSendStatus`
+          // fails, returns `unknown`, returns only `echoEntryId`/`ACCEPTED`, or a subsequent user
+          // message already arrived).
           const allowUpstreamInterrupt = isExplicitUserCancelOrRevokeReason(signal.reason)
           if (
             allowUpstreamInterrupt &&
             acceptedAtMs !== undefined &&
+            !observedFollowingUserEntry &&
             coordinator.isTurnMutexHeldBy(localAccountId, agentId, lease.leaseId, grokMessageId)
           ) {
-            let ownTurnStillRunning = true
+            let confirmedStillRunning = false
+            let statusExplicitlyEnded = false
             if (typeof client.getSendStatus === 'function') {
               try {
                 const statusRaw = await client.getSendStatus(
@@ -778,13 +874,15 @@ export function grokRelay(
                   statusCheck.state === 'refused' ||
                   (statusCheck.state === 'accepted' && statusCheck.completed)
                 ) {
-                  ownTurnStillRunning = false
+                  statusExplicitlyEnded = true
+                } else if (statusCheck.state === 'accepted' && statusCheck.running === true) {
+                  confirmedStillRunning = true
                 }
               } catch {
-                /* best effort status probe; proceed while mutex is held for this in-flight turn */
+                /* status probe failed: fall back ONLY to locally observed active streaming state */
               }
             }
-            if (ownTurnStillRunning) {
+            if (!statusExplicitlyEnded && (confirmedStillRunning || observedActiveRunning)) {
               try {
                 await client.unary(
                   'InterruptGrokBotAgentRun',

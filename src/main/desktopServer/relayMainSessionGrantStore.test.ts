@@ -311,6 +311,99 @@ describe('RelayMainSessionGrantStore (Risk ①, Risk ③, storage failure semant
     expect(recCleared.needsHubRevokeRouteKeys).toEqual([])
     expect(reloadedAfterRevoke.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(0)
   })
+
+  it('RHEA-941 P1-E & P2 #6: stale/same-version false NEVER clears pendingHubRevoke; re-authorization clears stale pendingHubRevoke', () => {
+    const dir = makeDir()
+    const store = new RelayMainSessionGrantStore({ userDataDir: dir })
+    const bindings = new Map<string, LocalExecutionBinding>([
+      [ROUTE_A, { routeKey: ROUTE_A, localAccountId: 'loc-1', selectedAgentId: 'agent-a' }]
+    ])
+
+    // 1. Enable & confirm at authVersion=1
+    store.beginGrant({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      routeKey: ROUTE_A,
+      localAccountId: 'loc-1',
+      agentId: 'agent-a',
+      authorizedByDeviceId: 'dev-mac-1'
+    })
+    store.confirmGrant({ hubId: HUB_ID, accountId: ACCOUNT_ID, routeKey: ROUTE_A, authVersion: 1 })
+
+    // 2. Local revoke while offline records baseAuthVersion=1
+    expect(
+      store.revokeGrant(HUB_ID, ACCOUNT_ID, ROUTE_A, { markPendingHubRevoke: true, baseAuthVersion: 1 }).ok
+    ).toBe(true)
+    expect(store.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toEqual([
+      expect.objectContaining({ routeKey: ROUTE_A, baseAuthVersion: 1 })
+    ])
+
+    // 3. Stale or optimistic false snapshot at authVersion=1 (<= baseAuthVersion) MUST NOT clear pendingHubRevoke!
+    const staleFalse = store.reconcileWithHubSnapshot({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      hubBots: [
+        makeHubGrokBot(ROUTE_A, { mainSessionDirectDmAuthorized: false, mainSessionAuthVersion: 1 })
+      ],
+      localBindingsByRouteKey: bindings
+    })
+    expect(staleFalse.needsHubRevokeRouteKeys).toEqual([ROUTE_A])
+    expect(store.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(1)
+
+    // 4. Explicit clearedHubRevokeRouteKeys (after real Hub PATCH 200) clears pendingHubRevoke!
+    const clearedExplicit = store.reconcileWithHubSnapshot({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      hubBots: [
+        makeHubGrokBot(ROUTE_A, { mainSessionDirectDmAuthorized: false, mainSessionAuthVersion: 2 })
+      ],
+      localBindingsByRouteKey: bindings,
+      clearedHubRevokeRouteKeys: [ROUTE_A]
+    })
+    expect(clearedExplicit.needsHubRevokeRouteKeys).toEqual([])
+    expect(store.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(0)
+
+    // 5. P2 #6: Offline revoke leaves pendingHubRevoke -> user later re-enables (beginGrant + confirmGrant v3)
+    // -> pendingHubRevoke MUST be cleared so next reconcile does NOT revoke the freshly enabled grant!
+    store.beginGrant({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      routeKey: ROUTE_A,
+      localAccountId: 'loc-1',
+      agentId: 'agent-a',
+      authorizedByDeviceId: 'dev-mac-1'
+    })
+    store.confirmGrant({ hubId: HUB_ID, accountId: ACCOUNT_ID, routeKey: ROUTE_A, authVersion: 2 })
+    store.revokeGrant(HUB_ID, ACCOUNT_ID, ROUTE_A, { markPendingHubRevoke: true, baseAuthVersion: 2 })
+    expect(store.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(1)
+
+    store.beginGrant({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      routeKey: ROUTE_A,
+      localAccountId: 'loc-1',
+      agentId: 'agent-a',
+      authorizedByDeviceId: 'dev-mac-1'
+    })
+    expect(
+      store.confirmGrant({ hubId: HUB_ID, accountId: ACCOUNT_ID, routeKey: ROUTE_A, authVersion: 3 }).ok
+    ).toBe(true)
+    expect(store.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(0)
+
+    // Reload from disk and reconcile against Hub authorized=true v3 -> stays confirmed, zero needsHubRevoke!
+    const reloaded = new RelayMainSessionGrantStore({ userDataDir: dir })
+    expect(reloaded.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(0)
+    const recAfterReenable = reloaded.reconcileWithHubSnapshot({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      hubBots: [
+        makeHubGrokBot(ROUTE_A, { mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 3 })
+      ],
+      localBindingsByRouteKey: bindings
+    })
+    expect(recAfterReenable.confirmedRouteKeys).toEqual([ROUTE_A])
+    expect(recAfterReenable.needsHubRevokeRouteKeys).toEqual([])
+  })
 })
 
 describe('P1-10: Per-bot Main-session revocation aborts ONLY Bot A without disrupting Bot B', () => {
@@ -683,5 +776,355 @@ describe('P1-10: Per-bot Main-session revocation aborts ONLY Bot A without disru
     await vi.waitFor(() => expect(settledResults3).toEqual([false]), { timeout: 5_000 })
     expect(complete3Calls).toBe(1)
     worker3.stop()
+  })
+
+  it('RHEA-941 P2 #2, P2 #5, P2 #7: /complete 409 RUN_ALREADY_TERMINAL verifies Hub job state, backoff re-checks revocation, and configure key removal uses non-interrupting reason', async () => {
+    const { DesktopHubTransportError } = await import('./hubTransport')
+
+    // Case A (P2 #2): 1st /complete fails 503, 2nd fails 409 RUN_ALREADY_TERMINAL, Hub job query confirms 'completed' -> onDeliverySettled(true)!
+    let claimedA = false
+    let completeA = 0
+    const settledA: boolean[] = []
+    const queryJobStateA = vi.fn(async () => 'completed')
+    const workerA = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async () => ({
+            outcome: 'completed',
+            replyText: 'Delivered on 1st attempt before response dropped',
+            sessionKind: 'main',
+            onDeliverySettled: (confirmed) => settledA.push(confirmed)
+          })
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimedA) return new Promise(() => {})
+          claimedA = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                jobId: 'job_p2_2_a',
+                conversationId: 'conv_p2_2_a',
+                leaseId: 'njl_409a',
+                dedupKey: 'a'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        if (action === 'complete') {
+          completeA += 1
+          if (completeA === 1) throw new DesktopHubTransportError('http_error', '503 timeout', 503)
+          throw new DesktopHubTransportError('relay_rejected', 'already terminal', 409, 'RUN_ALREADY_TERMINAL')
+        }
+        return { ok: true }
+      },
+      queryJobStateA
+    )
+    workerA.start(
+      {
+        endpointUrl: 'http://127.0.0.1:18851',
+        kind: 'standalone_hub',
+        allowIsolatedLoopback: true,
+        accessToken: 'tok',
+        nodeId: 'node-mac-1',
+        displayName: 'Mac',
+        platform: 'mac',
+        status: 'online',
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [ROUTE_A]
+      },
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1'
+    )
+    await vi.waitFor(() => expect(settledA).toEqual([true]), { timeout: 5_000 })
+    expect(queryJobStateA).toHaveBeenCalledWith(expect.anything(), 'conv_p2_2_a', 'job_p2_2_a')
+    workerA.stop()
+
+    // Case B (P2 #2 negative): 409 RUN_ALREADY_TERMINAL where Hub says 'timeout' -> onDeliverySettled(false)!
+    let claimedB = false
+    let completeB = 0
+    const settledB: boolean[] = []
+    const workerB = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async () => ({
+            outcome: 'completed',
+            replyText: 'Timed out on Hub',
+            sessionKind: 'main',
+            onDeliverySettled: (confirmed) => settledB.push(confirmed)
+          })
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimedB) return new Promise(() => {})
+          claimedB = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                jobId: 'job_p2_2_b',
+                conversationId: 'conv_p2_2_b',
+                leaseId: 'njl_409b',
+                dedupKey: 'b'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        if (action === 'complete') {
+          completeB += 1
+          if (completeB === 1) throw new DesktopHubTransportError('http_error', '503 timeout', 503)
+          throw new DesktopHubTransportError('relay_rejected', 'already terminal', 409, 'RUN_ALREADY_TERMINAL')
+        }
+        return { ok: true }
+      },
+      async () => 'timeout'
+    )
+    workerB.start(
+      {
+        endpointUrl: 'http://127.0.0.1:18851',
+        kind: 'standalone_hub',
+        allowIsolatedLoopback: true,
+        accessToken: 'tok',
+        nodeId: 'node-mac-1',
+        displayName: 'Mac',
+        platform: 'mac',
+        status: 'online',
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [ROUTE_A]
+      },
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1'
+    )
+    await vi.waitFor(() => expect(settledB).toEqual([false]), { timeout: 5_000 })
+    workerB.stop()
+
+    // Case C (P2 #5): Revocation happens during 250ms backoff after 1st /complete 503 -> 2nd /complete MUST NOT be sent!
+    let claimedC = false
+    let completeC = 0
+    const settledC: boolean[] = []
+    let workerCRef!: LocalRelayWorker
+    const workerC = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async () => ({
+            outcome: 'completed',
+            replyText: 'Should not retry after revoke',
+            sessionKind: 'main',
+            onDeliverySettled: (confirmed) => settledC.push(confirmed)
+          })
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimedC) return new Promise(() => {})
+          claimedC = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                leaseId: 'njl_c005',
+                dedupKey: 'c'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        if (action === 'complete') {
+          completeC += 1
+          // Trigger local revocation immediately so it takes effect before backoff retry
+          setTimeout(() => {
+            workerCRef.updateMainSessionKeys([])
+            workerCRef.abortRoute(ROUTE_A, 'main_session_revoked')
+          }, 20)
+          throw new DesktopHubTransportError('http_error', '503 Service Unavailable', 503)
+        }
+        return { ok: true }
+      }
+    )
+    workerCRef = workerC
+    workerC.start(
+      {
+        endpointUrl: 'http://127.0.0.1:18851',
+        kind: 'standalone_hub',
+        allowIsolatedLoopback: true,
+        accessToken: 'tok',
+        nodeId: 'node-mac-1',
+        displayName: 'Mac',
+        platform: 'mac',
+        status: 'online',
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [ROUTE_A]
+      },
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1'
+    )
+    await vi.waitFor(() => expect(settledC).toEqual([false]), { timeout: 5_000 })
+    expect(completeC).toBe(1)
+    workerC.stop()
+
+    // Case D (P2 #7): configure() dropping a main-session key uses non-interrupting 'main_session_key_removed' reason!
+    let claimedD = false
+    let observedAbortReason: unknown
+    let startedDResolve!: () => void
+    const startedD = new Promise<void>((resolve) => {
+      startedDResolve = resolve
+    })
+    const workerD = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async (_job, signal) => {
+            startedDResolve()
+            return await new Promise((resolve) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  observedAbortReason = signal.reason
+                  resolve({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+                },
+                { once: true }
+              )
+            })
+          }
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimedD) return new Promise(() => {})
+          claimedD = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                leaseId: 'njl_d007',
+                dedupKey: 'd'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        return { ok: true }
+      }
+    )
+    const managerD = new LocalExecutionNodeManager({
+      relay: workerD,
+      store: {
+        getProfile: () => ({
+          hubId: HUB_ID,
+          endpointUrl: 'http://127.0.0.1:8788',
+          kind: 'standalone_hub',
+          allowIsolatedLoopback: true
+        }),
+        readSessionSecretForMain: async () => ({
+          accessToken: 'tok-d',
+          deviceId: 'dev-mac-1'
+        })
+      } as unknown as DesktopServerProfileStore,
+      nodeId: 'node-mac-1',
+      postStatus: async (p: PostExecutionNodeStatusParams) => ({
+        ok: true,
+        latencyMs: 1,
+        node: {
+          hubId: HUB_ID,
+          tenantId: 'tenant-1',
+          nodeId: p.nodeId,
+          accountId: ACCOUNT_ID,
+          ownerId: 'usr-1',
+          displayName: p.displayName,
+          platform: 'mac',
+          status: 'online',
+          exposedBotKeys: [],
+          directDmBotKeys: [],
+          mainSessionDirectDmBotKeys: [...(p.mainSessionDirectDmBotKeys ?? [])],
+          lastHeartbeatAtMs: Date.now()
+        }
+      })
+    })
+    await managerD.configure({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      nodeId: 'node-mac-1',
+      catalogBotKeys: [ROUTE_A],
+      exposedBotKeys: [],
+      directDmBotKeys: [],
+      mainSessionDirectDmBotKeys: [ROUTE_A],
+      enabled: true
+    })
+    await startedD
+    // Temporary non-ready drops ROUTE_A via configure() (NOT explicit revoke!)
+    await managerD.configure({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      nodeId: 'node-mac-1',
+      catalogBotKeys: [ROUTE_A],
+      exposedBotKeys: [],
+      directDmBotKeys: [],
+      mainSessionDirectDmBotKeys: [],
+      enabled: true
+    })
+    expect(observedAbortReason).toBe('main_session_key_removed')
+    await managerD.stop()
   })
 })

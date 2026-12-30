@@ -139,12 +139,14 @@ export async function watchUntilReply(
     suppressBroadcast?: boolean
     /** Optional delta callback for isolated relay progress previews. */
     onDelta?: (update: { messageId: string; text: string; done: boolean }) => void
-    /** Optional callback reporting exact entry/request identifiers for main-process suppression (`P1-13`). */
+    /** Optional callback reporting exact entry/request identifiers for main-process suppression (`P1-13` & `P2 #3`). */
     onEntryObserved?: (info: {
       readonly role: 'user' | 'assistant'
       readonly entryId: string
       readonly requestId?: string
       readonly echoEntryId?: string
+      readonly isStreaming?: boolean
+      readonly isFollowingUserTurn?: boolean
     }) => void
   }
 ): Promise<Partial<GrokReplyBubble> & {
@@ -292,7 +294,15 @@ export async function watchUntilReply(
         const { entry, order } = candidate
         if (entry.role !== 'user' || isAnchor(entry) || !followsGrokEntry(entry, anchor, order, anchorOrder)) continue
         if (!nextPrompt || nextPrompt.entry.entryId === entry.entryId ||
-            followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) nextPrompt = candidate
+            followsGrokEntry(nextPrompt.entry, entry, nextPrompt.order, order)) {
+          nextPrompt = candidate
+          args.onEntryObserved?.({
+            role: 'user',
+            entryId: entry.entryId,
+            ...(entry.requestId ? { requestId: entry.requestId } : {}),
+            isFollowingUserTurn: true
+          })
+        }
       }
     }
 
@@ -325,7 +335,8 @@ export async function watchUntilReply(
         role: 'assistant',
         entryId: entry.entryId,
         ...(entry.requestId ? { requestId: entry.requestId } : {}),
-        ...(echoEntryId ? { echoEntryId } : {})
+        ...(echoEntryId ? { echoEntryId } : {}),
+        isStreaming: entry.isStreaming
       })
       args.onDelta?.({ messageId, text: bubble.text, done: !entry.isStreaming })
       if (!suppressBroadcast && (isRoomTurn || !streamsInBackground)) broadcastGrokEvent({

@@ -784,3 +784,76 @@ describe('RHEA-859 node availability and uncertain sends', () => {
     for (const post of server.posts) expect(new Headers(post.headers).get('Idempotency-Key')).toBe(body.idempotencyKey)
   })
 })
+
+describe('RHEA-941 P1-E: useLocalDirectory waits for fresh Hub directory after reconnect', () => {
+  it('blocks reconcile while directoryRefreshPendingFor matches active scope, then reconciles once fresh directory arrives', async () => {
+    const hub = await createTestHub({ directory: { connectorState: 'ready' } })
+    const reconcileSpy = vi.fn(async () => ({
+      confirmedRouteKeys: [],
+      revokedRouteKeys: [],
+      needsHubRevokeRouteKeys: []
+    }))
+    ;(globalThis.window as { botark?: unknown }).botark = {
+      executionNode: {
+        getStatus: vi.fn(async () => ({
+          enabled: true,
+          hubId: HUB,
+          accountId: ACCOUNT,
+          namespaceKey: SCOPE,
+          nodeId: 'node-mac-1',
+          displayName: 'Mac',
+          platform: 'mac',
+          status: 'online',
+          catalogBotKeys: [],
+          exposedBotKeys: [],
+          directDmBotKeys: [],
+          mainSessionDirectDmBotKeys: [],
+          authorizedWorkspaceRoots: [],
+          relayActive: true,
+          lastHeartbeatAtMs: Date.now(),
+          legacyLanIndependent: true
+        })),
+        configure: vi.fn(async (cfg) => ({
+          enabled: true,
+          hubId: HUB,
+          accountId: ACCOUNT,
+          namespaceKey: SCOPE,
+          nodeId: cfg.nodeId ?? 'node-mac-1',
+          displayName: 'Mac',
+          platform: 'mac',
+          status: 'online',
+          catalogBotKeys: cfg.catalogBotKeys ?? [],
+          exposedBotKeys: cfg.exposedBotKeys ?? [],
+          directDmBotKeys: cfg.directDmBotKeys ?? [],
+          mainSessionDirectDmBotKeys: cfg.mainSessionDirectDmBotKeys ?? [],
+          authorizedWorkspaceRoots: [],
+          relayActive: true,
+          lastHeartbeatAtMs: Date.now(),
+          legacyLanIndependent: true
+        })),
+        heartbeatNow: vi.fn(),
+        setOffline: vi.fn(),
+        onStatusChanged: () => () => {},
+        reconcileMainSessionGrants: reconcileSpy
+      }
+    }
+
+    // Simulate WS just reconnected (`wsStatus: 'connected'`) BEFORE `syncActiveHub()` has finished fetching fresh directory!
+    useHubConnectionStore.setState({ wsStatus: 'connected', directoryRefreshPendingFor: SCOPE })
+    await mount()
+    await advance(500)
+
+    // MUST NOT have reconciled against the stale pre-disconnect directory snapshot!
+    expect(reconcileSpy).not.toHaveBeenCalled()
+
+    // Once `syncActiveHub()` finishes fetching the fresh directory and clears `directoryRefreshPendingFor`, reconcile runs!
+    await act(async () => {
+      useHubConnectionStore.setState({ directoryRefreshPendingFor: null })
+      await settle()
+    })
+    await advance(300)
+    expect(reconcileSpy).toHaveBeenCalled()
+    expect(hub.item.routeKey).toBeTruthy()
+    delete (globalThis.window as { botark?: unknown }).botark
+  })
+})

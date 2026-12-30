@@ -99,10 +99,15 @@ export function useLocalDirectory() {
 
   // A new account has no policy, so also accept a finished sync. Before either, `scope.bots` is only
   // a placeholder and every local Bot would look unpublished.
+  // RHEA-941 P1-E: Also wait for a fresh authoritative directory read after WS reconnect so
+  // reconciliation never consumes a stale pre-disconnect snapshot.
   const directoryLoaded = Boolean(scope?.policy || scope?.lastSyncedAtMs)
+  const directoryRefreshPending = useHubConnectionStore(
+    s => s.directoryRefreshPendingFor !== null && s.directoryRefreshPendingFor === s.getActiveScopeKey()
+  )
 
   useEffect(() => {
-    if (!connected || !scope || !directoryLoaded || !session?.deviceId || !window.botark?.executionNode) return
+    if (!connected || !scope || !directoryLoaded || directoryRefreshPending || !session?.deviceId || !window.botark?.executionNode) return
     const scopeKey = `${scope.hubId}::${scope.accountId}`
     const reconcile = async () => {
       const hub = useHubConnectionStore.getState()
@@ -160,7 +165,7 @@ export function useLocalDirectory() {
     const timer = setTimeout(() => void reconcile(), 250)
     const retry = setInterval(() => void reconcile(), 30_000)
     return () => { clearTimeout(timer); clearInterval(retry) }
-  }, [botsSignature, groupsSignature, policySignature, directoryLoaded, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
+  }, [botsSignature, groupsSignature, policySignature, directoryLoaded, directoryRefreshPending, scope?.hubId, scope?.accountId, session?.deviceId, signature, groupSignature, groupLinksVersion, conversationPrefsVersion, groupsRead, connected, crossDeviceSyncEnabled])
 
   // Bot pins. Also repeated, since a write that failed leaves nothing that would start another pass.
   const chatPins = JSON.stringify(scope?.previews.filter(p => p.kind === 'dm').map(p => [p.conversationId, p.pinned]))

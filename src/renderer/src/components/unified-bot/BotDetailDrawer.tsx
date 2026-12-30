@@ -110,7 +110,12 @@ export function BotDetailDrawer({
   const isPrivateOnly = hubBot?.visibilityScope === 'owner_only'
   const isMainSessionPlatform = Boolean(hubBot && isOwnerLocal && requiresMainSessionForDirectDm(hubBot.providerId))
   const isDesktopRuntime = Boolean(typeof window !== 'undefined' && window.botark?.executionNode?.beginMainSessionGrant)
-  const isMainSessionAuthorized = Boolean(hubBot?.mainSessionDirectDmAuthorized && isPrivateOnly)
+  const isLocallyPendingMainRevoke = Boolean(
+    hubBot && scope?.pendingMainSessionRevokeByRouteKey?.[hubBot.routeKey]
+  )
+  const isMainSessionAuthorized = Boolean(
+    hubBot?.mainSessionDirectDmAuthorized && isPrivateOnly && !isLocallyPendingMainRevoke
+  )
   const matchedNodeOnline = Boolean(
     hubBot &&
       connected &&
@@ -324,13 +329,15 @@ export function BotDetailDrawer({
         {isMainSessionPlatform && (
           <>
             <DetailRow label="主会话跨端直聊">
-              {isMainSessionAuthorized
-                ? matchedNodeOnline
-                  ? '已开启（原主会话）'
-                  : '已开启（节点离线）'
-                : isDesktopRuntime
-                  ? '未开启'
-                  : '未开启（需在 Mac 桌面端开启）'}
+              {isLocallyPendingMainRevoke
+                ? '本机已停止（服务器待同步）'
+                : isMainSessionAuthorized
+                  ? matchedNodeOnline
+                    ? '已开启（原主会话）'
+                    : '已开启（节点离线）'
+                  : isDesktopRuntime
+                    ? '未开启'
+                    : '未开启（需在 Mac 桌面端开启）'}
             </DetailRow>
             <DetailRow label="独立隔离会话">平台暂不支持（不用于群聊与自动协作）</DetailRow>
           </>
@@ -356,7 +363,11 @@ export function BotDetailDrawer({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="font-medium text-ink">主会话跨端直聊</span>
-            {isMainSessionAuthorized ? (
+            {isLocallyPendingMainRevoke ? (
+              <span data-testid="main-session-auth-pending-revoke" className="text-[11.5px] text-ink-muted">
+                本机已停止，服务器撤权待同步
+              </span>
+            ) : isMainSessionAuthorized ? (
               <Button
                 size="sm"
                 variant="secondary"

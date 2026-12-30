@@ -402,10 +402,12 @@ describe('grokRelay Scheme B official main-session executor (RHEA-919 P1-9..P1-1
     })
     const listTranscriptEntries = vi.fn(async () => ({ currentUpdatedSeq: '5' }))
     const sendUserMessage = vi.fn(async () => ({ delivery: 1, echoEntryId: 'echo_cancel_1', requestId: 'req_cancel_1' }))
-    const fakeClient = { unary, listTranscriptEntries, sendUserMessage } as unknown as GrokConnectClient
+    const getSendStatus = vi.fn(async () => ({ status: 'STATUS_RUNNING', echoEntryId: 'echo_cancel_1' }))
+    const fakeClient = { unary, listTranscriptEntries, sendUserMessage, getSendStatus } as unknown as GrokConnectClient
 
     const ac = new AbortController()
-    const watchReply = vi.fn(async () => {
+    const watchReply = vi.fn(async (_client, params: { onDelta?: (d: { text: string; done: boolean }) => void }) => {
+      params.onDelta?.({ text: 'Streaming partial...', done: false })
       // Simulate watchManager observing and suppressing a partial assistant reply while relay is active
       const suppressed = coordinator.shouldSuppressWatchAssistantEntry(
         'local-grok-acct',
@@ -774,5 +776,335 @@ describe('grokRelay Scheme B official main-session executor (RHEA-919 P1-9..P1-1
     })
     const res = await exec(makeMainLease(), new AbortController().signal, async () => undefined)
     expect(res).toEqual({ outcome: 'auth_expired', errorMessage: 'PROVIDER_AUTH_EXPIRED' })
+  })
+
+  it('RHEA-941 P2 #1: real onDeliverySettled(true) persists assistantEntryIds (distinct requestId) across reload for folding dedup & P1-C retry', async () => {
+    const dir = makeDir()
+    const { bindings, grants } = seedAuthorizedStore(dir)
+    const coordinator = new GrokMainSessionCoordinator({ userDataDir: dir })
+    const lease = makeMainLease({ sourceMessageId: 'msg-p21-distinct', prompt: 'Distinct requestId test' })
+    const expectedMsgId = computeDeterministicGrokMessageId({
+      hubId: ROUTE.hubId,
+      conversationId: 'conv-dm-grok-1',
+      sourceMessageId: 'msg-p21-distinct',
+      dedupKey: lease.dedupKey,
+      routeKey: ROUTE_KEY
+    })
+
+    const upstreamReqId = 'req_upstream_diff_from_msg_and_echo'
+    const fakeClient = {
+      listTranscriptEntries: vi.fn(async () => ({
+        currentUpdatedSeq: '10',
+        entries: [
+          {
+            entryId: 'echo_p21',
+            seq: '11',
+            updatedSeq: '11',
+            role: 'user',
+            clientNonce: expectedMsgId,
+            requestId: upstreamReqId,
+            text: 'Distinct requestId test'
+          },
+          {
+            entryId: 'asst_p21_distinct',
+            seq: '12',
+            updatedSeq: '12',
+            role: 'assistant',
+            requestId: upstreamReqId,
+            text: 'Distinct reply text'
+          },
+          {
+            entryId: 'asst_official_other',
+            seq: '13',
+            updatedSeq: '13',
+            role: 'assistant',
+            requestId: 'req_official_separate',
+            text: 'Official App reply'
+          }
+        ]
+      })),
+      sendUserMessage: vi.fn(async () => ({
+        delivery: 1,
+        echoEntryId: 'echo_p21',
+        requestId: upstreamReqId
+      }))
+    } as unknown as GrokConnectClient
+
+    const watchReply = vi.fn(
+      async (
+        _client: unknown,
+        params: {
+          onEntryObserved?: (entry: {
+            role: 'user' | 'assistant'
+            entryId: string
+            requestId?: string
+            isStreaming?: boolean
+          }) => void
+        }
+      ) => {
+        params.onEntryObserved?.({
+          role: 'assistant',
+          entryId: 'asst_p21_distinct',
+          requestId: upstreamReqId,
+          isStreaming: false
+        })
+        return {
+          text: 'Distinct reply text',
+          messages: [{ messageId: 'grok_asst_p21_distinct', text: 'Distinct reply text' }],
+          echoEntryId: 'echo_p21'
+        }
+      }
+    )
+
+    const exec = grokRelay(bindings, grants, {
+      getClient: async () => fakeClient,
+      watchReply: watchReply as never,
+      coordinator
+    })
+
+    const res = await exec(lease, new AbortController().signal, async () => undefined)
+    expect(res.outcome).toBe('completed')
+    // Exercise the REAL onDeliverySettled(true) settlement callback — no manual recordSendLedgerState!
+    if (res.outcome === 'completed') {
+      res.onDeliverySettled?.(true)
+    }
+
+    // Reload brand-new coordinator from disk and verify opaque assistantEntryIds persisted (zero text on disk!)
+    const ledgerPath = join(dir, 'grok-main-send-ledger.json')
+    const rawDisk = readFileSync(ledgerPath, 'utf8')
+    expect(rawDisk).toContain('asst_p21_distinct')
+    expect(rawDisk).not.toContain('Distinct reply text')
+    expect(rawDisk).not.toContain('Distinct requestId test')
+
+    const reloaded = new GrokMainSessionCoordinator({ userDataDir: dir })
+    expect(reloaded.getSendLedgerEntry(expectedMsgId)).toMatchObject({
+      state: 'completed',
+      echoEntryId: 'echo_p21',
+      assistantEntryIds: ['asst_p21_distinct']
+    })
+
+    // Exact dedup matches distinct-requestId assistant entry and NEVER hides unrelated official App entry!
+    expect(
+      reloaded.isDeliveredRelayTranscriptEntry('local-grok-acct', 'agent_synth_42', {
+        role: 'assistant',
+        kind: 'assistant',
+        entryId: 'asst_p21_distinct',
+        seq: '12',
+        updatedSeq: '12',
+        text: 'Distinct reply text',
+        createdAtMs: Date.now(),
+        hasTimestamp: true,
+        isStreaming: false,
+        requestId: upstreamReqId
+      })
+    ).toBe(true)
+    expect(
+      reloaded.isDeliveredRelayTranscriptEntry('local-grok-acct', 'agent_synth_42', {
+        role: 'assistant',
+        kind: 'assistant',
+        entryId: 'asst_official_other',
+        seq: '13',
+        updatedSeq: '13',
+        text: 'Official App reply',
+        createdAtMs: Date.now(),
+        hasTimestamp: true,
+        isStreaming: false,
+        requestId: 'req_official_separate'
+      })
+    ).toBe(false)
+
+    // P1-C retry on reloaded coordinator recovers reply using persisted assistantEntryIds without resending!
+    const sendSpy = vi.fn()
+    const execRetry = grokRelay(bindings, grants, {
+      getClient: async () =>
+        ({
+          sendUserMessage: sendSpy,
+          listTranscriptEntries: fakeClient.listTranscriptEntries
+        }) as unknown as GrokConnectClient,
+      watchReply: vi.fn() as never,
+      coordinator: reloaded
+    })
+    const recovered = await execRetry(lease, new AbortController().signal, async () => undefined)
+    expect(recovered).toMatchObject({
+      outcome: 'completed',
+      replyText: 'Distinct reply text',
+      sessionKind: 'main'
+    })
+    expect(sendSpy).not.toHaveBeenCalled()
+  })
+
+  it('RHEA-941 P2 #3 & P2 #7: fail-closed upstream interrupt (skips on unknown/throw/echo-only/following-user-turn and on main_session_key_removed)', async () => {
+    // 1. getSendStatus throws -> ZERO InterruptGrokBotAgentRun
+    for (const statusBehavior of [
+      { label: 'throw', getSendStatus: vi.fn(async () => { throw new Error('rpc down') }) },
+      { label: 'UNKNOWN', getSendStatus: vi.fn(async () => ({ status: 'UNKNOWN' })) },
+      { label: 'echo_only', getSendStatus: vi.fn(async () => ({ echoEntryId: 'e_only' })) }
+    ]) {
+      const dir = makeDir()
+      const { bindings, grants } = seedAuthorizedStore(dir)
+      const coordinator = new GrokMainSessionCoordinator({ userDataDir: dir })
+      const unary = vi.fn(async () => ({ interrupted: true }))
+      const ac = new AbortController()
+      const exec = grokRelay(bindings, grants, {
+        getClient: async () =>
+          ({
+            unary,
+            listTranscriptEntries: vi.fn(async () => ({ currentUpdatedSeq: '1' })),
+            sendUserMessage: vi.fn(async () => ({ delivery: 1, echoEntryId: 'e_only' })),
+            getSendStatus: statusBehavior.getSendStatus
+          }) as unknown as GrokConnectClient,
+        watchReply: vi.fn(async () => {
+          ac.abort('user_cancelled')
+          throw new DOMException('Aborted', 'AbortError')
+        }) as never,
+        coordinator
+      })
+      const res = await exec(makeMainLease(), ac.signal, async () => undefined)
+      expect(res, statusBehavior.label).toEqual({
+        outcome: 'cancelled',
+        cancellationOutcome: 'local_wait_aborted'
+      })
+      expect(unary, statusBehavior.label).not.toHaveBeenCalled()
+    }
+
+    // 2. Subsequent user turn arrived in official App -> NEVER interrupt even if earlier streaming occurred!
+    const dirNext = makeDir()
+    const { bindings: bNext, grants: gNext } = seedAuthorizedStore(dirNext)
+    const coordNext = new GrokMainSessionCoordinator({ userDataDir: dirNext })
+    const unaryNext = vi.fn(async () => ({ interrupted: true }))
+    const acNext = new AbortController()
+    const execNext = grokRelay(bNext, gNext, {
+      getClient: async () =>
+        ({
+          unary: unaryNext,
+          listTranscriptEntries: vi.fn(async () => ({ currentUpdatedSeq: '1' })),
+          sendUserMessage: vi.fn(async () => ({ delivery: 1, echoEntryId: 'e_turn1' })),
+          getSendStatus: vi.fn(async () => ({ status: 'STATUS_RUNNING' }))
+        }) as unknown as GrokConnectClient,
+      watchReply: vi.fn(
+        async (
+          _c: unknown,
+          params: {
+            onDelta?: (d: { text: string; done: boolean }) => void
+            onEntryObserved?: (e: { role: 'user' | 'assistant'; entryId: string; isFollowingUserTurn?: boolean }) => void
+          }
+        ) => {
+          params.onDelta?.({ text: 'Turn 1 streaming', done: false })
+          params.onEntryObserved?.({ role: 'user', entryId: 'user_turn_2', isFollowingUserTurn: true })
+          acNext.abort('user_cancelled')
+          throw new DOMException('Aborted', 'AbortError')
+        }
+      ) as never,
+      coordinator: coordNext
+    })
+    const resNext = await execNext(makeMainLease(), acNext.signal, async () => undefined)
+    expect(resNext).toEqual({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+    expect(unaryNext).not.toHaveBeenCalled()
+
+    // 3. P2 #7: main_session_key_removed NEVER calls InterruptGrokBotAgentRun even while actively streaming!
+    const dirRem = makeDir()
+    const { bindings: bRem, grants: gRem } = seedAuthorizedStore(dirRem)
+    const coordRem = new GrokMainSessionCoordinator({ userDataDir: dirRem })
+    const unaryRem = vi.fn(async () => ({ interrupted: true }))
+    const acRem = new AbortController()
+    const execRem = grokRelay(bRem, gRem, {
+      getClient: async () =>
+        ({
+          unary: unaryRem,
+          listTranscriptEntries: vi.fn(async () => ({ currentUpdatedSeq: '1' })),
+          sendUserMessage: vi.fn(async () => ({ delivery: 1, echoEntryId: 'e_rem' })),
+          getSendStatus: vi.fn(async () => ({ status: 'STATUS_RUNNING' }))
+        }) as unknown as GrokConnectClient,
+      watchReply: vi.fn(
+        async (_c: unknown, params: { onDelta?: (d: { text: string; done: boolean }) => void }) => {
+          params.onDelta?.({ text: 'Still running...', done: false })
+          acRem.abort('main_session_key_removed')
+          throw new DOMException('Aborted', 'AbortError')
+        }
+      ) as never,
+      coordinator: coordRem
+    })
+    const resRem = await execRem(makeMainLease(), acRem.signal, async () => undefined)
+    expect(resRem).toEqual({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+    expect(unaryRem).not.toHaveBeenCalled()
+  })
+
+  it('RHEA-941 P2 #4: mid-send cancel/revoke probes getSendStatus, updates ledger if accepted, and interrupts only if running', async () => {
+    // Case 1: Aborted during sendUserMessage, getSendStatus confirms STATUS_RUNNING -> updates ledger + interrupts!
+    const dir1 = makeDir()
+    const { bindings: b1, grants: g1 } = seedAuthorizedStore(dir1)
+    const coord1 = new GrokMainSessionCoordinator({ userDataDir: dir1 })
+    const lease1 = makeMainLease({ sourceMessageId: 'msg-p24-run' })
+    const msgId1 = computeDeterministicGrokMessageId({
+      hubId: ROUTE.hubId,
+      conversationId: 'conv-dm-grok-1',
+      sourceMessageId: 'msg-p24-run',
+      dedupKey: lease1.dedupKey,
+      routeKey: ROUTE_KEY
+    })
+    const unary1 = vi.fn(async () => ({ interrupted: true }))
+    const ac1 = new AbortController()
+    const exec1 = grokRelay(b1, g1, {
+      getClient: async () =>
+        ({
+          unary: unary1,
+          listTranscriptEntries: vi.fn(async () => ({ currentUpdatedSeq: '1' })),
+          sendUserMessage: vi.fn(async () => {
+            ac1.abort('user_cancelled')
+            throw new DOMException('Aborted', 'AbortError')
+          }),
+          getSendStatus: vi.fn(async () => ({ status: 'STATUS_RUNNING', echoEntryId: 'echo_mid_run' }))
+        }) as unknown as GrokConnectClient,
+      watchReply: vi.fn() as never,
+      coordinator: coord1
+    })
+    const res1 = await exec1(lease1, ac1.signal, async () => undefined)
+    expect(res1).toEqual({ outcome: 'cancelled', cancellationOutcome: 'remote_interrupted' })
+    expect(unary1).toHaveBeenCalledWith(
+      'InterruptGrokBotAgentRun',
+      { agent_id: 'agent_synth_42', session_id: '', reason: 'user_interrupt' },
+      'grokbot',
+      expect.anything()
+    )
+    expect(coord1.getSendLedgerEntry(msgId1)).toMatchObject({
+      state: 'accepted',
+      echoEntryId: 'echo_mid_run'
+    })
+
+    // Case 2: Aborted during sendUserMessage, getSendStatus returns ACCEPTED (not running) -> updates ledger, ZERO interrupt!
+    const dir2 = makeDir()
+    const { bindings: b2, grants: g2 } = seedAuthorizedStore(dir2)
+    const coord2 = new GrokMainSessionCoordinator({ userDataDir: dir2 })
+    const lease2 = makeMainLease({ sourceMessageId: 'msg-p24-acc' })
+    const msgId2 = computeDeterministicGrokMessageId({
+      hubId: ROUTE.hubId,
+      conversationId: 'conv-dm-grok-1',
+      sourceMessageId: 'msg-p24-acc',
+      dedupKey: lease2.dedupKey,
+      routeKey: ROUTE_KEY
+    })
+    const unary2 = vi.fn(async () => ({ interrupted: true }))
+    const ac2 = new AbortController()
+    const exec2 = grokRelay(b2, g2, {
+      getClient: async () =>
+        ({
+          unary: unary2,
+          listTranscriptEntries: vi.fn(async () => ({ currentUpdatedSeq: '1' })),
+          sendUserMessage: vi.fn(async () => {
+            ac2.abort('main_session_revoked')
+            throw new DOMException('Aborted', 'AbortError')
+          }),
+          getSendStatus: vi.fn(async () => ({ status: 'ACCEPTED', echoEntryId: 'echo_mid_acc' }))
+        }) as unknown as GrokConnectClient,
+      watchReply: vi.fn() as never,
+      coordinator: coord2
+    })
+    const res2 = await exec2(lease2, ac2.signal, async () => undefined)
+    expect(res2).toEqual({ outcome: 'cancelled', cancellationOutcome: 'local_wait_aborted' })
+    expect(unary2).not.toHaveBeenCalled()
+    expect(coord2.getSendLedgerEntry(msgId2)).toMatchObject({
+      state: 'accepted',
+      echoEntryId: 'echo_mid_acc'
+    })
   })
 })
