@@ -1,11 +1,67 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/Button'
-import { resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget } from '@/lib/botRouteMapping'
+import { resolveCanonicalLocalDmTarget } from '@/lib/botRouteMapping'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { usePeerSelection } from '@/services/peerSelection'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+
+/**
+ * Tracks whether the user is still on this local chat while a request runs. Leaving it, even for a
+ * moment, cancels the request's right to navigate for good; so does `cancel`.
+ */
+function watchLocalChat(botId: string, initialConversationId: string | null) {
+  const scopeKey = useHubConnectionStore.getState().getActiveScopeKey()
+  let allowedConversationId = initialConversationId
+  let here = true
+
+  const check = () => {
+    if (!here) return false
+    const bots = useBotStore.getState()
+    const hub = useHubConnectionStore.getState()
+    const surface = useUnifiedSurfaceStore.getState()
+    const peers = usePeerSelection.getState()
+    here =
+      hub.getActiveScopeKey() === scopeKey &&
+      (hub.getActiveScopedData()?.activeConversationId ?? null) === allowedConversationId &&
+      !hub.pendingPermalinkJump &&
+      bots.selectedBotId === botId &&
+      surface.activeSurface === 'bot' &&
+      !(
+        surface.hubOpsDrawer ||
+        surface.newHubConversationOpen ||
+        bots.settingsOpen ||
+        bots.canvasOpen ||
+        bots.liveRunsOpen ||
+        bots.webSessionOpen ||
+        bots.addBotOpen ||
+        bots.onboardingOpen ||
+        bots.paletteOpen ||
+        peers.creatingRoom ||
+        peers.pairingOpen ||
+        peers.selectedRoomId ||
+        peers.selectedPeerId
+      )
+    return here
+  }
+  const stops = [useBotStore, useHubConnectionStore, useUnifiedSurfaceStore, usePeerSelection].map(
+    (store) => store.subscribe(() => void check())
+  )
+  return {
+    check,
+    /** The store asks this right before it activates the DM, which then counts as expected. */
+    allowConversation: (conversationId: string) => {
+      if (!check()) return false
+      allowedConversationId = conversationId
+      return true
+    },
+    cancel: () => {
+      here = false
+      for (const stop of stops) stop()
+    }
+  }
+}
 
 /**
  * Leads a local Grok chat to its synced DM, the only place where the Hub can consult friends.
@@ -26,6 +82,8 @@ export function ContinueInSyncedDm({
   const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
   const setSettingsOpen = useBotStore((s) => s.setSettingsOpen)
   const [opening, setOpening] = useState(false)
+  const cancelRef = useRef<(() => void) | null>(null)
+  useEffect(() => () => cancelRef.current?.(), [])
 
   // Until the route and directory are known, "not synced" would be a guess.
   if (!scoped || !mappedBotRouteKey || (connected && !scoped.lastSyncedAtMs)) return null
@@ -39,39 +97,23 @@ export function ContinueInSyncedDm({
 
   const open = async () => {
     if (!target || opening) return
-    const expectedScopeKey = useHubConnectionStore.getState().getActiveScopeKey()
-    const initialHubConvId = scoped.activeConversationId ?? null
+    cancelRef.current?.()
+    const isHere = watchLocalChat(botId, scoped.activeConversationId ?? null)
+    cancelRef.current = isHere.cancel
     setOpening(true)
     try {
       // On failure the store shows the reason and the user stays here.
-      const res = await openDirectDm({ targetRoute: target.route, targetRouteKey: target.routeKey })
-      const bots = useBotStore.getState()
-      const hub = useHubConnectionStore.getState()
-      const peers = usePeerSelection.getState()
-      const outcome = resolveCanonicalDmNavigationOutcome({
-        ok: res.ok,
-        mounted: true,
-        isLatestRequest: true,
-        expectedScopeKey,
-        currentScopeKey: hub.getActiveScopeKey(),
-        expectedLocalBotId: botId,
-        currentLocalBotId: bots.selectedBotId,
-        initialHubConvId,
-        currentHubConvId: hub.getActiveScopedData()?.activeConversationId ?? null,
-        hasOtherInFlightOpen: hub.openingDirectDm,
-        overlayActive:
-          bots.settingsOpen ||
-          bots.canvasOpen ||
-          bots.liveRunsOpen ||
-          bots.webSessionOpen ||
-          peers.creatingRoom ||
-          Boolean(peers.selectedRoomId) ||
-          Boolean(peers.selectedPeerId)
+      const res = await openDirectDm({
+        targetRoute: target.route,
+        targetRouteKey: target.routeKey,
+        shouldActivate: isHere.allowConversation
       })
-      if (outcome === 'hub-conversation') {
+      if (res.ok && isHere.check()) {
+        isHere.cancel()
         useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
       }
     } finally {
+      isHere.cancel()
       setOpening(false)
     }
   }

@@ -8,6 +8,7 @@ import type {
   FriendCollabRun,
   FriendCollabThread
 } from '@shared/hub/friendCollab'
+import { canRetryCollabRun } from '@shared/hub/friendCollab'
 import type { BotRouteTuple } from '@shared/hub/types'
 import {
   ActiveCollabRunsStrip,
@@ -835,6 +836,102 @@ describe('RHEA-686 Upgraded Collapsible Card, Ordinary List Denoising & History 
     expect(historyBtn).toBeTruthy()
     act(() => clickNode(historyBtn!))
     expect(onOpenHistory).toHaveBeenCalledWith(failedRun.collabThreadId)
+  })
+
+  describe('unknown results (RHEA-860)', () => {
+    const sentThenTimedOut = makeRun({
+      runId: 'fcr_unknown_1',
+      state: 'timeout',
+      retryable: true,
+      retryOfRunId: 'fcr_before',
+      errorCode: 'UPSTREAM_TIMEOUT',
+      errorMessage: 'raw upstream message',
+      outboundMessageId: 'msg_out_1'
+    })
+    const expectUnknown = (card: ReturnType<typeof testDoc.createElement>) => {
+      const shown = card.textContent
+      expect(shown).toContain('结果未知')
+      expect(shown).toContain('请求可能已送达')
+      expect(shown).toContain('不转发完整私聊')
+      for (const hidden of ['UPSTREAM_TIMEOUT', 'raw upstream', 'fcr_', 'corr_', 'threadId', '重试本轮']) {
+        expect(shown).not.toContain(hidden)
+      }
+    }
+
+    it('offers no retry and no raw fields on the timeline card', () => {
+      const onOpenHistory = vi.fn()
+      const { container } = mount(
+        createElement(FriendCollabRunCard, {
+          run: sentThenTimedOut, defaultOpen: true, onRetryRun: vi.fn(async () => undefined), onOpenHistory
+        })
+      )
+      expectUnknown(container)
+      expect(findByTestId(container, 'collab-open-history-btn-fcr_unknown_1')).toBeTruthy()
+    })
+
+    it('does the same in the history drawer, where no source message is loaded', async () => {
+      const thread = makeThread()
+      seedHubStore({ collabThreads: [thread], collabRuns: [] })
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+        new Response(
+          JSON.stringify(
+            String(input).includes('/collab/threads/cth_')
+              ? { ok: true, thread, runs: [sentThenTimedOut] }
+              : String(input).includes('/collab/runs')
+                ? { ok: true, runs: [] }
+                : { ok: true, threads: [thread] }
+          ),
+          { status: 200 }
+        )
+      )
+      const { container } = mount(
+        createElement(CollabHistoryDrawer, {
+          open: true, sourceConversationId: CONV_DM, initialThreadId: thread.collabThreadId, onClose: vi.fn()
+        })
+      )
+      const id = 'collab-history-run-card-fcr_unknown_1'
+      await vi.waitFor(() => act(async () => expect(findByTestId(container, id)).toBeDefined()))
+      act(() => clickNode(findByTestId(container, 'collab-history-run-card-toggle-fcr_unknown_1')!))
+      expectUnknown(findByTestId(container, id)!)
+    })
+
+    it('blocks the retry request itself, but not for a request that never went out', async () => {
+      const neverSent = { ...sentThenTimedOut, runId: 'fcr_unsent', outboundMessageId: undefined }
+      const refused = { ...sentThenTimedOut, runId: 'fcr_429', state: 'failed' as const, errorCode: 'UPSTREAM_HTTP_429' }
+      expect([sentThenTimedOut, neverSent, refused].map(canRetryCollabRun)).toEqual([false, true, true])
+      seedHubStore({ collabRuns: [sentThenTimedOut, neverSent] })
+      const posts: string[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        if (String(input).includes('/retry')) posts.push(String(input))
+        return new Response(JSON.stringify({ ok: true, run: neverSent, runs: [], threads: [] }), { status: 200 })
+      })
+      const { retryFriendCollabRun } = useHubConnectionStore.getState()
+      expect(await retryFriendCollabRun('fcr_unknown_1')).toMatchObject({ ok: false, code: 'CONSULT_RESULT_UNKNOWN' })
+      expect(posts).toEqual([])
+      expect((await retryFriendCollabRun('fcr_unsent')).ok).toBe(true)
+      expect(posts).toHaveLength(1)
+    })
+
+    it('waits for a full read when a live event ends a run, because events omit whether it was sent', async () => {
+      const active = makeRun({ runId: 'fcr_live', state: 'waiting_reply', updatedAtMs: 1 })
+      const ended = { ...active, state: 'timeout' as const, retryable: true, isActive: false, updatedAtMs: 2 }
+      const [run] = mergeCollabRunUpdate([active], ended as unknown as CollabRunUpdatedPayload, HUB_ID)
+      expect(run!.deliveryUnverified).toBe(true)
+      expect(canRetryCollabRun(run!)).toBe(false)
+      expect(canRetryCollabRun({ ...run!, state: 'failed', errorCode: 'DISPATCH_NOT_SENT' })).toBe(true)
+
+      seedHubStore({ collabRuns: [run!] })
+      const urls: string[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        urls.push(String(input))
+        return new Response(JSON.stringify({ ok: true, runs: [{ ...active, ...ended }], threads: [] }), { status: 200 })
+      })
+      expect(await useHubConnectionStore.getState().retryFriendCollabRun('fcr_live')).toMatchObject({ ok: false, code: 'DELIVERY_UNVERIFIED' })
+      await vi.waitFor(() =>
+        expect(canRetryCollabRun(useHubConnectionStore.getState().getActiveScopedData()!.collabRuns![0]!)).toBe(true)
+      )
+      expect(urls.some((u) => u.includes('/retry'))).toBe(false)
+    })
   })
 
   it('supports archiving, reopening, legacy read-only notice, and creating a new topic in CollabHistoryDrawer', async () => {

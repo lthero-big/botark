@@ -22,6 +22,8 @@ import {
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import {
+  canRetryCollabRun,
+  isCollabRunResultUnknown,
   isFriendCollabRunActive,
   type FriendCollabRun,
   type FriendCollabRunState,
@@ -43,6 +45,7 @@ import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { cn } from '@/lib/cn'
 import { platformDisplayName } from '@/lib/conversationExport'
 import { formatBytes } from '@/lib/format'
+import { describeUnknownResult } from '@/lib/hubConsultation'
 import { isKnownPlatformId } from '@/lib/platformCapabilities'
 import { fetchHubAttachmentBlob } from '@/services/hubClient'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -449,14 +452,17 @@ export function FriendCollabRunCard({
 
   const mediaPresentation = resolveCollabMediaPresentation(run)
   const isActive = isFriendCollabRunActive(run.state)
+  const resultUnknown = isCollabRunResultUnknown(run)
   const isError =
+    resultUnknown ||
     run.state === 'failed' ||
     run.state === 'timeout' ||
     run.state === 'revoked_cancelled' ||
     run.state === 'node_offline' ||
     mediaPresentation.isErrorStatus
-  const statusText =
-    mediaPresentation.isErrorStatus && run.state === 'completed'
+  const statusText = resultUnknown
+    ? '结果未知'
+    : mediaPresentation.isErrorStatus && run.state === 'completed'
       ? mediaPresentation.status === 'source_deleted'
         ? '源附件已失效'
         : mediaPresentation.status === 'denied'
@@ -626,7 +632,16 @@ export function FriendCollabRunCard({
             </div>
           )}
 
-          {(run.errorMessage || run.errorCode) && (
+          {resultUnknown && (
+            <p
+              role="alert"
+              className="rounded-lg bg-status-attention/10 px-2.5 py-1.5 text-[11.5px] text-status-attention-ink"
+            >
+              {describeUnknownResult(run.state)}
+            </p>
+          )}
+
+          {!resultUnknown && (run.errorMessage || run.errorCode) && (
             <div
               role="alert"
               className="space-y-1 rounded-lg bg-status-error/10 px-2.5 py-1.5 text-[11.5px] text-status-error-ink"
@@ -691,7 +706,7 @@ export function FriendCollabRunCard({
                   compact
                 />
               )}
-              {!isActive && run.retryable && onRetryRun && (
+              {canRetryCollabRun(run) && onRetryRun && (
                 <button
                   type="button"
                   disabled={retrying}
@@ -724,12 +739,14 @@ export function FriendCollabRunCard({
             )}
           </div>
 
-          <dl className="flex flex-wrap gap-x-3 gap-y-1 border-t border-line/60 pt-1.5 font-mono text-[10px] text-ink-faint">
-            <span>runId: {run.runId}</span>
-            <span>threadId: {run.collabThreadId}</span>
-            {run.correlationId && <span>correlationId: {run.correlationId}</span>}
-            {run.retryOfRunId && <span>retryOf: {run.retryOfRunId}</span>}
-          </dl>
+          {!resultUnknown && (
+            <dl className="flex flex-wrap gap-x-3 gap-y-1 border-t border-line/60 pt-1.5 font-mono text-[10px] text-ink-faint">
+              <span>runId: {run.runId}</span>
+              <span>threadId: {run.collabThreadId}</span>
+              {run.correlationId && <span>correlationId: {run.correlationId}</span>}
+              {run.retryOfRunId && <span>retryOf: {run.retryOfRunId}</span>}
+            </dl>
+          )}
         </div>
       </CollapsibleSection>
     </div>

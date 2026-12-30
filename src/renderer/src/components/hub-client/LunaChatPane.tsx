@@ -908,9 +908,16 @@ export function LunaChatPane({
   // Match timeline `collaboration_event` messages to Rust Hub `FriendCollabRun` records (zero duplicate cards)
   const {
     collabRunByMessageId,
+    coveredEventMessageIds,
     terminalCollabRunsByAnchorMsgId,
     unanchoredTerminalCollabRuns
   } = useMemo(() => {
+    // A reply's own source line already covers these runs, so finished ones get no other card.
+    const coveredRunIds = new Set<string>()
+    for (const { items } of consultationByMessageId.values()) {
+      for (const item of items) if (item.collabRunId) coveredRunIds.add(item.collabRunId)
+    }
+    const coveredEvents = new Set<string>()
     const byMsg = new Map<string, FriendCollabRun>()
     const matchedRunIds = new Set<string>()
     const visibleMsgIds = new Set(visibleTimeline.map((e) => e.msg.messageId))
@@ -930,22 +937,22 @@ export function LunaChatPane({
                 ev.turnIndex !== undefined &&
                 r.turnIndex === ev.turnIndex))
         )
+      const runId = matched?.runId ?? ev.collabRunId
+      const finished = matched
+        ? !isFriendCollabRunActive(matched.state)
+        : ev.status !== 'running' && ev.status !== 'queued'
+      if (runId && finished && coveredRunIds.has(runId)) coveredEvents.add(entry.msg.messageId)
       if (matched) {
         byMsg.set(entry.msg.messageId, matched)
         matchedRunIds.add(matched.runId)
       }
     }
 
-    // The reply's own source line already covers these runs, so they get no second card.
-    for (const { items } of consultationByMessageId.values()) {
-      for (const item of items) if (item.collabRunId) matchedRunIds.add(item.collabRunId)
-    }
-
     const byAnchor = new Map<string, FriendCollabRun[]>()
     const unanchored: FriendCollabRun[] = []
     // Render terminal runs chronologically (oldest -> newest) anchored to their triggering message
     const remainingTerminal = [...conversationCollabRuns]
-      .filter((r) => !isFriendCollabRunActive(r.state) && !matchedRunIds.has(r.runId))
+      .filter((r) => !isFriendCollabRunActive(r.state) && !matchedRunIds.has(r.runId) && !coveredRunIds.has(r.runId))
       .sort((a, b) => (a.createdAtMs - b.createdAtMs) || a.runId.localeCompare(b.runId))
 
     for (const run of remainingTerminal) {
@@ -960,6 +967,7 @@ export function LunaChatPane({
 
     return {
       collabRunByMessageId: byMsg,
+      coveredEventMessageIds: coveredEvents,
       terminalCollabRunsByAnchorMsgId: byAnchor,
       unanchoredTerminalCollabRuns: unanchored
     }
@@ -3343,7 +3351,9 @@ export function LunaChatPane({
 
               // Item 6: Collaboration protocol messages NEVER render as raw text bubbles
               if (parsed?.kind === 'collaboration_event') {
-                return renderCollaborationEventCard(msg, parsed.event)
+                return coveredEventMessageIds.has(msg.messageId)
+                  ? null
+                  : renderCollaborationEventCard(msg, parsed.event)
               }
 
               // 1. Rich Interactive Card

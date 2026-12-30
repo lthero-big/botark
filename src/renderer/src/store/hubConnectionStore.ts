@@ -20,7 +20,11 @@ import type {
   FriendCollabThread,
   GetCollabThreadDetailResponse
 } from '@shared/hub/friendCollab'
-import { isFriendCollabRunActive } from '@shared/hub/friendCollab'
+import {
+  canRetryCollabRun,
+  isCollabRunResultUnknown,
+  isFriendCollabRunActive
+} from '@shared/hub/friendCollab'
 import type {
   AccountCollaborationMode,
   BotRouteTuple,
@@ -1215,7 +1219,13 @@ export function mergeCollabRunUpdate(
     ...(prev?.nativeWebUrl ? { nativeWebUrl: prev.nativeWebUrl } : {}),
     coreQuestion: prev?.coreQuestion ?? '',
     ...(prev?.replySummary !== undefined ? { replySummary: prev.replySummary } : {}),
-    ...(prev?.outboundMessageId ? { outboundMessageId: prev.outboundMessageId } : {}),
+    ...(prev?.outboundMessageId
+      ? { outboundMessageId: prev.outboundMessageId }
+      : !isFriendCollabRunActive(payload.state) &&
+          payload.state !== 'completed' &&
+          (!prev || isFriendCollabRunActive(prev.state) || prev.deliveryUnverified)
+        ? { deliveryUnverified: true }
+        : {}),
     ...(prev?.inboundMessageId ? { inboundMessageId: prev.inboundMessageId } : {}),
     ...(prev?.contextAudit ? { contextAudit: prev.contextAudit } : {}),
     ...(payload.forwardedAttachmentCount !== undefined
@@ -1521,6 +1531,8 @@ export interface HubConnectionStoreState {
     readonly targetRoute: BotRouteTuple
     readonly targetRouteKey?: string
     readonly title?: string
+    /** Asked right before the DM would become the active conversation. Return false if the user moved on. */
+    readonly shouldActivate?: (conversationId: string) => boolean
   }) => Promise<{ ok: true; conversationId: string; created: boolean } | { ok: false; error: string; code?: string }>
   readonly cancelDirectDmRelayJob: (
     conversationId: string,
@@ -6136,7 +6148,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     },
 
-    openDirectDm: async ({ targetRoute, targetRouteKey, title }) => {
+    openDirectDm: async ({ targetRoute, targetRouteKey, title, shouldActivate }) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
       if (!profile?.hubId || !session) {
@@ -6155,6 +6167,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         )
         const conv = res.conversation ?? res.data
         const convId = conv.conversationId
+        // The DM is always stored under the account that asked for it, but never becomes active
+        // for another account or after the caller says the user has moved on.
+        const activate =
+          get().getActiveScopeKey() === makeHubScopeKey(profile.hubId, session.accountId) &&
+          (shouldActivate?.(convId) ?? true)
         updateScopeData(profile.hubId, session.accountId, (prev) => {
           const hasPreview = prev.previews.some((p) => p.conversationId === convId)
           const preview: HubConversationPreview = {
@@ -6171,10 +6188,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             ...prev,
             conversationsById: { ...prev.conversationsById, [convId]: conv },
             previews: hasPreview ? prev.previews : [preview, ...prev.previews],
-            activeConversationId: convId
+            ...(activate ? { activeConversationId: convId } : {})
           }
         })
-        await get().selectConversation(convId)
+        if (activate) await get().selectConversation(convId)
         return { ok: true, conversationId: convId, created: Boolean(res.created) }
       } catch (err) {
         const error = err instanceof HubClientError ? err.friendlyMessage : '无法打开直接私聊'
@@ -6790,6 +6807,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             p.conversationId === conversationId ? { ...p, unreadCount: 0 } : p
           )
         }))
+        // The calls below use the current account, which may have changed during the request.
+        if (get().getActiveScopeKey() !== scopeKey) return
         if (snapshot.conversation.latestSeq > 0) {
           void runAuthed((auth) =>
             ackHubCursor(auth, conversationId, snapshot.conversation.latestSeq, snapshot.conversation.latestSeq)
@@ -7960,6 +7979,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
       if (collabRetryInFlight.has(runId)) {
         return { ok: false, error: '正在重试该协作任务，请稍候…', code: 'IN_FLIGHT' }
+      }
+      const known = get().getActiveScopedData()?.collabRuns?.find((r) => r.runId === runId)
+      if (known && isCollabRunResultUnknown(known)) {
+        const error = '请求可能已送达，为避免重复发送，不能直接重试。需要时请发一条新消息重新询问。'
+        pushNotice('warning', error)
+        return { ok: false, error, code: 'CONSULT_RESULT_UNKNOWN' }
+      }
+      if (known?.deliveryUnverified && !canRetryCollabRun(known)) {
+        const error = '正在核对请求是否已发出，请稍后再试。'
+        pushNotice('warning', error)
+        void get().refreshCollabState({ sourceConversationId: known.sourceConversationId })
+        return { ok: false, error, code: 'DELIVERY_UNVERIFIED' }
       }
       collabRetryInFlight.add(runId)
       const hubId = profile.hubId

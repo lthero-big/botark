@@ -1212,10 +1212,18 @@ describe('ChatArea Hub delegation conversation binding (RHEA-862)', () => {
       expect(button()?.textContent).toBe('Continue in synced chat')
 
       await click()
-      expect(openDirectDm).toHaveBeenCalledWith({ targetRoute: route, targetRouteKey: routeKey })
+      expect(openDirectDm).toHaveBeenCalledWith(
+        expect.objectContaining({ targetRoute: route, targetRouteKey: routeKey })
+      )
       expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('bot')
 
-      openDirectDm.mockResolvedValue({ ok: true, conversationId: 'conv-synced', created: false })
+      openDirectDm.mockImplementation(async ({ shouldActivate }) => {
+        expect(shouldActivate?.('conv-synced')).toBe(true)
+        useHubConnectionStore.setState((st) => ({
+          scopedData: { [SCOPE_KEY_A]: { ...st.scopedData[SCOPE_KEY_A]!, activeConversationId: 'conv-synced' } }
+        }))
+        return { ok: true, conversationId: 'conv-synced', created: false }
+      })
       await click()
       expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')
     } finally {

@@ -45,13 +45,15 @@ function statusCause(status: string | undefined): Outcome {
   }
 }
 
+/** Used wherever a request may have been delivered but no clear result came back. */
+export function describeUnknownResult(status: string | undefined): string {
+  const known = ['node_offline', 'timeout', 'revoked_cancelled', 'cancelled'].includes(status ?? '')
+  return `${known ? statusCause(status).detail : ''}请求可能已送达，但没有收到明确结果。为避免重复发送，Hub 不会自动重试，需要时请发一条新消息重新询问。`
+}
+
 function exchangeFailure(status: string | undefined, code: string | undefined): Outcome {
   if (code === RESULT_UNKNOWN) {
-    const cause = status === 'failed' ? '' : statusCause(status).detail
-    return {
-      label: '结果未知',
-      detail: `${cause}请求可能已送达，但没有收到明确结果。Hub 没有重复发送，需要时请发一条新消息重新询问。`
-    }
+    return { label: '结果未知', detail: describeUnknownResult(status) }
   }
   switch (code) {
     case 'UPSTREAM_HTTP_429':
@@ -69,14 +71,37 @@ function rejection(code: string | undefined): Outcome {
     case 'TARGET_NOT_AUTHORIZED':
       return { label: '未授权', detail: '不在当前已授权的好友中，没有发送请求。' }
     case 'BOT_REVOKED':
+    case 'BOT_DISABLED':
     case 'CONNECTOR_REVOKED':
+    case 'PROVIDER_AUTH_REVOKED':
     case 'COLLAB_PERMISSION_REVOKED':
       return { label: '授权已撤销', detail: '该 Bot 已停用或撤权，没有发送请求。' }
     case 'TARGET_NO_ISOLATED_SESSION':
       return { label: '不支持代为咨询', detail: '该 Bot 无法使用独立会话，没有发送请求。' }
     case 'ATTACHMENT_UNAUTHORIZED':
       return { label: '附件未授权', detail: '附件没有转发授权，没有发送请求。' }
+    case 'DIRECT_DM_ONLY':
+    case 'CATALOG_ONLY_MANUAL_BRIDGE':
+      return { label: '不支持代为咨询', detail: '该 Bot 暂不支持自动协作，没有发送请求。' }
+    case 'DIRECT_DM_ONLY_DELEGATION_DISABLED':
+    case 'DELEGATION_DISABLED':
+    case 'REMOTE_RELAY_NOT_ENABLED':
+      return { label: '未开启自动协作', detail: '该 Bot 没有开启自动协作，没有发送请求。' }
+    case 'PROVIDER_AUTH_EXPIRED':
+    case 'CONNECTOR_LOGIN_REQUIRED':
+      return { label: '需要重新登录', detail: '该 Bot 的登录已失效，请重新登录。没有发送请求。' }
+    case 'CONNECTOR_NOT_CONFIGURED':
+    case 'CONNECTOR_NOT_ENROLLED':
+      return { label: '未配置连接', detail: '该 Bot 还没有配置连接，没有发送请求。' }
+    case 'CONNECTOR_ERROR':
+    case 'CONNECTOR_STATE_UNKNOWN':
+    case 'CLOUD_CONNECTOR_UNAVAILABLE':
+    case 'BOT_PROVIDER_ERROR':
+      return { label: '连接异常', detail: '该 Bot 的连接暂时异常，没有发送请求。' }
     case 'NODE_OFFLINE':
+    case 'NODE_HEARTBEAT_TIMEOUT':
+    case 'EXECUTION_NODE_OFFLINE':
+    case 'EXECUTION_NODE_DEGRADED':
       return { label: '离线', detail: '执行设备离线，没有发送请求。' }
     default:
       return { label: '未发送', detail: '暂时无法咨询，没有发送请求。' }
@@ -100,17 +125,19 @@ export function parseHubConsultation(
   const exchanges = list(raw['friendDmExchanges']) as Array<
     Partial<FriendDmExchangeRecord> & Record<string, unknown>
   >
+  const rejected = list(raw['rejectedTargets'])
   const names = exchanges.map((ex) => text(ex.targetDisplayName) ?? '未命名 Bot')
+  const rejectedNames = rejected.map((target) => text(target['target']) ?? '目标 Bot')
+  const allNames = [...names, ...rejectedNames]
+  const withAlias = (name: string, alias: string | undefined) =>
+    alias && allNames.filter((n) => n === name).length > 1 ? `${name}（${alias}）` : name
 
   const items: HubConsultationItem[] = exchanges.map((ex, index) => {
-    const name = names[index]!
-    const alias = text(ex.targetAccountAlias)
-    const isDuplicate = names.filter((n) => n === name).length > 1
     const answered = ex.status === 'completed' && !text(ex.errorCode)
     const reply = answered ? text(ex.rawResponse) : undefined
     return {
       key: `exchange-${index}`,
-      name: isDuplicate && alias ? `${name}（${alias}）` : name,
+      name: withAlias(names[index]!, text(ex.targetAccountAlias)),
       answered,
       ...(answered
         ? { label: '已回复', ...(reply ? { reply } : { detail: '没有可显示的文字回复。' }) }
@@ -118,10 +145,10 @@ export function parseHubConsultation(
       ...(text(ex.collabRunId) ? { collabRunId: text(ex.collabRunId) } : {})
     }
   })
-  list(raw['rejectedTargets']).forEach((target, index) => {
+  rejected.forEach((target, index) => {
     items.push({
       key: `rejected-${index}`,
-      name: text(target['target']) ?? '目标 Bot',
+      name: withAlias(rejectedNames[index]!, text(target['targetAccountAlias'])),
       answered: false,
       ...rejection(text(target['errorCode']))
     })

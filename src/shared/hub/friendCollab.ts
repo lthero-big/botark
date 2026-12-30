@@ -278,6 +278,43 @@ export interface FriendCollabRun {
   startedAtMs?: number
   updatedAtMs: number
   completedAtMs?: number
+  /**
+   * Client only. Live events omit `outboundMessageId`, so after one ends a run it is not yet known
+   * whether the request went out. A full read from the Hub replaces the run and clears this.
+   */
+  deliveryUnverified?: boolean
+}
+
+/** Same list as `definitely_not_accepted` in `rust/botark-hub/src/hub_state/relay_consult.rs`. */
+const NOT_ACCEPTED_ERROR_CODES: ReadonlySet<string> = new Set([
+  'UPSTREAM_HTTP_401',
+  'UPSTREAM_HTTP_403',
+  'UPSTREAM_HTTP_404',
+  'UPSTREAM_HTTP_429',
+  'CONNECTOR_NOT_ENROLLED',
+  'PROVIDER_UNSUPPORTED_ATTACHMENT',
+  'DISPATCH_NOT_SENT'
+])
+
+type RunOutcomeFields = Pick<
+  FriendCollabRun,
+  'state' | 'errorCode' | 'outboundMessageId' | 'retryable' | 'deliveryUnverified'
+>
+
+function wasDefinitelyRefused(run: RunOutcomeFields): boolean {
+  return run.state === 'failed' && NOT_ACCEPTED_ERROR_CODES.has(run.errorCode ?? '')
+}
+
+/** The target may have received the request, so sending it again could ask twice. */
+export function isCollabRunResultUnknown(run: RunOutcomeFields): boolean {
+  if (run.errorCode === 'CONSULT_RESULT_UNKNOWN') return true
+  if (isFriendCollabRunActive(run.state) || run.state === 'completed') return false
+  return Boolean(run.outboundMessageId) && !wasDefinitelyRefused(run)
+}
+
+export function canRetryCollabRun(run: RunOutcomeFields): boolean {
+  if (!run.retryable || isFriendCollabRunActive(run.state) || isCollabRunResultUnknown(run)) return false
+  return !run.deliveryUnverified || wasDefinitelyRefused(run)
 }
 
 /**

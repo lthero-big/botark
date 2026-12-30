@@ -32,7 +32,7 @@ describe('parseHubConsultation', () => {
     for (const status of ['completed', 'failed', 'timeout', 'node_offline', 'revoked_cancelled']) {
       const item = parse({ friendDmExchanges: [exchange({ status, errorCode: 'CONSULT_RESULT_UNKNOWN' })] })!.items[0]!
       expect(item).toMatchObject({ answered: false, label: '结果未知' })
-      expect(item.detail).toContain('没有重复发送')
+      expect(item.detail).toContain('为避免重复发送')
       expect(item.reply).toBeUndefined()
     }
   })
@@ -70,5 +70,42 @@ describe('parseHubConsultation', () => {
       friendDmExchanges: [exchange(), exchange({ targetAccountAlias: 'home' }), exchange({ targetDisplayName: 'Muse' })]
     })!.items.map((i) => i.name)
     expect(names).toEqual(['Gemini Main（work）', 'Gemini Main（home）', 'Muse'])
+  })
+
+  it('adds a cause to an unknown result only when there is one', () => {
+    const detail = (status?: string) =>
+      parse({ friendDmExchanges: [exchange({ status, errorCode: 'CONSULT_RESULT_UNKNOWN' })] })!.items[0]!.detail
+    for (const status of ['completed', 'failed', undefined]) expect(detail(status)).toMatch(/^请求可能已送达/)
+    expect(detail('timeout')).toMatch(/^等待回复超时。请求可能已送达/)
+  })
+
+  it.each([
+    ['DIRECT_DM_ONLY', '不支持代为咨询'],
+    ['DELEGATION_DISABLED', '未开启自动协作'],
+    ['PROVIDER_AUTH_EXPIRED', '需要重新登录'],
+    ['CONNECTOR_LOGIN_REQUIRED', '需要重新登录'],
+    ['CONNECTOR_ERROR', '连接异常'],
+    ['EXECUTION_NODE_OFFLINE', '离线'],
+    ['SOMETHING_NEW', '未发送']
+  ])('tells refusal %s apart', (errorCode, label) => {
+    const item = parse({ rejectedTargets: [{ target: 'Dot', errorCode }] })!.items[0]!
+    expect(item.label).toBe(label)
+    expect(JSON.stringify(item)).not.toContain(errorCode)
+  })
+
+  it('shows the alias when an answered and a refused target share a name', () => {
+    const parsed = parse({
+      friendDmExchanges: [
+        exchange(),
+        exchange({ targetDisplayName: 'Muse', status: 'failed', errorCode: 'CONSULT_RESULT_UNKNOWN' })
+      ],
+      rejectedTargets: [{ target: 'Gemini Main', errorCode: 'DELEGATION_DISABLED' }]
+    })!
+    expect(parsed.contacted).toBe(true)
+    expect(parsed.items.map((i) => [i.name, i.label])).toEqual([
+      ['Gemini Main（work）', '已回复'],
+      ['Muse', '结果未知'],
+      ['Gemini Main', '未开启自动协作']
+    ])
   })
 })

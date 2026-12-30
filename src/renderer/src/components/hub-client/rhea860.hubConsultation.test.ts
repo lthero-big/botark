@@ -176,4 +176,57 @@ describe('RHEA-860 Hub consultation source in the synced DM', () => {
     expect(sources()).toHaveLength(0)
     expect(cards()).toHaveLength(1)
   })
+
+  it('labels rich card replies too', () => {
+    const envelope = {
+      envelopeId: 'env-1', hubId, providerId: 'grok', accountId, botId: 'grok-main', conversationId: convId,
+      messageId: 'msg-reply', state: 'active', createdAtMs: now,
+      platformId: 'grok', nativeFallback: { label: '打开 Grok', reason: '在网页中查看', url: 'https://grok.com/' },
+      component: { kind: 'choice', title: '选择方案', options: [{ id: 'a', label: 'A' }] }
+    }
+    const fence = '`'.repeat(3)
+    act(() =>
+      deliverReply(`请选择\n\n${fence}botark-rich\n${JSON.stringify(envelope)}\n${fence}`, { friendDmExchanges: [exchange] })
+    )
+    expect(findByTestId(container, 'rich-msg-env-1')).toBeDefined()
+    expect(sources()).toHaveLength(1)
+  })
+
+  it('drops a finished event card for the same run but keeps running and unrelated ones', () => {
+    const event = (messageId: string, seq: number, status: string, collabRunId: string) =>
+      deliver(messageId, seq, {
+        text: '',
+        authorKind: 'bot',
+        authorRoute: grokRoute,
+        metadata: {
+          kind: 'friend_dm_reply', targetDisplayName: 'Gemini Main', status, collabRunId, rawReply: 'R'
+        }
+      })
+    const eventCards = () =>
+      findAll(container, (n) => /^collab-event-card-/.test(String(n.attributes?.['data-testid'] ?? '')))
+    act(() => {
+      event('msg-ev-same', 3, 'completed', 'run-1')
+      event('msg-ev-other', 4, 'completed', 'run-other')
+      event('msg-ev-live', 5, 'running', 'run-live')
+    })
+    expect(cards()).toHaveLength(1)
+    expect(eventCards()).toHaveLength(2)
+    act(() =>
+      deliver('msg-reply', 6, {
+        text: '好', authorKind: 'bot', authorRoute: grokRoute,
+        metadata: {
+          autonomousFriendCollaboration: {
+            orchestratedBy: 'botark_hub', nativeMcpToolCall: false,
+            friendDmExchanges: [exchange, { ...exchange, collabRunId: 'run-live' }]
+          }
+        }
+      })
+    )
+    expect(sources()).toHaveLength(1)
+    expect(cards()).toHaveLength(0)
+    expect(eventCards().map((n) => n.attributes!['data-testid'])).toEqual([
+      'collab-event-card-msg-ev-other',
+      'collab-event-card-msg-ev-live'
+    ])
+  })
 })
