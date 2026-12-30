@@ -1128,6 +1128,58 @@ describe('mobile P0 parity: mini-app & PeerSync decisions, newSession, send-conc
       branchSource: { roomId: 'room_branch', roomTitle: 'Branch', messageId: 'bm_bot', author: 'A' }
     })
   })
+
+  it('P2-9: mobile newSession for a Grok bot emits an explicit failed message event when blocked or RPC fails', async () => {
+    stop?.()
+    let onCmd!: (cmd: { kind: string; botId?: string }) => void
+    const pushedEvents: unknown[] = []
+    const grokRpcSpy = vi.fn(async () => ({ ok: false, status: 400, message: 'StartFresh rejected upstream' }))
+    const unsubscribe = () => undefined
+    vi.stubGlobal('window', {
+      electron: {
+        grok: { rpc: grokRpcSpy },
+        mobileSync: {
+          pushSnapshot: snapshots,
+          pushEvent: (ev: unknown) => { pushedEvents.push(ev) },
+          getState: async () => connected,
+          onStateChanged: (listener: typeof onStateChanged) => { onStateChanged = listener; return unsubscribe },
+          onSendCommand: () => unsubscribe,
+          onCommand: (listener: typeof onCmd) => { onCmd = listener; return unsubscribe }
+        }
+      }
+    })
+    useBotStore.setState({
+      accounts: {
+        acc_g1: { id: 'acc_g1', platformId: 'grok', status: 'online', handle: '', displayName: 'Grok 1' }
+      },
+      bots: [
+        {
+          id: 'bot_grok_mob',
+          name: 'Grok Mobile',
+          emoji: '🤖',
+          description: '',
+          platformId: 'grok',
+          groupId: 'group',
+          accountIds: ['acc_g1'],
+          activeAccountId: 'acc_g1',
+          selectedAgentId: 'ag_mob_1',
+          memory: [],
+          notes: '',
+          createdAt: 1,
+          unread: 0
+        }
+      ]
+    })
+    stop = startMobileSyncBridge()
+    await Promise.resolve()
+    onCmd({ kind: 'newSession', botId: 'bot_grok_mob' })
+    await vi.waitFor(() => {
+      expect(pushedEvents.some((e: unknown) => {
+        const rec = e as { type?: string; botId?: string; message?: { delivery?: string; error?: string } }
+        return rec.type === 'message' && rec.botId === 'bot_grok_mob' && rec.message?.delivery === 'failed' && rec.message?.error?.includes('StartFresh rejected upstream')
+      })).toBe(true)
+    })
+  })
 })
 
 describe('Antigravity adapter correlation', () => {

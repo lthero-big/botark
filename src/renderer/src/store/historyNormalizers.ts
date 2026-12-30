@@ -341,7 +341,8 @@ export function grokHistory(data: unknown, botId: string, accountId: string, age
     ...(Array.isArray(row.widgets) ? { widgets: row.widgets as ChatMessage['widgets'] } : {}),
     ...(Array.isArray(row.richWidgets) ? { richWidgets: row.richWidgets as ChatMessage['richWidgets'] } : {}),
     ...(Array.isArray(row.media) ? { media: row.media as ChatMessage['media'] } : {}),
-    ...(Array.isArray(row.tools) ? { tools: row.tools as ChatMessage['tools'] } : {})
+    ...(Array.isArray(row.tools) ? { tools: row.tools as ChatMessage['tools'] } : {}),
+    ...(row.relayedViaHub === true ? { relayedViaHub: true } : {})
   }))
 }
 

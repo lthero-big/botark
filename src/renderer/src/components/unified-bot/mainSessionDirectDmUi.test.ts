@@ -628,4 +628,236 @@ describe('Scheme B PR-2 UI, canonical convergence & native thread link regressio
     ).toBeUndefined()
     delete (globalThis.window as { electron?: unknown }).electron
   })
+
+  it('P1-E: Desktop revocation is local-first (works when Hub PATCH fails/offline, persists pending Hub revoke, keeps Drawer revoke button enabled offline)', async () => {
+    seedHubState(makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 2 }))
+    const revokeSpy = vi.fn(async () => ({ ok: true }))
+    ;(globalThis.window as { botark?: unknown }).botark = {
+      executionNode: {
+        beginMainSessionGrant: vi.fn(async () => ({ ok: true })),
+        confirmMainSessionGrant: vi.fn(async () => ({ ok: true })),
+        revokeMainSessionGrant: revokeSpy
+      }
+    }
+
+    // Drawer keeps revoke button enabled on Desktop even when `connected: false`!
+    const hostOffline = mount(
+      createElement(BotDetailDrawer, {
+        hubBot: makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 2 }),
+        connected: false,
+        onClose: vi.fn()
+      })
+    )
+    const revokeBtn = findByTestId(hostOffline, 'main-session-auth-revoke-btn')
+    expect(revokeBtn).toBeDefined()
+    expect(revokeBtn?.getAttribute('disabled')).toBeNull()
+
+    // Simulate Hub PATCH failing with network error -> local revoke MUST STILL run FIRST with markPendingHubRevoke: true!
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Network offline'))
+    try {
+      const res = await useHubConnectionStore.getState().setMainSessionDirectDmAuth(GROK_ROUTE_KEY, false)
+      expect(revokeSpy).toHaveBeenCalledWith({
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        routeKey: GROK_ROUTE_KEY,
+        markPendingHubRevoke: true
+      })
+      expect(res.ok).toBe(true)
+      expect(res.pendingHubSync).toBe(true)
+      expect(res.notice).toContain('本机已停止')
+      expect(res.notice).toContain('待同步')
+      // Local store immediately reflects revoked state
+      const botAfter = useHubConnectionStore
+        .getState()
+        .getActiveScopedData()
+        ?.bots.find((b) => b.routeKey === GROK_ROUTE_KEY)
+      expect(botAfter?.mainSessionDirectDmAuthorized).toBe(false)
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('P1-F: startNewGrokSession fails closed with zero StartFresh RPC when main-session direct DM is authorized, and ChatHeader hides New conversation button', async () => {
+    const { useBotStore } = await import('@/store/botStore')
+    const { ChatHeader } = await import('@/components/chat/ChatHeader')
+    const { rememberLocalRouteMapping } = await import('@/lib/botRouteMapping')
+    const scopeKey = `${HUB_ID}::${ACCOUNT_ID}`
+    const localBot = {
+      id: 'b-grok-header-1',
+      name: 'Grok Header Bot',
+      emoji: '🤖',
+      description: '',
+      groupId: 'g-1',
+      platformId: 'grok' as const,
+      activeAccountId: 'acc-1',
+      accountIds: ['acc-1'],
+      selectedAgentId: 'agent_synth_42',
+      memory: [],
+      notes: '',
+      createdAt: 1,
+      unread: 0
+    }
+    rememberLocalRouteMapping(scopeKey, new Map([[localBot.id, GROK_ROUTE_KEY]]))
+    useBotStore.setState({ bots: [localBot], accounts: {} })
+    seedHubState(makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 }))
+
+    const rpcSpy = vi.fn(async () => ({ ok: true, data: {} }))
+    ;(globalThis.window as { electron?: unknown }).electron = { grok: { rpc: rpcSpy } }
+    try {
+      await expect(useBotStore.getState().startNewGrokSession(localBot.id)).rejects.toThrow(/主会话跨端直聊/)
+      expect(rpcSpy).not.toHaveBeenCalled()
+
+      const host = mount(createElement(ChatHeader, { bot: localBot, showTranscriptSearch: false }))
+      const buttons = findAll(host, (n) => n.tagName === 'BUTTON')
+      const newConvBtn = buttons.find(
+        (b) =>
+          b.getAttribute('aria-label')?.includes('New conversation') ||
+          b.getAttribute('aria-label')?.includes('新对话')
+      )
+      expect(newConvBtn).toBeUndefined()
+    } finally {
+      delete (globalThis.window as { electron?: unknown }).electron
+    }
+  })
+
+  it('P2-7: grokHistory preserves relayedViaHub tag so local folding history deduplicates by exact entry ID without timestamp cutoff', async () => {
+    const { grokHistory } = await import('@/store/historyNormalizers')
+    const hydrated = grokHistory(
+      {
+        hydrated: [
+          { id: 'u_pre', role: 'user', text: 'Pre-auth local', createdAt: 1000 },
+          { id: 'u_relayed', role: 'user', text: 'Via Hub', createdAt: 2000, relayedViaHub: true },
+          { id: 'grok_a_relayed', role: 'bot', text: 'Hub reply', createdAt: 2100, relayedViaHub: true },
+          { id: 'grok_a_official', role: 'bot', text: 'Official App after auth', createdAt: 3000 }
+        ]
+      },
+      'b-grok-1',
+      'acc-1',
+      'agent_synth_42'
+    )
+    expect(hydrated).toHaveLength(4)
+    const legacyOnly = (hydrated ?? []).filter((m) => m.relayedViaHub !== true)
+    expect(legacyOnly.map((m) => m.id)).toEqual(['u_pre', 'grok_a_official'])
+  })
+
+  it('P2-8: editMessage cancels queued_offline relay job BEFORE applying edit (including server /relay-jobs lookup after reload) and aborts if cancel fails', async () => {
+    seedHubState(makeGrokHubBot({ mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 }))
+    const scopeKey = `${HUB_ID}::${ACCOUNT_ID}`
+    const convId = 'conv-grok-dm-p28'
+    useHubConnectionStore.setState((prev) => ({
+      ...prev,
+      scopedData: {
+        ...prev.scopedData,
+        [scopeKey]: {
+          ...prev.scopedData[scopeKey]!,
+          conversationsById: {
+            [convId]: {
+              conversationId: convId,
+              hubId: HUB_ID,
+              tenantId: 'tenant-1',
+              kind: 'dm',
+              title: 'Grok',
+              participants: [],
+              createdAtMs: 1,
+              updatedAtMs: 1
+            } as never
+          },
+          messagesByConversationId: {
+            [convId]: [
+              {
+                messageId: 'msg-queued-1',
+                conversationId: convId,
+                senderId: 'owner-1',
+                senderType: 'human',
+                text: 'old text',
+                version: 1,
+                createdAtMs: 1,
+                updatedAtMs: 1
+              } as never
+            ]
+          },
+          // Empty in-memory relay jobs (simulating page reload!)
+          directDmRelayJobsByConversationId: {}
+        }
+      }
+    }))
+
+    // 1. If cancelling the queued_offline job fails (500) -> MUST NOT call PATCH edit message!
+    const callOrder1: string[] = []
+    const fetchSpy1 = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      callOrder1.push(`${method} ${new URL(url).pathname}`)
+      if (url.endsWith('/relay-jobs') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            jobs: [{ jobId: 'job-q-1', sourceMessageId: 'msg-queued-1', state: 'queued_offline' }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/relay-jobs/job-q-1/cancel') && method === 'POST') {
+        return new Response(JSON.stringify({ ok: false, code: 'INTERNAL_ERROR', message: 'db busy' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      return new Response(JSON.stringify({ ok: true, data: { messageId: 'msg-queued-1', version: 2, text: 'new text' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    })
+    try {
+      const ok1 = await useHubConnectionStore.getState().editMessage(convId, 'msg-queued-1', 'new text', 1)
+      expect(ok1).toBe(false)
+      expect(callOrder1).toEqual([
+        `GET /api/hub/v1/conversations/${convId}/relay-jobs`,
+        `POST /api/hub/v1/conversations/${convId}/relay-jobs/job-q-1/cancel`
+      ])
+    } finally {
+      fetchSpy1.mockRestore()
+    }
+
+    // 2. When cancel succeeds -> cancel happens STRICTLY BEFORE edit!
+    const callOrder2: string[] = []
+    const fetchSpy2 = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      callOrder2.push(`${method} ${new URL(url).pathname}`)
+      if (url.endsWith('/relay-jobs') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            jobs: [{ jobId: 'job-q-1', sourceMessageId: 'msg-queued-1', state: 'queued_offline' }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.endsWith('/relay-jobs/job-q-1/cancel') && method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, state: 'cancelled', cancellationOutcome: 'queued_cancelled' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          data: { messageId: 'msg-queued-1', conversationId: convId, text: 'new text', version: 2 }
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    })
+    try {
+      const ok2 = await useHubConnectionStore.getState().editMessage(convId, 'msg-queued-1', 'new text', 1)
+      expect(ok2).toBe(true)
+      expect(callOrder2).toEqual([
+        `GET /api/hub/v1/conversations/${convId}/relay-jobs`,
+        `POST /api/hub/v1/conversations/${convId}/relay-jobs/job-q-1/cancel`,
+        `PATCH /api/hub/v1/conversations/${convId}/messages/msg-queued-1`
+      ])
+    } finally {
+      fetchSpy2.mockRestore()
+    }
+  })
 })

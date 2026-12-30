@@ -238,8 +238,9 @@ export function startAdapterBridge(): () => void {
         }
         if (event.type === "roster_changed") {
           if (store.accounts[event.accountId]) {
-            // Risk ③: When a Grok Agent is deleted, revoke any main-session direct DM grant
-            // bound to that agent on both Hub and Desktop so stale grants cannot survive.
+            // Risk ③ & RHEA-940 P1-E: When a Grok Agent is deleted, revoke any main-session direct DM
+            // grant bound to that agent using local-first revocation + persisted pending Hub retry
+            // (never swallow failures silently).
             if (event.kind.includes("DELETED") && event.agentId) {
               const hub = useHubConnectionStore.getState()
               const scopeKey = hub.getActiveScopeKey()
@@ -251,10 +252,23 @@ export function startAdapterBridge(): () => void {
               )
               for (const bot of affectedBots) {
                 const routeKey = getCachedRouteKeyForLocalBot(scopeKey, bot.id)
-                if (routeKey) {
+                if (routeKey && hub.setMainSessionDirectDmAuth) {
                   void hub
-                    .setMainSessionDirectDmAuth?.(routeKey, false)
-                    .catch(() => undefined)
+                    .setMainSessionDirectDmAuth(routeKey, false)
+                    .then((res) => {
+                      if (!res.ok) {
+                        console.warn("[adapterBridge] main-session revoke after Grok agent deletion reported error", {
+                          routeKey,
+                          error: res.error
+                        })
+                      }
+                    })
+                    .catch((err) => {
+                      console.warn("[adapterBridge] main-session revoke after Grok agent deletion threw", {
+                        routeKey,
+                        error: err instanceof Error ? err.message : String(err)
+                      })
+                    })
                 }
               }
             }

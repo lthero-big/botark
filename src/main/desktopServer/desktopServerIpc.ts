@@ -23,6 +23,7 @@ import {
   getGrokMainSessionCoordinator,
   GrokMainSessionCoordinator
 } from '../grok/grokMainSessionCoordinator'
+import { clientForGrokAccount } from '../grok/grokRpc'
 import { stopMobileSyncServer } from '../mobileSync/mobileSyncIpc'
 import { authFailure, validDesktopInvite } from './desktopAuth'
 import { DesktopHubProxyService } from './hubProxyService'
@@ -636,6 +637,33 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
         errorMessage: 'Grok agentId is empty; bind a concrete Grok Agent before enabling.'
       }
     }
+    // P2-9 (`RHEA-940`): Main process MUST validate `agentId` against the authoritative Grok
+    // agent list for `localAccountId` (never blindly trust renderer-supplied `selectedAgentId`).
+    const coordinator = getGrokMainSessionCoordinator()
+    if (!coordinator.hasAuthoritativeAgentSnapshot(localAccountId)) {
+      try {
+        const client = await clientForGrokAccount(localAccountId)
+        const raw = (await client.listAgents({ includeTeamAgents: true })) as Record<string, unknown> | null
+        const agents = Array.isArray(raw?.['agents']) ? (raw!['agents'] as Array<Record<string, unknown>>) : []
+        const ids = agents
+          .map((a) => String(a['id'] ?? a['agent_id'] ?? a['agentId'] ?? '').trim())
+          .filter(Boolean)
+        coordinator.recordAuthoritativeAgents(localAccountId, ids)
+      } catch {
+        return {
+          ok: false,
+          errorCode: 'MAIN_SESSION_AGENT_MISMATCH',
+          errorMessage: 'Unable to verify Grok agentId against main-process authoritative agent list.'
+        }
+      }
+    }
+    if (!coordinator.hasAuthoritativeAgent(localAccountId, agentId)) {
+      return {
+        ok: false,
+        errorCode: 'MAIN_SESSION_AGENT_MISMATCH',
+        errorMessage: 'Selected Grok agentId does not exist in main-process authoritative agent list.'
+      }
+    }
     if (!mainBinding || mainBinding.localAccountId !== localAccountId || mainBinding.selectedAgentId !== agentId) {
       relayStore.setBindings([
         { routeKey: input.routeKey, localAccountId, selectedAgentId: agentId }
@@ -675,7 +703,11 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     const res = getRelayMainSessionGrantStore().revokeGrant(
       input.hubId,
       input.accountId,
-      input.routeKey
+      input.routeKey,
+      {
+        ...(input.markPendingHubRevoke ? { markPendingHubRevoke: true } : {}),
+        ...(input.clearPendingHubRevoke ? { clearPendingHubRevoke: true } : {})
+      }
     )
     // P1-10: Abort ONLY the revoked bot's in-flight jobs without stopping unrelated bots.
     nodeManager.revokeMainSessionBotRoute(input.routeKey, 'main_session_revoked')
@@ -689,14 +721,28 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     }
     const input = rawInput as DesktopReconcileMainSessionGrantsInput
     const relayStore = getRelaySessionStore()
+    const coordinator = getGrokMainSessionCoordinator()
     const bindingMap = new Map(relayStore.listBindings().map((b) => [b.routeKey, b]))
     if (Array.isArray(input.localBindings)) {
       for (const b of input.localBindings) {
-        if (!b.routeKey?.trim() || !b.localAccountId?.trim()) continue
-        bindingMap.set(b.routeKey.trim(), {
-          routeKey: b.routeKey.trim(),
-          localAccountId: b.localAccountId.trim(),
-          ...(b.selectedAgentId?.trim() ? { selectedAgentId: b.selectedAgentId.trim() } : {})
+        const cleanRoute = b.routeKey?.trim()
+        const cleanLocalAccount = b.localAccountId?.trim()
+        if (!cleanRoute || !cleanLocalAccount) continue
+        let cleanAgentId = b.selectedAgentId?.trim() || ''
+        // P2-9 (`RHEA-940`): Validate against main-process authoritative agent list when populated;
+        // if the agent is no longer in the authoritative roster, clear `selectedAgentId` so
+        // reconciliation revokes the stale grant locally and queues Hub revocation.
+        if (
+          cleanAgentId &&
+          coordinator.hasAuthoritativeAgentSnapshot(cleanLocalAccount) &&
+          !coordinator.hasAuthoritativeAgent(cleanLocalAccount, cleanAgentId)
+        ) {
+          cleanAgentId = ''
+        }
+        bindingMap.set(cleanRoute, {
+          routeKey: cleanRoute,
+          localAccountId: cleanLocalAccount,
+          ...(cleanAgentId ? { selectedAgentId: cleanAgentId } : {})
         })
       }
     }
@@ -704,7 +750,8 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       hubId: input.hubId,
       accountId: input.accountId,
       hubBots: input.hubBots,
-      localBindingsByRouteKey: bindingMap
+      localBindingsByRouteKey: bindingMap,
+      ...(input.clearedHubRevokeRouteKeys ? { clearedHubRevokeRouteKeys: input.clearedHubRevokeRouteKeys } : {})
     })
     for (const revokedKey of res.revokedRouteKeys) {
       nodeManager.revokeMainSessionBotRoute(revokedKey, 'main_session_revoked')

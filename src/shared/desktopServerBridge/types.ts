@@ -344,6 +344,10 @@ export interface DesktopRevokeMainSessionGrantInput {
   readonly hubId: string
   readonly accountId: string
   readonly routeKey: string
+  /** Persist a pending Hub revoke marker so reconnect/reconcile retries if Hub PATCH fails (`RHEA-940 P1-E`). */
+  readonly markPendingHubRevoke?: boolean
+  /** Clear a previously persisted pending Hub revoke marker after Hub confirms `PATCH false`. */
+  readonly clearPendingHubRevoke?: boolean
 }
 
 export interface DesktopReconcileMainSessionGrantsInput {
@@ -351,6 +355,8 @@ export interface DesktopReconcileMainSessionGrantsInput {
   readonly accountId: string
   readonly hubBots: readonly import('../hub/types').HubBotDirectoryItem[]
   readonly localBindings?: readonly LocalExecutionBinding[]
+  /** Optional routeKeys whose Hub revocation just succeeded during reconciliation (`RHEA-940 P2-3`). */
+  readonly clearedHubRevokeRouteKeys?: readonly string[]
 }
 
 export interface DesktopMainSessionGrantMutationResult {

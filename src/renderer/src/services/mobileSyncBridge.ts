@@ -1,6 +1,4 @@
 import { belongsToSelectedSession } from './sessionEvents'
-import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
-import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import {
   clearFailedMediaForAccount,
   createMobileSnapshotBuilder,
@@ -761,22 +759,28 @@ export function startMobileSyncBridge(options: MobileSyncBridgeOptions = {}): ()
       else if (bot.platformId === 'gemini') void store.startNewGeminiSession(bot.id)
       else if (bot.platformId === 'gemini-web') store.startNewGeminiWebSession(bot.id)
       else if (bot.platformId === 'grok' && bot.activeAccountId && bot.selectedAgentId) {
-        // RHEA-919 Gap 3: Never ignore `ok: false`, and never invoke StartFresh when main-session
-        // cross-device direct DM is authorized for this Grok bot.
-        const hubScope = useHubConnectionStore.getState().getActiveScopedData()
-        if (isLocalBotMainSessionAuthorized(bot.id, hubScope)) return
-        void getBridge()
-          ?.grok?.rpc({
-            accountId: bot.activeAccountId,
-            op: 'call',
-            method: 'StartFreshGrokBotConversation',
-            params: { agent_id: bot.selectedAgentId }
+        // RHEA-919 Gap 3 & RHEA-940 P2-9: Route through the unified `startNewGrokSession` guard
+        // and explicitly report block/failure back to paired mobile devices instead of silent return.
+        void store.startNewGrokSession(bot.id).catch((err) => {
+          const message =
+            err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : '无法为该 Grok Bot 新建对话'
+          mobileSync.pushEvent({
+            type: 'message',
+            botId: bot.id,
+            message: {
+              id: `grok_new_session_err_${Date.now()}`,
+              botId: bot.id,
+              accountId: bot.activeAccountId,
+              role: 'bot',
+              text: message,
+              delivery: 'failed',
+              error: message,
+              createdAt: Date.now()
+            }
           })
-          .then((res) => {
-            if (!res?.ok) return
-            store.setSelectedAgent(bot.id, bot.selectedAgentId!)
-          })
-          .catch(() => undefined)
+        })
       }
     } else if (cmd.kind === 'decideApproval') {
       const adapter = adapterRegistry.get(cmd.platformId)

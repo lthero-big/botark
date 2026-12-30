@@ -244,6 +244,72 @@ describe('RelayMainSessionGrantStore (Risk ①, Risk ③, storage failure semant
         agentId: 'agent-a'
       })
     ).toBe(false)
+
+    // 3. P2-2: Calling revokeGrant AGAIN while in `inMemoryDenied` MUST re-attempt disk write!
+    // While disk still fails, it MUST return REVOKE_PERSIST_FAILED and stay denied.
+    const secondFailedRevoke = store.revokeGrant(HUB_ID, ACCOUNT_ID, ROUTE_A)
+    expect(secondFailedRevoke.ok).toBe(false)
+    expect(secondFailedRevoke.errorCode).toBe('REVOKE_PERSIST_FAILED')
+
+    // Once disk recovers, repeated revokeGrant writes to disk cleanly and clears inMemoryDenied!
+    failWrites = false
+    const dir2 = makeDir()
+    let diskPayloadWritten: unknown
+    const storeReal = new RelayMainSessionGrantStore({
+      userDataDir: dir2,
+      writeFileImpl: (p, payload) => {
+        diskPayloadWritten = payload
+        if (failWrites) throw new Error('EACCES')
+        const { writeFileSync } = require('node:fs')
+        writeFileSync(p, JSON.stringify(payload), 'utf8')
+      }
+    })
+    storeReal.beginGrant({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      routeKey: ROUTE_A,
+      localAccountId: 'loc-1',
+      agentId: 'agent-a',
+      authorizedByDeviceId: 'dev-mac-1'
+    })
+    storeReal.confirmGrant({ hubId: HUB_ID, accountId: ACCOUNT_ID, routeKey: ROUTE_A, authVersion: 1 })
+    failWrites = true
+    expect(storeReal.revokeGrant(HUB_ID, ACCOUNT_ID, ROUTE_A, { markPendingHubRevoke: true }).ok).toBe(false)
+    failWrites = false
+    expect(storeReal.revokeGrant(HUB_ID, ACCOUNT_ID, ROUTE_A, { markPendingHubRevoke: true }).ok).toBe(true)
+    expect(diskPayloadWritten).toBeDefined()
+
+    // Reload from disk -> grant MUST NOT resurrect, and pendingHubRevoke IS persisted (P1-E / P2-2 / P2-3)!
+    const reloadedAfterRevoke = new RelayMainSessionGrantStore({ userDataDir: dir2 })
+    expect(reloadedAfterRevoke.getGrant(HUB_ID, ACCOUNT_ID, ROUTE_A)).toBeUndefined()
+    expect(reloadedAfterRevoke.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(1)
+
+    // Reconcile while Hub still says authorized=true -> emits ROUTE_A in needsHubRevokeRouteKeys!
+    const recStillOn = reloadedAfterRevoke.reconcileWithHubSnapshot({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      hubBots: [
+        makeHubGrokBot(ROUTE_A, { mainSessionDirectDmAuthorized: true, mainSessionAuthVersion: 1 })
+      ],
+      localBindingsByRouteKey: new Map([
+        [ROUTE_A, { routeKey: ROUTE_A, localAccountId: 'loc-1', selectedAgentId: 'agent-a' }]
+      ])
+    })
+    expect(recStillOn.needsHubRevokeRouteKeys).toEqual([ROUTE_A])
+
+    // Reconcile once Hub confirms false -> clears persisted pendingHubRevoke!
+    const recCleared = reloadedAfterRevoke.reconcileWithHubSnapshot({
+      hubId: HUB_ID,
+      accountId: ACCOUNT_ID,
+      hubBots: [
+        makeHubGrokBot(ROUTE_A, { mainSessionDirectDmAuthorized: false, mainSessionAuthVersion: 2 })
+      ],
+      localBindingsByRouteKey: new Map([
+        [ROUTE_A, { routeKey: ROUTE_A, localAccountId: 'loc-1', selectedAgentId: 'agent-a' }]
+      ])
+    })
+    expect(recCleared.needsHubRevokeRouteKeys).toEqual([])
+    expect(reloadedAfterRevoke.listPendingHubRevokesForScope(HUB_ID, ACCOUNT_ID)).toHaveLength(0)
   })
 })
 
@@ -401,5 +467,221 @@ describe('P1-10: Per-bot Main-session revocation aborts ONLY Bot A without disru
     expect(completedLeaseIds).toEqual(['njl_bbbb'])
     expect(manager.getStatus().mainSessionDirectDmBotKeys).toEqual([ROUTE_B])
     await manager.stop()
+  })
+
+  it('P1-C: LocalRelayWorker retries transient /complete failure before confirming onDeliverySettled(true), and calls onDeliverySettled(false) on terminal rejection or secret block', async () => {
+    const { DesktopHubTransportError } = await import('./hubTransport')
+
+    // Case 1: Transient 503 on 1st /complete, 200 on 2nd /complete -> onDeliverySettled(true)
+    let completeAttempts = 0
+    let claimed = false
+    const settledResults1: boolean[] = []
+    const worker1 = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async () => ({
+            outcome: 'completed',
+            replyText: 'Safe reply',
+            sessionKind: 'main',
+            onDeliverySettled: (confirmed) => settledResults1.push(confirmed)
+          })
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimed) return new Promise(() => {})
+          claimed = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                leaseId: 'njl_1111',
+                dedupKey: '1'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        if (action === 'complete') {
+          completeAttempts += 1
+          if (completeAttempts === 1) {
+            throw new DesktopHubTransportError('http_error', '503 Service Unavailable', 503)
+          }
+        }
+        return { ok: true }
+      }
+    )
+    worker1.start(
+      {
+        endpointUrl: 'http://127.0.0.1:18851',
+        kind: 'standalone_hub',
+        allowIsolatedLoopback: true,
+        accessToken: 'tok',
+        nodeId: 'node-mac-1',
+        displayName: 'Mac',
+        platform: 'mac',
+        status: 'online',
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [ROUTE_A]
+      },
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1'
+    )
+    await vi.waitFor(() => expect(settledResults1).toEqual([true]), { timeout: 5_000 })
+    expect(completeAttempts).toBe(2)
+    worker1.stop()
+
+    // Case 2: Reply triggers secret filter (RELAY_SECRET_BLOCKED) -> Hub does NOT receive reply -> onDeliverySettled(false)!
+    let claimed2 = false
+    const settledResults2: boolean[] = []
+    const worker2 = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async () => ({
+            outcome: 'completed',
+            replyText: 'leaked persist:secret_token',
+            sessionKind: 'main',
+            onDeliverySettled: (confirmed) => settledResults2.push(confirmed)
+          })
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimed2) return new Promise(() => {})
+          claimed2 = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                leaseId: 'njl_2222',
+                dedupKey: '2'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        return { ok: true }
+      }
+    )
+    worker2.start(
+      {
+        endpointUrl: 'http://127.0.0.1:18851',
+        kind: 'standalone_hub',
+        allowIsolatedLoopback: true,
+        accessToken: 'tok',
+        nodeId: 'node-mac-1',
+        displayName: 'Mac',
+        platform: 'mac',
+        status: 'online',
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [ROUTE_A]
+      },
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1'
+    )
+    await vi.waitFor(() => expect(settledResults2).toEqual([false]), { timeout: 5_000 })
+    worker2.stop()
+
+    // Case 3: Hub rejects /complete with 403 -> no retries, calls onDeliverySettled(false)!
+    let claimed3 = false
+    let complete3Calls = 0
+    const settledResults3: boolean[] = []
+    const worker3 = new LocalRelayWorker(
+      new Map<string, IsolatedExecutor>([
+        [
+          'grok',
+          async () => ({
+            outcome: 'completed',
+            replyText: 'Reply rejected by Hub',
+            sessionKind: 'main',
+            onDeliverySettled: (confirmed) => settledResults3.push(confirmed)
+          })
+        ]
+      ]),
+      async (_params, action) => {
+        if (action === 'claim') {
+          if (claimed3) return new Promise(() => {})
+          claimed3 = true
+          return {
+            ok: true,
+            leases: [
+              {
+                jobKind: 'group_chat_relay',
+                jobPurpose: 'direct_dm',
+                sessionKind: 'main',
+                nodeId: 'node-mac-1',
+                deviceId: 'dev-mac-1',
+                targetRouteKey: ROUTE_A,
+                leaseId: 'njl_3333',
+                dedupKey: '3'.repeat(64),
+                includesFullHistory: false,
+                isolatedSessionMode: 'authorized_main_session',
+                targetRoute: { hubId: HUB_ID, accountId: ACCOUNT_ID, providerId: 'grok', botId: 'bot-a' },
+                leaseExpiresAtMs: Date.now() + 60_000,
+                timeoutMs: 30_000,
+                turnIndex: 1,
+                providerSessionId: null
+              }
+            ]
+          }
+        }
+        if (action === 'complete') {
+          complete3Calls += 1
+          throw new DesktopHubTransportError('http_error', '403 Forbidden', 403)
+        }
+        return { ok: true }
+      }
+    )
+    worker3.start(
+      {
+        endpointUrl: 'http://127.0.0.1:18851',
+        kind: 'standalone_hub',
+        allowIsolatedLoopback: true,
+        accessToken: 'tok',
+        nodeId: 'node-mac-1',
+        displayName: 'Mac',
+        platform: 'mac',
+        status: 'online',
+        exposedBotKeys: [],
+        directDmBotKeys: [],
+        mainSessionDirectDmBotKeys: [ROUTE_A]
+      },
+      HUB_ID,
+      ACCOUNT_ID,
+      'dev-mac-1'
+    )
+    await vi.waitFor(() => expect(settledResults3).toEqual([false]), { timeout: 5_000 })
+    expect(complete3Calls).toBe(1)
+    worker3.stop()
   })
 })

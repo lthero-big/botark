@@ -17,6 +17,7 @@ import { Menu, MenuContent, MenuItem, MenuLabel, MenuSeparator, MenuTrigger } fr
 import { STATUS_LABEL } from '@/components/ui/Status'
 import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import { resolveBotIdentity } from '@/lib/botIdentity'
+import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
 import { isElectron } from '@/lib/bridge'
 import { cn } from '@/lib/cn'
 import { buildBotTranscript, platformDisplayName } from '@/lib/conversationExport'
@@ -110,7 +111,10 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
   const allAccounts = useBotStore((s) => s.accounts)
   const botAccounts = useBotStore(useShallow((s) => getBotAccounts(bot, s.accounts)))
   const identityEntries = useAccountIdentityStore((s) => s.entries)
-  const hubNodes = useHubConnectionStore((s) => s.getActiveScopedData()?.nodes)
+  const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const hubNodes = hubScope?.nodes
+  const isMainSessionGrokAuthorized =
+    bot.platformId === 'grok' && isLocalBotMainSessionAuthorized(bot.id, hubScope)
   const contextInspectorOpen = useUnifiedSurfaceStore((s) => s.contextInspectorOpen)
   const toggleContextInspector = useUnifiedSurfaceStore((s) => s.toggleContextInspector)
   const globalReadingPrefs = useReadingPrefsStore((s) => s.global)
@@ -415,7 +419,7 @@ export const ChatHeader = memo(function ChatHeader({ bot, showTranscriptSearch }
         >
           {watched ? <BellRing /> : <Bell />}
         </IconButton>
-        {inspector.supportsQuickNewConversation && (
+        {inspector.supportsQuickNewConversation && !isMainSessionGrokAuthorized && (
           <IconButton
             label={t('New conversation')}
             disabled={

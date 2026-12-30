@@ -45,6 +45,8 @@ import {
 import { historyRefreshCoordinator, historyScopeKey, type HistoryRefreshReason } from './historyRefresh'
 import { cancelPlatformTurn } from './platformCancel'
 import { markStalledReply, replyWatchdog } from './replyWatchdog'
+import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
+import { useHubConnectionStore } from './hubConnectionStore'
 import { useOutboxStore } from './outboxStore'
 
 export interface SendOutboxMessageInput {
@@ -2478,6 +2480,12 @@ export const useBotStore = create<BotHubState>()(
     startNewGrokSession: async (botId) => {
       const bot = get().bots.find((b) => b.id === botId)
       if (bot?.platformId !== 'grok' || !bot.selectedAgentId) return
+      // RHEA-940 P1-F: Unified guard preventing `StartFreshGrokBotConversation` from any caller
+      // (ChatHeader, SecurityVaultCard, mobileSyncBridge) while main-session direct DM is authorized.
+      const hubScope = useHubConnectionStore.getState().getActiveScopedData()
+      if (isLocalBotMainSessionAuthorized(bot.id, hubScope)) {
+        throw new Error('该 Grok Bot 已开启主会话跨端直聊，已禁止重置主会话。如需重置请先关闭主会话跨端直聊。')
+      }
       const grok = electronBridge()?.grok
       if (!grok?.rpc) throw new Error(t('Grok connection unavailable'))
       const selection = markSessionSelection(botId)

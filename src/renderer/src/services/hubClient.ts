@@ -2156,6 +2156,34 @@ interface RelayCancellation {
   readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
 }
 
+export interface HubConversationRelayJobRecord {
+  readonly jobId: string
+  readonly conversationId?: string
+  readonly sourceMessageId?: string
+  readonly targetRouteKey?: string
+  readonly state: string
+  readonly expiresAtMs?: number
+  readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
+}
+
+export async function fetchHubConversationRelayJobs(
+  auth: HubAuthParams,
+  conversationId: string
+): Promise<readonly HubConversationRelayJobRecord[]> {
+  const response = await requestAuthedJson<{ ok?: boolean; jobs?: HubConversationRelayJobRecord[] }>(
+    auth,
+    `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay-jobs`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${auth.accessToken}`,
+        'X-Client-Version': WEB_HUB_CLIENT_VERSION
+      }
+    }
+  )
+  return Array.isArray(response?.jobs) ? response.jobs : []
+}
+
 export async function cancelHubRelayJob(
   auth: HubAuthParams,
   conversationId: string,

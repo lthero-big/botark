@@ -2331,7 +2331,12 @@ export function LunaChatPane({
     if (dx > 10 || dy > 10) clearLongPressTimer()
   }
 
-  const legacyLocalMessages = matchedLocalBotId ? (localMessagesMap[matchedLocalBotId] ?? []) : []
+  // RHEA-940 P2-7: Filter out hydrated Grok transcript entries tagged by exact delivered relay
+  // entry ID (`relayedViaHub === true`) so local history refresh never duplicates Hub turns
+  // into the "unsynced local history" folding section (zero timestamp truncation).
+  const legacyLocalMessages = matchedLocalBotId
+    ? (localMessagesMap[matchedLocalBotId] ?? []).filter((m) => m.relayedViaHub !== true)
+    : []
   const activeAlert =
     scoped.offlineNodeAlert?.conversationId === activeConvId ? scoped.offlineNodeAlert : null
   const activeRelayJobs = scoped.directDmRelayJobsByConversationId?.[activeConvId] ?? []

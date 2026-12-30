@@ -122,13 +122,35 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
       localBindings: allCandidateBindings
     })
     confirmedMainSet = new Set(reconcileRes.confirmedRouteKeys)
-    // Risk ③: If local agent binding changed or was deleted, immediately revoke on Hub as well.
+    // Risk ③ & RHEA-940 P2-3: Retry persisted pending Hub revocations (from agent rebind/delete
+    // or offline local-first revoke). Clear ONLY the ones that succeed on Hub; keep failed ones
+    // persisted so the next reconcile retries automatically and surface warning without swallowing.
+    const clearedHubRevokes: string[] = []
     for (const staleRouteKey of reconcileRes.needsHubRevokeRouteKeys) {
       check()
-      await patchLocalBot(auth, staleRouteKey, { mainSessionDirectDmAuthorized: false }).catch(
-        () => undefined
-      )
-      changed = true
+      try {
+        await patchLocalBot(auth, staleRouteKey, { mainSessionDirectDmAuthorized: false })
+        clearedHubRevokes.push(staleRouteKey)
+        changed = true
+      } catch (err) {
+        console.warn('[localNodeAccess] pending Hub main-session revoke failed; will retry on next reconcile', {
+          routeKey: staleRouteKey,
+          message: err instanceof Error ? err.message : String(err)
+        })
+      }
+    }
+    if (clearedHubRevokes.length > 0) {
+      await bridge.reconcileMainSessionGrants({
+        hubId,
+        accountId,
+        hubBots: entries.map((b) =>
+          clearedHubRevokes.includes(b.routeKey)
+            ? { ...b, mainSessionDirectDmAuthorized: false }
+            : b
+        ),
+        localBindings: allCandidateBindings,
+        clearedHubRevokeRouteKeys: clearedHubRevokes
+      })
     }
     if (reconcileRes.revokedRouteKeys.length > 0) {
       changed = true

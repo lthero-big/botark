@@ -360,7 +360,7 @@ export function BotDetailDrawer({
               <Button
                 size="sm"
                 variant="secondary"
-                disabled={busy || !connected}
+                disabled={busy || (!connected && !isDesktopRuntime)}
                 data-testid="main-session-auth-revoke-btn"
                 onClick={() => {
                   void (async () => {
@@ -369,7 +369,11 @@ export function BotDetailDrawer({
                     try {
                       const res = await setMainSessionDirectDmAuth(hubBot.routeKey, false)
                       setConfirmingMainAuth(false)
-                      setStatusNotice(res.ok ? '已关闭主会话跨端直聊' : res.error || '撤销失败，请重试')
+                      setStatusNotice(
+                        res.ok
+                          ? res.notice || '已关闭主会话跨端直聊'
+                          : res.error || '撤销失败，请重试'
+                      )
                     } finally {
                       setBusy(false)
                     }

@@ -55,6 +55,7 @@ import {
   cancelCollabRun,
   cancelHubConnectorRun,
   cancelHubRelayJob,
+  fetchHubConversationRelayJobs,
   completeHubPairing,
   connectHubWebSocket,
   continueHubConversationRelay,
@@ -1557,7 +1558,7 @@ export interface HubConnectionStoreState {
     routeKey: string,
     enabled: boolean,
     localBinding?: { readonly localAccountId?: string; readonly selectedAgentId?: string }
-  ) => Promise<{ ok: boolean; error?: string }>
+  ) => Promise<{ ok: boolean; error?: string; pendingHubSync?: boolean; notice?: string }>
   readonly openDirectDm: (input: {
     readonly targetRoute: BotRouteTuple
     readonly targetRouteKey?: string
@@ -6386,17 +6387,20 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           b.locality === 'desktop_local_node' &&
           b.route.accountId === accountId
       )
-      if (!targetBot) {
+      if (enabled && !targetBot) {
+        return { ok: false, error: '未找到对应的本机 Bot' }
+      }
+      if (!enabled && !targetBot && !bridge?.revokeMainSessionGrant) {
         return { ok: false, error: '未找到对应的本机 Bot' }
       }
       if (enabled) {
         if (!bridge?.beginMainSessionGrant || !bridge?.confirmMainSessionGrant) {
           return { ok: false, error: '网页端不能开启主会话跨端直聊，请到绑定该 Bot 的 Mac 桌面端开启' }
         }
-        if (targetBot.providerId !== 'grok') {
+        if (targetBot!.providerId !== 'grok') {
           return { ok: false, error: '仅 Grok Bot 支持主会话跨端直聊授权' }
         }
-        if (targetBot.visibilityScope !== 'owner_only') {
+        if (targetBot!.visibilityScope !== 'owner_only') {
           return { ok: false, error: '仅「仅本人」可见的 Bot 可开启主会话跨端直聊' }
         }
         const beginRes = await bridge.beginMainSessionGrant({
@@ -6405,7 +6409,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           routeKey,
           ...(localBinding?.localAccountId ? { localAccountId: localBinding.localAccountId } : {}),
           ...(localBinding?.selectedAgentId ? { selectedAgentId: localBinding.selectedAgentId } : {}),
-          expectedBaseVersion: targetBot.mainSessionAuthVersion ?? 0
+          expectedBaseVersion: targetBot!.mainSessionAuthVersion ?? 0
         })
         if (!beginRes.ok) {
           return {
@@ -6420,7 +6424,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           const confirmedVersion =
             typeof patchRes.bot?.mainSessionAuthVersion === 'number'
               ? patchRes.bot.mainSessionAuthVersion
-              : (targetBot.mainSessionAuthVersion ?? 0) + 1
+              : (targetBot!.mainSessionAuthVersion ?? 0) + 1
           const confirmRes = await bridge.confirmMainSessionGrant({
             hubId,
             accountId,
@@ -6455,17 +6459,46 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           }
         }
       } else {
-        // Revoke is allowed from Desktop AND Web.
+        // P1-E (`RHEA-940`): Local-first revocation on Desktop!
+        // Revoke local grant + abort this bot's in-flight jobs + persist pending Hub revoke FIRST
+        // (works even when Hub is offline/unreachable), then notify Hub and clear the pending marker
+        // on success. If Hub fails, surface explicit "本机已停止，服务器待同步" and keep retrying on reconcile.
         let localPersistErr: string | undefined
+        if (bridge?.revokeMainSessionGrant) {
+          const localRevokeRes = await bridge.revokeMainSessionGrant({
+            hubId,
+            accountId,
+            routeKey,
+            markPendingHubRevoke: true
+          })
+          if (!localRevokeRes.ok) {
+            localPersistErr =
+              localRevokeRes.errorMessage || '本地撤权写盘失败（已在内存中拒绝后续执行，请检查磁盘权限）'
+          }
+          // Immediately reflect local stop in UI even before Hub responds.
+          if (get().getActiveScopeKey() === key) {
+            updateScopeData(hubId, accountId, (prev) => ({
+              ...prev,
+              bots: prev.bots.map((b) =>
+                b.routeKey === routeKey ? { ...b, mainSessionDirectDmAuthorized: false } : b
+              )
+            }))
+          }
+        }
         try {
           const patchRes = await runAuthed((auth) =>
             patchLocalBot(auth, routeKey, { mainSessionDirectDmAuthorized: false })
           )
           if (bridge?.revokeMainSessionGrant) {
-            const revokeRes = await bridge.revokeMainSessionGrant({ hubId, accountId, routeKey })
-            if (!revokeRes.ok) {
+            const clearRes = await bridge.revokeMainSessionGrant({
+              hubId,
+              accountId,
+              routeKey,
+              clearPendingHubRevoke: true
+            })
+            if (!clearRes.ok && !localPersistErr) {
               localPersistErr =
-                revokeRes.errorMessage || '本地撤权写盘失败（已在内存中拒绝后续执行，请检查磁盘权限）'
+                clearRes.errorMessage || '本地撤权写盘失败（已在内存中拒绝后续执行，请检查磁盘权限）'
             }
           }
           if (patchRes.bot && get().getActiveScopeKey() === key) {
@@ -6482,6 +6515,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           }
           return { ok: true }
         } catch (err) {
+          if (bridge?.revokeMainSessionGrant) {
+            const pendingNotice = localPersistErr
+              ? `本机已在内存中停止，但本地落盘及服务器撤权均失败（将在重连后自动重试服务器撤权）：${localPersistErr}`
+              : '本机已停止主会话跨端直聊，服务器撤权待同步（重连或对账时将自动重试）'
+            pushNotice('warning', pendingNotice)
+            if (localPersistErr) {
+              return { ok: false, error: pendingNotice, pendingHubSync: true }
+            }
+            return { ok: true, pendingHubSync: true, notice: pendingNotice }
+          }
           return {
             ok: false,
             error: err instanceof HubClientError ? err.friendlyMessage : '撤销主会话跨端直聊失败'
@@ -7968,24 +8011,71 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       const accountId = get().activeAccountId
       if (!profile?.hubId || !accountId) return false
       try {
+        // RHEA-926 P2-4 & RHEA-940 P2-8: Cancel pending `queued_offline` relay jobs holding the
+        // pre-edit text BEFORE applying the edit! If in-memory job cache is empty (e.g. after a
+        // page reload), query Hub's `/relay-jobs` endpoint first so stale jobs are never missed.
+        // If cancelling a queued job fails (non-terminal error), STOP and report an explicit error
+        // instead of applying the edit and falsely claiming success.
+        const currentScope = get().getActiveScopedData()
+        const inMemoryQueued = (
+          currentScope?.directDmRelayJobsByConversationId?.[conversationId] ?? []
+        ).filter((j) => j.state === 'queued_offline' && j.sourceMessageId === messageId)
+
+        let staleQueuedJobIds: string[] = inMemoryQueued.map((j) => j.jobId)
+        if (staleQueuedJobIds.length === 0) {
+          const conv = currentScope?.conversationsById?.[conversationId]
+          const preview = currentScope?.previews?.find((p) => p.conversationId === conversationId)
+          const isDirectDm = (conv?.kind ?? preview?.kind) === 'dm'
+          if (isDirectDm) {
+            try {
+              const serverJobs = await runAuthed((auth) =>
+                fetchHubConversationRelayJobs(auth, conversationId)
+              )
+              staleQueuedJobIds = serverJobs
+                .filter((j) => j.state === 'queued_offline' && j.sourceMessageId === messageId)
+                .map((j) => j.jobId)
+            } catch (err) {
+              // If the endpoint is unavailable on a minimal/legacy stub (404/405), fall through;
+              // otherwise fail closed rather than silently leaving a stale queued job behind.
+              if (!(err instanceof HubClientError && (err.status === 404 || err.status === 405))) {
+                const msg =
+                  err instanceof HubClientError
+                    ? err.friendlyMessage
+                    : '无法检查该消息的离线排队任务，已取消编辑以避免发送旧文'
+                pushNotice('error', msg)
+                return false
+              }
+            }
+          }
+        }
+
+        const cancelledJobIds = new Set<string>()
+        for (const jobId of staleQueuedJobIds) {
+          try {
+            await runAuthed((auth) => cancelHubRelayJob(auth, conversationId, jobId))
+            cancelledJobIds.add(jobId)
+          } catch (err) {
+            // Only ignore 409 RUN_ALREADY_TERMINAL / 404 (job already cancelled/expired);
+            // any real cancellation error MUST abort the edit with an explicit error (`P2-8`).
+            const alreadyTerminal =
+              err instanceof HubClientError &&
+              (err.status === 404 || err.status === 409 || err.code === 'RUN_ALREADY_TERMINAL')
+            if (alreadyTerminal) {
+              cancelledJobIds.add(jobId)
+              continue
+            }
+            const msg =
+              err instanceof HubClientError
+                ? `无法取消原离线排队任务（${err.friendlyMessage}），请重试后再编辑消息`
+                : '无法取消原离线排队任务，已停止编辑以避免重连后发送旧文'
+            pushNotice('error', msg)
+            return false
+          }
+        }
+
         const res = await runAuthed((auth) =>
           editHubMessage(auth, conversationId, messageId, { text: nextText, expectedVersion })
         )
-        // RHEA-926 P2-4: If this message has a pending `queued_offline` relay job holding the
-        // pre-edit text, cancel that stale job so reconnecting never sends the old text.
-        const currentScope = get().getActiveScopedData()
-        const staleQueuedJobs = (
-          currentScope?.directDmRelayJobsByConversationId?.[conversationId] ?? []
-        ).filter((j) => j.state === 'queued_offline' && j.sourceMessageId === messageId)
-        const cancelledJobIds = new Set<string>()
-        for (const job of staleQueuedJobs) {
-          try {
-            await runAuthed((auth) => cancelHubRelayJob(auth, conversationId, job.jobId))
-            cancelledJobIds.add(job.jobId)
-          } catch {
-            /* best effort; job may already have expired or been cancelled */
-          }
-        }
         updateScopeData(profile.hubId, accountId, (prev) => {
           const prevJobMap = prev.directDmRelayJobsByConversationId ?? {}
           const prevConvJobs = prevJobMap[conversationId] ?? []

@@ -18,9 +18,17 @@ export interface MainSessionDirectDmGrant {
   readonly authorizedByDeviceId: string
 }
 
+export interface PendingHubMainSessionRevoke {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly updatedAtMs: number
+}
+
 interface PersistedMainSessionGrantsFile {
   readonly version: 1
   readonly grants: readonly MainSessionDirectDmGrant[]
+  readonly pendingHubRevokes?: readonly PendingHubMainSessionRevoke[]
 }
 
 export interface MainSessionGrantMutationResult {
@@ -69,6 +77,7 @@ export class RelayMainSessionGrantStore {
   private readonly filePath: string | null
   private readonly now: () => number
   private readonly grants = new Map<string, MainSessionDirectDmGrant>()
+  private readonly pendingHubRevokes = new Map<string, PendingHubMainSessionRevoke>()
   private readonly inMemoryDenied = new Set<string>()
   private readonly writeFileImpl: (filePath: string, payload: PersistedMainSessionGrantsFile) => void
 
@@ -282,8 +291,20 @@ export class RelayMainSessionGrantStore {
   /**
    * Revokes a local grant. On disk write failure, KEEPS the in-memory denial so this process
    * will NEVER authorize the route again, and returns `{ ok: false, errorCode: 'REVOKE_PERSIST_FAILED' }`.
+   *
+   * `RHEA-940 P2-2`: If the route is already in `inMemoryDenied` (previous disk write failed),
+   * calling `revokeGrant` again MUST re-attempt `persistToDisk()` and ONLY clear `inMemoryDenied`
+   * after the disk write succeeds so a restart cannot resurrect the old grant.
+   *
+   * `RHEA-940 P1-E`: When `options.markPendingHubRevoke` is true, also persists a pending Hub
+   * revocation entry so reconnect/reconcile automatically retries Hub `PATCH false`.
    */
-  revokeGrant(hubId: string, accountId: string, routeKey: string): MainSessionGrantMutationResult {
+  revokeGrant(
+    hubId: string,
+    accountId: string,
+    routeKey: string,
+    options?: { readonly markPendingHubRevoke?: boolean; readonly clearPendingHubRevoke?: boolean }
+  ): MainSessionGrantMutationResult {
     const cleanHub = normalizeId(hubId)
     const cleanAccount = normalizeId(accountId)
     const cleanRoute = normalizeId(routeKey)
@@ -292,8 +313,24 @@ export class RelayMainSessionGrantStore {
     }
     const key = grantKey(cleanHub, cleanAccount, cleanRoute)
     const existed = this.grants.delete(key)
+    const wasDeniedInMemory = this.inMemoryDenied.has(key)
     this.inMemoryDenied.add(key)
-    if (!existed) {
+
+    let pendingChanged = false
+    if (options?.clearPendingHubRevoke) {
+      if (this.pendingHubRevokes.delete(key)) pendingChanged = true
+    } else if (options?.markPendingHubRevoke) {
+      this.pendingHubRevokes.set(key, {
+        hubId: cleanHub,
+        accountId: cleanAccount,
+        routeKey: cleanRoute,
+        updatedAtMs: this.now()
+      })
+      pendingChanged = true
+    }
+
+    if (!existed && !wasDeniedInMemory && !pendingChanged) {
+      this.inMemoryDenied.delete(key)
       return { ok: true }
     }
     try {
@@ -306,6 +343,42 @@ export class RelayMainSessionGrantStore {
         ok: false,
         errorCode: 'REVOKE_PERSIST_FAILED',
         errorMessage: error instanceof Error ? error.message : 'Failed to persist local grant revocation.'
+      }
+    }
+  }
+
+  listPendingHubRevokesForScope(hubId: string, accountId: string): readonly PendingHubMainSessionRevoke[] {
+    const cleanHub = normalizeId(hubId)
+    const cleanAccount = normalizeId(accountId)
+    const out: PendingHubMainSessionRevoke[] = []
+    for (const item of this.pendingHubRevokes.values()) {
+      if (item.hubId === cleanHub && item.accountId === cleanAccount) {
+        out.push(item)
+      }
+    }
+    return out
+  }
+
+  clearPendingHubRevoke(hubId: string, accountId: string, routeKey: string): MainSessionGrantMutationResult {
+    const cleanHub = normalizeId(hubId)
+    const cleanAccount = normalizeId(accountId)
+    const cleanRoute = normalizeId(routeKey)
+    if (!cleanHub || !cleanAccount || !cleanRoute) {
+      return { ok: false, errorCode: 'INVALID_GRANT_INPUT', errorMessage: 'Missing identifiers.' }
+    }
+    const key = grantKey(cleanHub, cleanAccount, cleanRoute)
+    if (!this.pendingHubRevokes.has(key)) return { ok: true }
+    const prev = this.pendingHubRevokes.get(key)!
+    this.pendingHubRevokes.delete(key)
+    try {
+      this.persistToDisk()
+      return { ok: true }
+    } catch (error) {
+      this.pendingHubRevokes.set(key, prev)
+      return {
+        ok: false,
+        errorCode: 'REVOKE_PERSIST_FAILED',
+        errorMessage: error instanceof Error ? error.message : 'Failed to persist pending revoke cleanup.'
       }
     }
   }
@@ -356,6 +429,7 @@ export class RelayMainSessionGrantStore {
     readonly accountId: string
     readonly hubBots: readonly HubBotDirectoryItem[]
     readonly localBindingsByRouteKey: ReadonlyMap<string, LocalExecutionBinding>
+    readonly clearedHubRevokeRouteKeys?: readonly string[]
   }): MainSessionGrantReconcileResult {
     const hubId = normalizeId(input.hubId)
     const accountId = normalizeId(input.accountId)
@@ -370,6 +444,30 @@ export class RelayMainSessionGrantStore {
     const revokedRouteKeys: string[] = []
     const needsHubRevokeRouteKeys: string[] = []
     let dirty = false
+
+    if (Array.isArray(input.clearedHubRevokeRouteKeys)) {
+      for (const rawKey of input.clearedHubRevokeRouteKeys) {
+        const cleanRoute = normalizeId(rawKey)
+        if (!cleanRoute) continue
+        if (this.pendingHubRevokes.delete(grantKey(hubId, accountId, cleanRoute))) {
+          dirty = true
+        }
+      }
+    }
+
+    // Reconcile persisted pending Hub revokes first (`RHEA-940 P1-E` & `P2-3`):
+    // if Hub still reports authorized=true, emit in `needsHubRevokeRouteKeys`;
+    // once Hub reflects false/disabled/removed, clear the pending marker cleanly.
+    for (const [key, pending] of [...this.pendingHubRevokes.entries()]) {
+      if (pending.hubId !== hubId || pending.accountId !== accountId) continue
+      const hubBot = hubByRoute.get(pending.routeKey)
+      if (!hubBot || !hubBot.enabled || hubBot.mainSessionDirectDmAuthorized !== true) {
+        this.pendingHubRevokes.delete(key)
+        dirty = true
+      } else if (!needsHubRevokeRouteKeys.includes(pending.routeKey)) {
+        needsHubRevokeRouteKeys.push(pending.routeKey)
+      }
+    }
 
     for (const [key, grant] of [...this.grants.entries()]) {
       if (grant.hubId !== hubId || grant.accountId !== accountId) continue
@@ -395,7 +493,15 @@ export class RelayMainSessionGrantStore {
         this.inMemoryDenied.add(key)
         revokedRouteKeys.push(grant.routeKey)
         if (hubBot?.mainSessionDirectDmAuthorized) {
-          needsHubRevokeRouteKeys.push(grant.routeKey)
+          this.pendingHubRevokes.set(key, {
+            hubId,
+            accountId,
+            routeKey: grant.routeKey,
+            updatedAtMs: this.now()
+          })
+          if (!needsHubRevokeRouteKeys.includes(grant.routeKey)) {
+            needsHubRevokeRouteKeys.push(grant.routeKey)
+          }
         }
         dirty = true
         continue
@@ -452,8 +558,20 @@ export class RelayMainSessionGrantStore {
     for (const bot of hubByRoute.values()) {
       if (bot.providerId !== 'grok' || !bot.mainSessionDirectDmAuthorized) continue
       const binding = input.localBindingsByRouteKey.get(bot.routeKey)
-      if (binding && !normalizeId(binding.selectedAgentId) && !needsHubRevokeRouteKeys.includes(bot.routeKey)) {
-        needsHubRevokeRouteKeys.push(bot.routeKey)
+      if (binding && !normalizeId(binding.selectedAgentId)) {
+        const key = grantKey(hubId, accountId, bot.routeKey)
+        if (!this.pendingHubRevokes.has(key)) {
+          this.pendingHubRevokes.set(key, {
+            hubId,
+            accountId,
+            routeKey: bot.routeKey,
+            updatedAtMs: this.now()
+          })
+          dirty = true
+        }
+        if (!needsHubRevokeRouteKeys.includes(bot.routeKey)) {
+          needsHubRevokeRouteKeys.push(bot.routeKey)
+        }
       }
     }
 
@@ -529,6 +647,29 @@ export class RelayMainSessionGrantStore {
           authorizedByDeviceId
         })
       }
+      if (Array.isArray(raw.pendingHubRevokes)) {
+        for (const item of raw.pendingHubRevokes) {
+          if (!item || typeof item !== 'object') continue
+          const rec = item as Partial<PendingHubMainSessionRevoke>
+          const hubId = normalizeId(rec.hubId)
+          const accountId = normalizeId(rec.accountId)
+          const routeKey = normalizeId(rec.routeKey)
+          if (!isOpaqueId(hubId) || !isOpaqueId(accountId) || !isOpaqueId(routeKey)) continue
+          const parts = routeKey.split('::')
+          if (parts.length !== 4 || parts[0] !== hubId || parts[1] !== 'grok' || parts[2] !== accountId) {
+            continue
+          }
+          this.pendingHubRevokes.set(grantKey(hubId, accountId, routeKey), {
+            hubId,
+            accountId,
+            routeKey,
+            updatedAtMs:
+              typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+                ? rec.updatedAtMs
+                : this.now()
+          })
+        }
+      }
     } catch {
       /* corrupt or unreadable store starts empty (fail-closed) */
     }
@@ -536,9 +677,11 @@ export class RelayMainSessionGrantStore {
 
   private persistToDisk(): void {
     if (!this.filePath) return
+    const pendingList = [...this.pendingHubRevokes.values()]
     const payload: PersistedMainSessionGrantsFile = {
       version: 1,
-      grants: [...this.grants.values()]
+      grants: [...this.grants.values()],
+      ...(pendingList.length > 0 ? { pendingHubRevokes: pendingList } : {})
     }
     this.writeFileImpl(this.filePath, payload)
   }

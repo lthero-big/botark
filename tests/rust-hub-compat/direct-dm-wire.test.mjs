@@ -97,11 +97,11 @@ function adapters(store, grantStore, coordinator) {
             return { ok: true, accepted: true, entryId: 'echo_' + messageId }
           },
           getSendStatus: async () => ({ status: 'STATUS_ACCEPTED' }),
-          listTranscriptEntries: async () => ({ entries: [] }),
+          listTranscriptEntries: async () => ({ currentUpdatedSeq: '0', entries: [] }),
         }),
         watchReply: async (_, p) => {
           p.onEntryObserved?.({
-            entryId: 'assist_' + p.afterUpdatedSeq + '_' + grokMainSends.length,
+            entryId: 'assist_0_' + grokMainSends.length,
             role: 'assistant',
             requestId: p.requestId,
           })
@@ -587,7 +587,10 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         text: 'grok main question 2',
       },
     ])
-    // Verify exact per-turn watch suppression keeps official App reply visible while suppressing relay echo
+    // Verify exact per-turn watch suppression (`P1-13` & `RHEA-940 P2-5`):
+    // 1. Late revision of the ALREADY-DELIVERED assistant entryId IS suppressed within TTL;
+    // 2. A brand-new follow-up bubble (different entryId, even with same requestId) is NOT suppressed;
+    // 3. An unrelated official App reply is NOT suppressed.
     expect(
       grokCoordinator.shouldSuppressWatchAssistantEntry('local-synth', 'agent_synth_42', {
         entryId: 'assist_0_1',
@@ -595,6 +598,13 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
         requestId: grokMainSends[0].messageId,
       }),
     ).toBe(true)
+    expect(
+      grokCoordinator.shouldSuppressWatchAssistantEntry('local-synth', 'agent_synth_42', {
+        entryId: 'assist_followup_bubble_new',
+        role: 'assistant',
+        requestId: grokMainSends[0].messageId,
+      }),
+    ).toBe(false)
     expect(
       grokCoordinator.shouldSuppressWatchAssistantEntry('local-synth', 'agent_synth_42', {
         entryId: 'official-app-reply-visible',
