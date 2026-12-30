@@ -31,6 +31,7 @@ import {
 } from '../safeStorageGuard'
 import { partitionForAccount } from '../webContentsViewManager'
 import { clearGrokMainAuth, getGrokMainAuth, listGrokMainAuthAccountIds, setGrokMainAuth, type GrokMainAuth } from './grokAuthStore'
+import { getGrokMainSessionCoordinator } from './grokMainSessionCoordinator'
 import { restartGrokAccountWatch, stopGrokAccountWatch } from './grokWatchManager'
 
 export const SAND_CLIENT_ID = 'KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB'
@@ -694,6 +695,7 @@ export function activeGrokCredentialSignal(accountId: string): AbortSignal {
 }
 
 function invalidateCredentialSignals(accountId: string): void {
+  getGrokMainSessionCoordinator().releaseByAccount(accountId)
   if (accountId === '*') {
     for (const controller of credentialSignals.values()) controller.abort()
     credentialSignals.clear()

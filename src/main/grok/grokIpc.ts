@@ -11,6 +11,7 @@ import { handleDispatchAccountPurged } from '../mcp/dispatchIpc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { cancelAllGrokLogins, cancelGrokLogin, onGrokAuthCaptured, openGrokLoginWindow } from './grokLogin'
 import { getOrCreateGrokMachineId } from './grokMachineId'
+import { getGrokMainSessionCoordinator } from './grokMainSessionCoordinator'
 import { runGrokRpc } from './grokRpc'
 import {
   clearGrokCredentials,
@@ -20,6 +21,21 @@ import {
 } from './grokSandAuth'
 
 const activeRequests = new Map<string, { accountId: string; controller: AbortController }>()
+const trackedLockOwners = new WeakSet<Electron.WebContents>()
+
+function ensureRendererLockCleanup(sender: Electron.WebContents): string {
+  const ownerId = `renderer:${sender.id}`
+  if (!trackedLockOwners.has(sender)) {
+    trackedLockOwners.add(sender)
+    const release = () => {
+      getGrokMainSessionCoordinator().releaseByOwner(ownerId)
+    }
+    sender.once('destroyed', release)
+    sender.on('did-navigate', release)
+    sender.on('render-process-gone', release)
+  }
+  return ownerId
+}
 
 function ownerWindow(event: IpcMainInvokeEvent): BrowserWindow | undefined {
   return BrowserWindow.fromWebContents(event.sender) ?? undefined
@@ -158,6 +174,7 @@ export function registerGrokIpc(): void {
     for (const request of activeRequests.values()) {
       if (accountId === '*' || request.accountId === accountId) request.controller.abort()
     }
+    getGrokMainSessionCoordinator().releaseByAccount(accountId)
     await clearGrokCredentials(accountId, () => {
       cancelLogins()
       if (accountId !== '*') broadcastAuthEvent({ accountId, signedIn: false })
@@ -187,21 +204,27 @@ export function registerGrokIpc(): void {
     if (typeof req.accountId !== 'string' || typeof req.op !== 'string') {
       return { ok: false as const, status: 0, message: 'accountId and op required' }
     }
+    const lockOwnerId = ensureRendererLockCleanup(event.sender)
     const key = typeof req.requestId === 'string' && req.requestId
       ? JSON.stringify([event.sender.id, req.accountId, req.requestId]) : undefined
     if (req.op === 'cancelRequest') {
       if (key) activeRequests.get(key)?.controller.abort()
       return { ok: true, data: null }
     }
-    if (!key || !['sendUserMessage', 'watchUntilReply', 'listTranscriptEntries'].includes(req.op)) return runGrokRpc(req)
+    if (!key || !['sendUserMessage', 'watchUntilReply', 'listTranscriptEntries'].includes(req.op)) {
+      return runGrokRpc(req, undefined, { lockOwnerId })
+    }
     if (activeRequests.has(key)) return { ok: false, status: 409, message: 'Grok request already active' }
     const controller = new AbortController()
-    const abort = () => controller.abort()
+    const abort = () => {
+      controller.abort()
+      getGrokMainSessionCoordinator().releaseByOwner(lockOwnerId)
+    }
     activeRequests.set(key, { accountId: req.accountId, controller })
     event.sender.once('destroyed', abort)
     event.sender.once('did-navigate', abort)
     try {
-      return await runGrokRpc(req, controller.signal)
+      return await runGrokRpc(req, controller.signal, { lockOwnerId })
     } finally {
       controller.abort()
       activeRequests.delete(key)

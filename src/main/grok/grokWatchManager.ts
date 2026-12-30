@@ -20,6 +20,10 @@ import type { GrokMainEvent, MuseMediaPartView, MuseToolCallView } from '@shared
 import type { GrokWatchTarget } from '../../adapters/grokbot/grokRequests'
 import { GrokConnectError, isGrokAuthError, type GrokConnectClient } from './connectClient'
 import {
+  getGrokMainSessionCoordinator,
+  type GrokMainSessionCoordinator
+} from './grokMainSessionCoordinator'
+import {
   asObj, str,
   type GrokPendingApprovalItem,
   type ParsedGrokTranscriptEntry
@@ -153,6 +157,8 @@ class AccountWatchController implements GrokAccountWatchHandle {
   private readonly presignedReads = new Map<string, PresignedCacheEntry>()
   private readonly recentTools = new Map<string, Map<string, MuseToolCallView>>()
   private readonly frameSubscribers = new Set<FrameSubscriber>()
+  private readonly coordinator: GrokMainSessionCoordinator
+  private unsubscribeRestore?: () => void
 
   private stopped = false
   private streaming = false
@@ -167,11 +173,23 @@ class AccountWatchController implements GrokAccountWatchHandle {
     createClient: () => Promise<GrokConnectClient>
     refreshAuth?: (rejectedAccessToken?: string) => Promise<unknown>
     emit: (event: GrokMainEvent) => void
+    coordinator?: GrokMainSessionCoordinator
   }) {
     this.accountId = opts.accountId
     this.createClient = opts.createClient
     this.refreshAuth = opts.refreshAuth
     this.emit = opts.emit
+    this.coordinator = opts.coordinator ?? getGrokMainSessionCoordinator()
+    this.unsubscribeRestore = this.coordinator.onRestoreSuppressedEmission((emission) => {
+      if (this.stopped || emission.accountId !== this.accountId) return
+      this.emitAssistantEntry(
+        emission.agentId,
+        emission.sessionId,
+        emission.parsed,
+        emission.resolvedMedia,
+        emission.toolsArr
+      )
+    })
   }
 
   private emitAssistantEntry(
@@ -360,7 +378,8 @@ class AccountWatchController implements GrokAccountWatchHandle {
       accountId: this.accountId,
       createClient: this.createClient,
       refreshAuth: this.refreshAuth,
-      emit: this.emit
+      emit: this.emit,
+      coordinator: this.coordinator
     })
     next.broadcastApprovals()
     next.triggerReconnect()
@@ -527,6 +546,8 @@ class AccountWatchController implements GrokAccountWatchHandle {
 
   stop(): void {
     this.stopped = true
+    this.unsubscribeRestore?.()
+    this.unsubscribeRestore = undefined
     if (this.streaming) this.notifyStreamState(false)
     this.frameSubscribers.clear()
     if (this.currentAbort) {
@@ -719,6 +740,9 @@ class AccountWatchController implements GrokAccountWatchHandle {
     if (!publish) return
     const key = grokSessionKey(agentId, sessionId)
     if (parsed.role === 'user') {
+      if (!sessionId) {
+        this.coordinator.observeWatchUserEntry(this.accountId, agentId, parsed)
+      }
       this.recentTools.delete(key)
       return
     }
@@ -730,7 +754,22 @@ class AccountWatchController implements GrokAccountWatchHandle {
     }
     if (parsed.role !== 'assistant') return
     if (parsed.text || parsed.widgets?.length || parsed.richWidgets?.length || resolvedMedia?.length) {
-      this.emitAssistantEntry(agentId, sessionId, parsed, resolvedMedia, tools?.size ? [...tools.values()] : undefined)
+      const toolsArr = tools?.size ? [...tools.values()] : undefined
+      // RHEA-919 P1-13: Suppress ONLY exact Hub-relay main-session turn entries by exact
+      // identifier (`echoEntryId` / `requestId` / `entryId`). Official App turns always pass through.
+      const suppressed =
+        !sessionId &&
+        this.coordinator.shouldSuppressWatchAssistantEntry(this.accountId, agentId, parsed, {
+          accountId: this.accountId,
+          agentId,
+          sessionId,
+          parsed,
+          resolvedMedia,
+          toolsArr
+        })
+      if (!suppressed) {
+        this.emitAssistantEntry(agentId, sessionId, parsed, resolvedMedia, toolsArr)
+      }
     }
     if (!parsed.isStreaming) this.recentTools.delete(key)
   }
@@ -810,6 +849,9 @@ class AccountWatchController implements GrokAccountWatchHandle {
       const sessionId = str(turnFailed['sessionId'] ?? turnFailed['session_id']) || undefined
       if (!this.isRouted(agentId, sessionId ?? '')) return
       const turnId = str(turnFailed['turnId'] ?? turnFailed['turn_id']) || undefined
+      if (!sessionId && this.coordinator.shouldSuppressWatchTurnFailed(this.accountId, agentId, turnId)) {
+        return
+      }
       const code = str(turnFailed['code'] ?? 'FAILED')
       const summary = str(turnFailed['summary'] ?? 'Grok Bot 执行该轮对话失败')
       this.emit({
@@ -959,6 +1001,7 @@ export function ensureGrokAccountWatch(opts: {
   createClient: () => Promise<GrokConnectClient>
   refreshAuth?: (rejectedAccessToken?: string) => Promise<unknown>
   emit: (event: GrokMainEvent) => void
+  coordinator?: GrokMainSessionCoordinator
 }): GrokAccountWatchHandle {
   let ctrl = watches.get(opts.accountId)
   if (!ctrl) {
@@ -966,7 +1009,8 @@ export function ensureGrokAccountWatch(opts: {
       accountId: opts.accountId,
       createClient: opts.createClient,
       refreshAuth: opts.refreshAuth,
-      emit: opts.emit
+      emit: opts.emit,
+      coordinator: opts.coordinator
     })
     watches.set(opts.accountId, ctrl)
   }
