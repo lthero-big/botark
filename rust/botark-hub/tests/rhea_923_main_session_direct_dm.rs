@@ -1919,7 +1919,10 @@ async fn test_6_p1_b_legacy_queued_grok_direct_dm_without_session_kind_rejected(
     assert_eq!(st, 200);
     {
         let mut inner = hub.inner.write().unwrap();
-        // Even if node somehow held grok in direct_dm_bot_keys before first heartbeat:
+        // P2-1: Clear `catalog_bot_keys` while keeping `grok_rk` ONLY in `direct_dm_bot_keys`
+        // so `claim` bypasses P0-1's legacy-catalog early return and directly exercises
+        // `verify_group_relay_job_live_acl_locked` (`relay.rs:2689`) on the `session_kind: None` job!
+        inner.event_log.execution_nodes[0].catalog_bot_keys.clear();
         inner.event_log.execution_nodes[0]
             .direct_dm_bot_keys
             .push(grok_rk.clone());
@@ -1945,6 +1948,24 @@ async fn test_6_p1_b_legacy_queued_grok_direct_dm_without_session_kind_rejected(
         claimed["leases"].as_array().unwrap().is_empty(),
         "Legacy desktop MUST NOT claim session_kind:None Grok job: {claimed}"
     );
+    {
+        let inner = hub.inner.read().unwrap();
+        let live_rec = inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .find(|j| j.job_id == "grj_legacy_grok_live")
+            .unwrap();
+        assert_eq!(
+            live_rec.state,
+            GroupRelayJobState::RevokedCancelled,
+            "Live ACL must auto-cancel legacy session_kind:None Grok DirectDm job"
+        );
+        assert_eq!(
+            live_rec.error_code.as_deref(),
+            Some("MAIN_SESSION_NOT_AUTHORIZED")
+        );
+    }
 
     handle.abort();
 }
@@ -2446,6 +2467,128 @@ async fn test_7_p1_c_five_checkpoints_heartbeat_prune_and_persist_failure_rollba
     .await;
     assert_eq!(st, 403, "complete after revoke must fail: {cmp_rev}");
     assert_eq!(cmp_rev["code"], json!("MAIN_SESSION_AUTH_REVOKED"));
+
+    // P2-2a: Checkpoint #2 (claim) direct in-flight revocation (enqueue -> flip auth false -> claim)
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == grok_rk)
+            .unwrap()
+            .main_session_direct_dm_authorized = true;
+    }
+    bring_online().await;
+    let (st, m_cl_rev) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "checkpoint 2 direct revoke" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{m_cl_rev}");
+    let claim_rev_job_id = m_cl_rev["routingReceipts"][0]["relayJobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == grok_rk)
+            .unwrap()
+            .main_session_direct_dm_authorized = false;
+    }
+    let (st, cl_rev_res) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({ "waitMs": 0, "mainSessionDirectDmBotKeys": [grok_rk] }),
+    )
+    .await;
+    assert_eq!(st, 200, "{cl_rev_res}");
+    assert!(cl_rev_res["leases"].as_array().unwrap().is_empty());
+    {
+        let inner = hub.inner.read().unwrap();
+        let j = inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .find(|j| j.job_id == claim_rev_job_id)
+            .unwrap();
+        assert_eq!(j.state, GroupRelayJobState::RevokedCancelled);
+        assert_eq!(j.error_code.as_deref(), Some("MAIN_SESSION_AUTH_REVOKED"));
+    }
+
+    // P2-2b: Checkpoint #4 (complete) direct in-flight revocation independent of prior heartbeat
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == grok_rk)
+            .unwrap()
+            .main_session_direct_dm_authorized = true;
+    }
+    bring_online().await;
+    let (st, m_cmp_rev) = post_json(
+        &client,
+        &format!("{}/conversations/{}/messages", api, conv_id),
+        &web_tok,
+        json!({ "text": "checkpoint 4 direct revoke" }),
+    )
+    .await;
+    assert_eq!(st, 201, "{m_cmp_rev}");
+    let cmp_rev_job_id = m_cmp_rev["routingReceipts"][0]["relayJobId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, cl_rev_direct) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/claim", api, node_id),
+        &mac_tok,
+        json!({ "waitMs": 0, "mainSessionDirectDmBotKeys": [grok_rk] }),
+    )
+    .await;
+    assert_eq!(st, 200, "{cl_rev_direct}");
+    let lease_rev_direct = cl_rev_direct["leases"][0]["leaseId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    {
+        let mut inner = hub.inner.write().unwrap();
+        inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.route_key == grok_rk)
+            .unwrap()
+            .main_session_direct_dm_authorized = false;
+    }
+    let (st, cmp_rev_direct) = post_json(
+        &client,
+        &format!("{}/nodes/{}/collab-jobs/{}/complete", api, node_id, lease_rev_direct),
+        &mac_tok,
+        json!({ "outcome": "completed", "replyText": "should not post direct revoke" }),
+    )
+    .await;
+    assert_eq!(st, 403, "direct complete after revoke must fail: {cmp_rev_direct}");
+    assert_eq!(cmp_rev_direct["code"], json!("MAIN_SESSION_AUTH_REVOKED"));
+    {
+        let inner = hub.inner.read().unwrap();
+        let j = inner
+            .event_log
+            .group_relay_jobs
+            .iter()
+            .find(|j| j.job_id == cmp_rev_job_id)
+            .unwrap();
+        assert_eq!(j.state, GroupRelayJobState::RevokedCancelled);
+        assert_eq!(j.error_code.as_deref(), Some("MAIN_SESSION_AUTH_REVOKED"));
+    }
 
     // Verify zero bot messages were posted from rejected completes
     let (_, snap_after) = get_json(
