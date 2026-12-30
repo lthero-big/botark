@@ -384,7 +384,8 @@ class HubBotsTest {
         online: Boolean = true,
         configVersion: Long = 1L,
         visibilityScope: String? = null,
-        mainSessionDirectDmAuthorized: Boolean? = null
+        mainSessionDirectDmAuthorized: Boolean? = null,
+        mainSessionAuthVersion: Long? = if (mainSessionDirectDmAuthorized == true) 1L else null
     ) = buildJsonObject {
         put("route", Json.encodeToJsonElement(route)); put("displayName", name); put("enabled", enabled)
         put("onlineStatus", if (online) "online" else "offline")
@@ -394,6 +395,7 @@ class HubBotsTest {
         group?.let { put("groupId", it) }
         visibilityScope?.let { put("visibilityScope", it) }
         mainSessionDirectDmAuthorized?.let { put("mainSessionDirectDmAuthorized", it) }
+        mainSessionAuthVersion?.let { put("mainSessionAuthVersion", it) }
         putJsonObject("avatar") { put("kind", "preset"); put("value", "star"); put("color", "red") }
     }
 

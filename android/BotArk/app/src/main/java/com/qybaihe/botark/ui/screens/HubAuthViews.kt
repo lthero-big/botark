@@ -38,6 +38,7 @@ import com.qybaihe.botark.service.HubConfigConflictException
 import com.qybaihe.botark.service.HubDiscoveryResult
 import com.qybaihe.botark.service.HubRejected
 import com.qybaihe.botark.service.InvalidPairing
+import com.qybaihe.botark.service.MISSING_AUTH_VERSION_QUEUE_NOTICE
 import com.qybaihe.botark.service.MainSessionAuthRequired
 import com.qybaihe.botark.service.MustChangePassword
 import com.qybaihe.botark.service.NODE_NOTICE
@@ -125,6 +126,10 @@ internal fun describeHubFailure(error: Exception, client: HubClient? = null): St
         tr("主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_AUTH_REVOKED" ->
         tr("该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。")
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_AUTH_VERSION_MISSING" ->
+        tr(MISSING_AUTH_VERSION_QUEUE_NOTICE)
+    error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_AUTH_VERSION_CHANGED" ->
+        tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_BUSY" ->
         tr("该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试。")
     error is HubRejected && error.errorCode?.trim()?.uppercase() == "MAIN_SESSION_SEND_STATUS_UNKNOWN" ->

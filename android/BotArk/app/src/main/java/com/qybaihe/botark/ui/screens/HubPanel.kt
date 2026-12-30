@@ -129,16 +129,86 @@ internal fun isGroupMentionExcludedForMainSession(
 }
 
 /**
- * Restores an isolated rejected draft into the room composer only when the room is not blocked
- * and the user has not already started typing a new draft (`RHEA-948` R3).
+ * Composer input enablement guard (`RHEA-950` F3):
+ * Keeps text input consistent with the send button by disabling composition on read-only devices
+ * (`syncWrite == false`), blocked hubs, busy transitions, and unauthorized main-session DMs.
  */
+internal fun isRoomComposerInputEnabled(
+    busy: Boolean,
+    isMainSessionBlocked: Boolean,
+    hubBlocked: Boolean,
+    syncWrite: Boolean?
+): Boolean = !busy && !isMainSessionBlocked && !hubBlocked && syncWrite != false
+
+/**
+ * Pure guard deciding whether the UI may auto-restore an isolated rejected draft (`RHEA-954` P1).
+ * Strictly returns `false` while `busy == true` so the main thread never blocks waiting on
+ * `@Synchronized HubClient.sync()` or races with the send coroutine's post-sync draft restore.
+ */
+internal fun shouldAutoRestoreRejectedDraft(
+    currentText: String,
+    isBlocked: Boolean,
+    busy: Boolean
+): Boolean = !busy && !isBlocked && currentText.isBlank()
+
+/**
+ * Restores an isolated rejected draft (or structured batch) into the room composer only when not
+ * busy, not blocked, and the user has not already started typing a new draft (`RHEA-948` R3 / `RHEA-954` P1).
+ */
+internal fun <T> restoreRejectedDraftIfAllowed(
+    currentText: String,
+    isBlocked: Boolean,
+    busy: Boolean = false,
+    consume: () -> T?
+): T? {
+    if (!shouldAutoRestoreRejectedDraft(currentText, isBlocked, busy)) return null
+    return consume()
+}
+
 internal fun restoreRejectedDraftTextIfEmpty(
     currentText: String,
     isBlocked: Boolean,
+    busy: Boolean = false,
     consume: () -> String?
-): String? {
-    if (isBlocked || currentText.isNotBlank()) return null
-    return consume()
+): String? = restoreRejectedDraftIfAllowed(currentText, isBlocked, busy, consume)
+
+/**
+ * Combines the primary sync/rejection notice with the partial-draft notice when additional whole
+ * isolated drafts remain, avoiding clobbering the original rejection reason (`RHEA-954` P2-2).
+ */
+internal fun composePostSyncNoticeWithDraftBatch(
+    primaryNotice: String,
+    restoredBatch: RejectedDraftBatch?
+): String {
+    val partial = tr(PARTIAL_REJECTED_DRAFT_NOTICE)
+    if (restoredBatch?.hasMore != true) return primaryNotice
+    if (primaryNotice.isBlank() || primaryNotice == partial) return partial
+    if (primaryNotice.contains(partial)) return primaryNotice
+    return "$primaryNotice $partial"
+}
+
+/**
+ * Updates the panel notice after an automatic draft batch restore (`RHEA-954` P2-2):
+ * appends the partial-draft notice when more batches remain, and removes/clears it once the
+ * final batch (`hasMore == false`) has been restored.
+ */
+internal fun updateNoticeAfterDraftRestore(
+    currentNotice: String,
+    hasMore: Boolean
+): String {
+    val partial = tr(PARTIAL_REJECTED_DRAFT_NOTICE)
+    if (hasMore) {
+        return when {
+            currentNotice.isBlank() || currentNotice == partial -> partial
+            currentNotice.contains(partial) -> currentNotice
+            else -> "$currentNotice $partial"
+        }
+    }
+    if (currentNotice == partial) return ""
+    return currentNotice
+        .replace(" $partial", "")
+        .replace(partial, "")
+        .trim()
 }
 
 /**
@@ -1107,12 +1177,11 @@ internal fun HubPanel(
                         (dmBot?.isLocalMainSessionBot() == true || (dmRoute != null && dmBot == null && requiresMainSessionForDirectDm(dmRoute.provider)))
                     val isMainSessionBlocked = isMainSessionDmComposerBlocked(dmPreview, dmRoute, dmBot)
                     val isDesktopLocalDm = dmPreview?.string("kind") == "dm" && dmBot?.nodeId != null
-                    LaunchedEffect(current, target, revision, isMainSessionBlocked) {
-                        restoreRejectedDraftTextIfEmpty(draft.text, isMainSessionBlocked) {
-                            current.consumeRejectedDraft(target)
-                        }?.let { restored ->
-                            draft = TextFieldValue(restored, TextRange(restored.length))
-                        }
+                    LaunchedEffect(current, target, revision, isMainSessionBlocked, busy, draft.text.isEmpty()) {
+                        if (!shouldAutoRestoreRejectedDraft(draft.text, isMainSessionBlocked, busy)) return@LaunchedEffect
+                        val restored = current.consumeRejectedDraftBatch(target) ?: return@LaunchedEffect
+                        draft = TextFieldValue(restored.text, TextRange(restored.text.length))
+                        notice = updateNoticeAfterDraftRestore(notice, restored.hasMore)
                     }
                     val roomMessages = remember(state.history[target]) { state.messages(target) }
                     unsyncedDesktopHistoryNotice(isDesktopLocalDm, roomMessages)?.let { historyNotice ->
@@ -1411,9 +1480,9 @@ internal fun HubPanel(
                     OutlinedTextField(draft, {
                         draft = if (it.text.length <= 16000) it
                             else TextFieldValue(it.text.take(16000), TextRange(minOf(it.selection.end, 16000)))
-                    }, enabled = !busy && !isMainSessionBlocked, label = { Text("消息") })
+                    }, enabled = isRoomComposerInputEnabled(busy, isMainSessionBlocked, state.blocked, state.grant.syncWrite), label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
-                    Button(enabled = !busy && !isMainSessionBlocked && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
+                    Button(enabled = isRoomComposerInputEnabled(busy, isMainSessionBlocked, state.blocked, state.grant.syncWrite) && draft.text.isNotBlank() &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft.text
@@ -1453,17 +1522,29 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
+                            val postSyncState = current.state
+                            val postSyncPreview = postSyncState.previews
+                                .firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
+                            val postSyncRoute = (postSyncPreview?.get("primaryBotRoute") as? JsonObject)
+                                ?.let { runCatching { it.botRoute() }.getOrNull() }
+                            val postSyncBot = postSyncRoute?.let { r ->
+                                postSyncState.botList?.bots?.firstOrNull { it.route == r }
+                            }
+                            val postSyncBlocked = isMainSessionDmComposerBlocked(postSyncPreview, postSyncRoute, postSyncBot)
+                            var restoredBatch: RejectedDraftBatch? = null
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
-                                restoreRejectedDraftTextIfEmpty(draft.text, isMainSessionBlocked) {
-                                    current.consumeRejectedDraft(target)
+                                restoreRejectedDraftIfAllowed(draft.text, postSyncBlocked, busy = false) {
+                                    current.consumeRejectedDraftBatch(target)
                                 }?.let { restored ->
-                                    draft = TextFieldValue(restored, TextRange(restored.length))
+                                    restoredBatch = restored
+                                    draft = TextFieldValue(restored.text, TextRange(restored.text.length))
                                 }
                             }
                             runNonFatalHubRefresh { current.refreshRelayJobs(target) }
                             reconcile(target)
-                            if (current.state.blocked) tr("需升级，保留待发")
-                            else current.nodeNotice?.let(::tr) ?: quoteDropHint ?: tr("已同步")
+                            val primaryNotice = if (current.state.blocked) tr("需升级，保留待发")
+                                else current.nodeNotice?.let(::tr) ?: quoteDropHint ?: tr("已同步")
+                            composePostSyncNoticeWithDraftBatch(primaryNotice, restoredBatch)
                         }
                     }) { Text(if (online) "发送" else "加入待发并重试") }
                 }

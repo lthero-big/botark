@@ -555,6 +555,9 @@ object UiText {
         "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "この Bot のメインセッション直接チャット認可バージョンが変更されたため、旧認可中の未送信メッセージをキューから削除しました。",
         "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "メッセージに鍵や機密情報と思われる内容が含まれていたためサーバーに拒否されました（他の会話には影響しません）。",
         "当前离线，已以只读方式打开已有会话。" to "現在オフラインのため、既存の会話を読み取り専用で開きました。",
+        "当前离线，已打开已有会话。" to "現在オフラインのため、既存の会話を開きました。",
+        "该条旧待发消息缺少主会话授权版本，已从队列移出并保留草稿，请在当前授权下手动重发。" to "この古い送信待ちメッセージにはメインセッション認可バージョンがないためキューから外し、下書きを保持しました。現在の認可で手動再送してください。",
+        "已回填部分隔离草稿，超出 16000 字上限的其余整条已保留，清空或发送当前内容后将自动回填。" to "隔離された下書きの一部を復元しました。16,000 文字の上限を超える残りのメッセージは保持されており、現在の内容を送信または消去すると自動で復元されます。",
     )
 
     internal val rules: List<Pair<Regex, String>> = listOf(
@@ -1162,6 +1165,9 @@ object UiText {
         "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "이 Bot의 메인 세션 직접 채팅 권한 버전이 변경되어 이전 권한으로 대기 중이던 미전송 메시지를 정리했습니다.",
         "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "메시지에 키 또는 민감한 자격 증명으로 보이는 내용이 포함되어 서버에서 거부되었습니다(다른 대화에는 영향 없음).",
         "当前离线，已以只读方式打开已有会话。" to "현재 오프라인 상태여서 기존 대화를 읽기 전용으로 열었습니다.",
+        "当前离线，已打开已有会话。" to "현재 오프라인 상태여서 기존 대화를 열었습니다.",
+        "该条旧待发消息缺少主会话授权版本，已从队列移出并保留草稿，请在当前授权下手动重发。" to "이 이전 대기 메시지에 메인 세션 권한 버전이 없어 대기열에서 제거하고 초안을 보관했습니다. 현재 권한으로 직접 다시 보내 주세요.",
+        "已回填部分隔离草稿，超出 16000 字上限的其余整条已保留，清空或发送当前内容后将自动回填。" to "격리된 초안 일부를 복원했습니다. 16,000자 제한을 넘는 나머지 메시지는 그대로 보관되며, 현재 내용을 전송하거나 지우면 자동으로 복원됩니다.",
     )
 
     internal val koreanRules: List<Pair<Regex, String>> = listOf(
@@ -1766,6 +1772,9 @@ object UiText {
         "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。" to "Main-session direct chat authorization version changed; cleared unsent messages queued under the previous grant.",
         "消息内容包含疑似密钥或敏感凭据，已被服务器拒绝发送，不影响其他会话。" to "Message appears to contain a secret or credential and was rejected by the server; other chats are unaffected.",
         "当前离线，已以只读方式打开已有会话。" to "Offline right now; opened the existing chat in read-only view.",
+        "当前离线，已打开已有会话。" to "Offline right now; opened the existing chat.",
+        "该条旧待发消息缺少主会话授权版本，已从队列移出并保留草稿，请在当前授权下手动重发。" to "This legacy queued message is missing a main-session authorization version. It was removed from the queue and kept as a draft—please resend manually under the current grant.",
+        "已回填部分隔离草稿，超出 16000 字上限的其余整条已保留，清空或发送当前内容后将自动回填。" to "Restored part of the isolated drafts. Remaining whole messages over the 16,000-character limit were kept and will fill in once you send or clear the composer.",
     )
 
     internal val englishRules: List<Pair<Regex, String>> = listOf(
