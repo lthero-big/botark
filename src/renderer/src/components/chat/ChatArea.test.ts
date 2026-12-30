@@ -9,6 +9,7 @@ import {
   type ScopedHubData
 } from '@/store/hubConnectionStore'
 import { usePrefsStore } from '@/store/prefsStore'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import { buildLocalRouteMapping } from '@/lib/botRouteMapping'
 import type { BotRouteTuple } from '@shared/hub/types'
 import type { HubConversationPreview, HubDelegationView } from '@/services/hubClient'
@@ -1155,5 +1156,71 @@ describe('ChatArea Hub delegation conversation binding (RHEA-862)', () => {
     })
     expect(findByTestId(container, 'friend-delegation-bar')).toBeUndefined()
     expect(findByTestId(container, 'dm-delegation-traces')).toBeUndefined()
+  })
+
+  it('offers the synced DM for a local Grok chat only as far as the Hub state allows (RHEA-860)', async () => {
+    const bot = makeGrokBot()
+    const account = makeGrokAccount()
+    const mapping = await buildLocalRouteMapping(HUB_ID, ACCOUNT_A, DEVICE_ID, [bot], { [account.id]: account })
+    const routeKey = mapping.localBotIdToRouteKey.get(bot.id)!
+    const route = parseRouteKeyTuple(routeKey)
+    const originalOpen = useHubConnectionStore.getState().openDirectDm
+    const originalWs = useHubConnectionStore.getState().wsStatus
+    const openDirectDm = vi.fn<typeof originalOpen>(async () => ({ ok: false, error: 'offline' }))
+    useUnifiedSurfaceStore.setState({ activeSurface: 'bot' })
+    useBotStore.setState({
+      bots: [bot], selectedBotId: bot.id, accounts: { [account.id]: account }, messages: { [bot.id]: [] },
+      typing: {}, replyingTo: {}, webSessionOpen: false, webSessionByBot: {}, activeDocument: null,
+      settingsOpen: false, canvasOpen: false, liveRunsOpen: false
+    })
+    const entry = () => findByTestId(container, 'continue-in-synced-dm')
+    const button = () => allNodes(entry()!).find((n) => n.nodeName === 'BUTTON')
+    const setBots = (bots: readonly unknown[]) =>
+      act(async () => {
+        useHubConnectionStore.setState((s) => ({
+          scopedData: { [SCOPE_KEY_A]: { ...s.scopedData[SCOPE_KEY_A]!, bots: bots as ScopedHubData['bots'] } }
+        }))
+      })
+    const click = () =>
+      act(async () => {
+        const propsKey = Object.keys(button()!).find((k) => k.startsWith('__reactProps$'))!
+        ;(button() as unknown as Record<string, { onClick: () => void }>)[propsKey]!.onClick()
+      })
+    try {
+      // No Hub: people who only use local chats see nothing.
+      useHubConnectionStore.setState({ profiles: [], activeProfileId: null, activeAccountId: null, scopedData: {} })
+      await renderAndFlushRouteMapping()
+      expect(entry()).toBeUndefined()
+
+      // Paired but disconnected: explained, with nothing to press.
+      useHubConnectionStore.setState({ wsStatus: 'disconnected', openDirectDm })
+      await updateHubStateAndFlush({ activeConversationId: null, previews: [], delegations: [] })
+      // The route key is hashed asynchronously, so wait for it instead of a fixed delay.
+      await vi.waitFor(() => act(async () => expect(entry()).toBeDefined()))
+      expect(entry()?.textContent).toContain('Connect to the Hub')
+      expect(button()).toBeUndefined()
+
+      // Connected, but this bot is not on the Hub.
+      await act(async () => useHubConnectionStore.setState({ wsStatus: 'connected' }))
+      expect(button()?.textContent).toBe('Set up sync')
+
+      // Another account's route is not a target; the exact route is.
+      const synced = { route, routeKey, providerId: 'grok', displayName: 'Grok', enabled: true }
+      await setBots([{ ...synced, route: { ...route, accountId: ACCOUNT_B } }])
+      expect(button()?.textContent).toBe('Set up sync')
+      await setBots([synced])
+      expect(button()?.textContent).toBe('Continue in synced chat')
+
+      await click()
+      expect(openDirectDm).toHaveBeenCalledWith({ targetRoute: route, targetRouteKey: routeKey })
+      expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('bot')
+
+      openDirectDm.mockResolvedValue({ ok: true, conversationId: 'conv-synced', created: false })
+      await click()
+      expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')
+    } finally {
+      useHubConnectionStore.setState({ openDirectDm: originalOpen, wsStatus: originalWs })
+      useUnifiedSurfaceStore.setState({ activeSurface: 'bot' })
+    }
   })
 })

@@ -42,6 +42,7 @@ import {
   resolveChatAreaHubBinding
 } from './chatAreaHubBinding'
 import { Composer } from './Composer'
+import { ContinueInSyncedDm } from './ContinueInSyncedDm'
 import { createComposerDraftStore, type ComposerDraftStore } from './composerDraftStore'
 import { TranscriptSearchBar } from './TranscriptSearchBar'
 import { focusChatMessage, MessageList } from './MessageList'
@@ -670,6 +671,11 @@ export function ChatArea() {
                 preselectedTargetKey={followUpFriendKey}
                 onClearPreselected={() => setFollowUpFriendKey(null)}
               />
+            </div>
+          )}
+          {bot.platformId === 'grok' && (
+            <div className="px-4">
+              <ContinueInSyncedDm key={bot.id} botId={bot.id} mappedBotRouteKey={mappedBotRouteKey} />
             </div>
           )}
           <ChatComposer
