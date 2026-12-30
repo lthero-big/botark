@@ -118,6 +118,11 @@ internal const val NODE_NOTICE = "桌面本地执行节点离线，云端 Bot �
 internal const val OFFLINE_QUEUE_FAIL_CLOSED = "fail_closed"
 internal const val OFFLINE_QUEUE_CANCELLABLE = "queue_cancellable"
 internal const val DEFAULT_OFFLINE_QUEUE_TTL_MS = 900_000L
+internal const val MAX_REJECTED_DRAFT_CHARS = 16000
+internal const val MISSING_AUTH_VERSION_QUEUE_NOTICE =
+    "该条旧待发消息缺少主会话授权版本，已从队列移出并保留草稿，请在当前授权下手动重发。"
+internal const val PARTIAL_REJECTED_DRAFT_NOTICE =
+    "已回填部分隔离草稿，超出 16000 字上限的其余整条已保留，清空或发送当前内容后将自动回填。"
 
 internal data class DirectDmResult(
     val conversationId: String,
@@ -685,15 +690,43 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     }
 
     /**
-     * Returns and clears all isolated rejected message texts for [room] (merged in order, capped at 16000 chars)
-     * so the composer can restore them (`RHEA-947` N6 / `RHEA-948` R3).
+     * Returns as many whole isolated rejected drafts for [room] as fit within [MAX_REJECTED_DRAFT_CHARS]
+     * (joined by `\n\n`), keeping any remaining whole entries for the next restore with an explicit
+     * notice instead of silently truncating mid-message (`RHEA-950` F4).
      */
     @Synchronized fun consumeRejectedDraft(room: String): String? {
-        val drafts = rejectedDraftsByRoom.remove(room) ?: return null
-        if (drafts.isEmpty()) return null
-        val merged = drafts.joinToString("\n\n")
-        return if (merged.length <= 16000) merged else merged.take(16000)
+        val drafts = rejectedDraftsByRoom[room] ?: return null
+        if (drafts.isEmpty()) {
+            rejectedDraftsByRoom.remove(room)
+            return null
+        }
+        val first = drafts.first()
+        if (first.length > MAX_REJECTED_DRAFT_CHARS) {
+            val head = first.take(MAX_REJECTED_DRAFT_CHARS)
+            drafts[0] = first.substring(MAX_REJECTED_DRAFT_CHARS)
+            nodeNotice = PARTIAL_REJECTED_DRAFT_NOTICE
+            return head
+        }
+        var taken = 1
+        var totalLen = first.length
+        while (taken < drafts.size) {
+            val nextLen = drafts[taken].length
+            if (totalLen + 2 + nextLen > MAX_REJECTED_DRAFT_CHARS) break
+            totalLen += 2 + nextLen
+            taken++
+        }
+        val merged = drafts.subList(0, taken).joinToString("\n\n")
+        repeat(taken) { drafts.removeAt(0) }
+        if (drafts.isEmpty()) {
+            rejectedDraftsByRoom.remove(room)
+        } else {
+            nodeNotice = PARTIAL_REJECTED_DRAFT_NOTICE
+        }
+        return merged
     }
+
+    @Synchronized fun pendingRejectedDraftCount(room: String): Int =
+        rejectedDraftsByRoom[room]?.size ?: 0
 
     @Synchronized internal fun handleStreamSignal(room: String?, signal: StreamSignal) {
         when (signal) {
@@ -1161,7 +1194,66 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
 
     private enum class CanonicalDmCheck { CONFIRMED_CANONICAL, CONFIRMED_NON_CANONICAL, UNCONFIRMED }
 
-    private enum class QueuePruneReason { NONE, REVOKED_OR_UNAUTHORIZED, AUTH_VERSION_CHANGED, NON_CANONICAL_OR_CROSS_CHAT }
+    private enum class QueuePruneReason {
+        NONE,
+        REVOKED_OR_UNAUTHORIZED,
+        MISSING_AUTH_VERSION,
+        AUTH_VERSION_CHANGED,
+        NON_CANONICAL_OR_CROSS_CHAT
+    }
+
+    /**
+     * Returns true when [msg] carries a captured `mainSessionAuthVersion` OR targets a local
+     * main-session Bot (or an unresolved own-account / cold-start provider requiring main-session
+     * authorization). Ensures legacy `mainSessionAuthVersion == null` queue items can never bypass
+     * fresh authorization refresh or fail-closed rejection (`RHEA-950` F2).
+     */
+    private fun requiresMainSessionAuthGuardLocked(
+        msg: Pending,
+        previewsById: Map<String, JsonObject>
+    ): Boolean {
+        if (msg.mainSessionAuthVersion != null) return true
+        val botList = state.botList
+        val knownBotsByRoute = botList?.bots.orEmpty().associateBy { it.route }
+        val knownBotsByKey = botList?.bots.orEmpty().associateBy { it.route.key }
+        val roomPreview = previewsById[msg.room]
+        val primaryDmRoute = if (roomPreview?.string("kind") == "dm") {
+            (roomPreview["primaryBotRoute"] as? JsonObject)?.let { runCatching { it.botRoute() }.getOrNull() }
+        } else {
+            null
+        }
+        if (primaryDmRoute != null) {
+            val primaryBot = knownBotsByRoute[primaryDmRoute]
+            if (primaryBot != null) {
+                if (primaryBot.isLocalMainSessionBot()) return true
+            } else if (requiresMainSessionForDirectDm(primaryDmRoute.provider) &&
+                (botList == null || primaryDmRoute.account == profile.accountId)
+            ) {
+                return true
+            }
+        } else {
+            val authKey = state.canonicalDirectDmRooms.entries.firstOrNull { it.value == msg.room }?.key
+            if (authKey != null) {
+                val bot = knownBotsByKey[authKey]
+                if (bot != null) {
+                    if (bot.isLocalMainSessionBot()) return true
+                } else if (botList == null) {
+                    return true
+                }
+            }
+        }
+        for (m in msg.mentions) {
+            val b = knownBotsByRoute[m]
+            if (b != null) {
+                if (b.isLocalMainSessionBot()) return true
+            } else if (requiresMainSessionForDirectDm(m.provider) &&
+                (botList == null || m.account == profile.accountId)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
 
     /**
      * Authoritative canonical DM check (`RHEA-947` P1):
@@ -1199,7 +1291,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
     private fun validateMainSessionMessageLocked(
         room: String,
         mentions: List<BotRoute>,
-        queuedAuthVersion: Long? = null
+        queuedAuthVersion: Long? = null,
+        requireQueuedAuthVersion: Boolean = false
     ): BotRoute? {
         val roomPreview = state.previews.firstOrNull { it.jsonObject.field("conversationId") == room }?.jsonObject
         require(roomPreview != null)
@@ -1220,15 +1313,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                     if (primaryBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
                         throw MainSessionAuthRequired(primaryDmRoute)
                     }
-                    if (queuedAuthVersion != null &&
-                        primaryBot.mainSessionAuthVersion != queuedAuthVersion
-                    ) {
-                        throw HubRejected(
-                            403,
-                            "MAIN_SESSION_AUTH_VERSION_CHANGED",
-                            tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
-                        )
-                    }
                     when (checkCanonicalDmForBotLocked(room, roomPreview, primaryDmRoute)) {
                         CanonicalDmCheck.CONFIRMED_CANONICAL -> Unit
                         CanonicalDmCheck.CONFIRMED_NON_CANONICAL -> throw HubRejected(
@@ -1237,6 +1321,22 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                             tr("主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。")
                         )
                         CanonicalDmCheck.UNCONFIRMED -> routeNeedingCanonicalConfirm = primaryDmRoute
+                    }
+                    if (requireQueuedAuthVersion && queuedAuthVersion == null) {
+                        throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTH_VERSION_MISSING",
+                            tr(MISSING_AUTH_VERSION_QUEUE_NOTICE)
+                        )
+                    }
+                    if (primaryBot.mainSessionAuthVersion == null ||
+                        (queuedAuthVersion != null && primaryBot.mainSessionAuthVersion != queuedAuthVersion)
+                    ) {
+                        throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTH_VERSION_CHANGED",
+                            tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
+                        )
                     }
                 }
             } else if (requiresMainSessionForDirectDm(primaryDmRoute.provider) &&
@@ -1254,15 +1354,6 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                     if (mentionedBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
                         throw MainSessionAuthRequired(mentionedRoute)
                     }
-                    if (queuedAuthVersion != null &&
-                        mentionedBot.mainSessionAuthVersion != queuedAuthVersion
-                    ) {
-                        throw HubRejected(
-                            403,
-                            "MAIN_SESSION_AUTH_VERSION_CHANGED",
-                            tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
-                        )
-                    }
                     when (checkCanonicalDmForBotLocked(room, roomPreview, mentionedRoute)) {
                         CanonicalDmCheck.CONFIRMED_CANONICAL -> Unit
                         CanonicalDmCheck.CONFIRMED_NON_CANONICAL -> throw HubRejected(
@@ -1271,6 +1362,22 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                             tr("主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发。")
                         )
                         CanonicalDmCheck.UNCONFIRMED -> routeNeedingCanonicalConfirm = mentionedRoute
+                    }
+                    if (requireQueuedAuthVersion && queuedAuthVersion == null) {
+                        throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTH_VERSION_MISSING",
+                            tr(MISSING_AUTH_VERSION_QUEUE_NOTICE)
+                        )
+                    }
+                    if (mentionedBot.mainSessionAuthVersion == null ||
+                        (queuedAuthVersion != null && mentionedBot.mainSessionAuthVersion != queuedAuthVersion)
+                    ) {
+                        throw HubRejected(
+                            403,
+                            "MAIN_SESSION_AUTH_VERSION_CHANGED",
+                            tr("该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。")
+                        )
                     }
                 }
             } else if (requiresMainSessionForDirectDm(mentionedRoute.provider) &&
@@ -1334,14 +1441,16 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 if (primaryBot != null && primaryBot.isLocalMainSessionBot()) {
                     if (primaryBot.directDmStatus() == DirectDmStatus.MAIN_SESSION_AUTH_REQUIRED) {
                         dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
-                    } else if (msg.mainSessionAuthVersion != null &&
-                        primaryBot.mainSessionAuthVersion != msg.mainSessionAuthVersion
-                    ) {
-                        dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
                     } else if (roomPreview != null &&
                         checkCanonicalDmForBotLocked(msg.room, roomPreview, primaryBot.route) == CanonicalDmCheck.CONFIRMED_NON_CANONICAL
                     ) {
                         dropReason = QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT
+                    } else if (msg.mainSessionAuthVersion == null) {
+                        dropReason = QueuePruneReason.MISSING_AUTH_VERSION
+                    } else if (primaryBot.mainSessionAuthVersion == null ||
+                        primaryBot.mainSessionAuthVersion != msg.mainSessionAuthVersion
+                    ) {
+                        dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
                     }
                 }
             }
@@ -1353,22 +1462,29 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                             dropReason = QueuePruneReason.REVOKED_OR_UNAUTHORIZED
                             break
                         }
-                        if (msg.mainSessionAuthVersion != null &&
-                            b.mainSessionAuthVersion != msg.mainSessionAuthVersion
-                        ) {
-                            dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
-                            break
-                        }
                         if (roomPreview != null &&
                             checkCanonicalDmForBotLocked(msg.room, roomPreview, m) == CanonicalDmCheck.CONFIRMED_NON_CANONICAL
                         ) {
                             dropReason = QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT
                             break
                         }
+                        if (msg.mainSessionAuthVersion == null) {
+                            dropReason = QueuePruneReason.MISSING_AUTH_VERSION
+                            break
+                        }
+                        if (b.mainSessionAuthVersion == null ||
+                            b.mainSessionAuthVersion != msg.mainSessionAuthVersion
+                        ) {
+                            dropReason = QueuePruneReason.AUTH_VERSION_CHANGED
+                            break
+                        }
                     }
                 }
             }
             if (dropReason != QueuePruneReason.NONE) {
+                if (dropReason != QueuePruneReason.REVOKED_OR_UNAUTHORIZED) {
+                    recordRejectedDraftLocked(msg.room, msg.text)
+                }
                 recordReason(dropReason)
             } else {
                 kept += msg
@@ -1381,6 +1497,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         QueuePruneReason.NONE -> null
         QueuePruneReason.REVOKED_OR_UNAUTHORIZED ->
             "该 Bot 的主会话跨端直聊授权已撤销，已清理该会话未发送的待发消息。"
+        QueuePruneReason.MISSING_AUTH_VERSION ->
+            MISSING_AUTH_VERSION_QUEUE_NOTICE
         QueuePruneReason.AUTH_VERSION_CHANGED ->
             "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。"
         QueuePruneReason.NON_CANONICAL_OR_CROSS_CHAT ->
@@ -1404,6 +1522,8 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 "主会话跨端直聊仅限本人私有（仅本人）Bot，共享工作区或多人会话禁止使用。"
             "MAIN_SESSION_AUTH_REVOKED" ->
                 "该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止。"
+            "MAIN_SESSION_AUTH_VERSION_MISSING" ->
+                MISSING_AUTH_VERSION_QUEUE_NOTICE
             "MAIN_SESSION_AUTH_VERSION_CHANGED" ->
                 "该 Bot 的主会话跨端直聊授权版本已变更，已清理旧授权期间未发送的待发消息。"
             "DIRECT_DM_AUTOMATION_FORBIDDEN", "CAPABILITY_RESTRICTED_MANUAL_BRIDGE", "TARGET_NO_ISOLATED_SESSION" ->
@@ -2557,12 +2677,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
         ensurePasswordReady()
         val ids = refreshPreviews()
         if (state.blocked) return
-        // R2 (`RHEA-948`): When any queued message carries a `mainSessionAuthVersion`, force-refresh
-        // `botList` before transmitting so an offline revoke -> re-authorize cycle (e.g. v2 -> v4) can
-        // never replay stale-grant messages; if the refresh fails, fail-closed for versioned messages
-        // (keep them queued without sending) while allowing unrelated chats to sync normally.
+        // R2 (`RHEA-948`) & F2 (`RHEA-950`/`RHEA-952`): When any queued message carries a
+        // `mainSessionAuthVersion` OR targets a local main-session Bot (including legacy queues with
+        // `mainSessionAuthVersion == null`), force-refresh `botList` before transmitting so neither an
+        // offline revoke -> re-authorize cycle (e.g. v2 -> v4) nor a versionless legacy queue item can
+        // ever replay; if the refresh fails, fail-closed for guarded messages (keep queued without
+        // sending) while allowing unrelated chats to sync normally.
+        val previewsById = state.previews.associate {
+            val obj = it.jsonObject
+            obj.field("conversationId") to obj
+        }
         var freshAuthVersionVerified = true
-        if (state.queue.any { it.mainSessionAuthVersion != null && it.room in ids }) {
+        if (state.queue.any { it.room in ids && requiresMainSessionAuthGuardLocked(it, previewsById) }) {
             freshAuthVersionVerified = try {
                 refreshBotsAfterPreviewsLocked()
                 true
@@ -2590,13 +2716,18 @@ internal class HubClient(initial: HubState, private val port: HubPort, private v
                 nodeNotice = "会话已不可用，已移除该会话的待发消息并暂停协作。"
                 continue
             }
-            if (msg.mainSessionAuthVersion != null && !freshAuthVersionVerified) {
+            if (requiresMainSessionAuthGuardLocked(msg, previewsById) && !freshAuthVersionVerified) {
                 nodeNotice = "正在核验 Bot 授权状态，暂未发送待发消息。"
                 continue
             }
             check(msg.room.matches(Regex("[A-Za-z0-9_:-]+")))
             val unconfirmedRoute = try {
-                validateMainSessionMessageLocked(msg.room, msg.mentions, msg.mainSessionAuthVersion)
+                validateMainSessionMessageLocked(
+                    room = msg.room,
+                    mentions = msg.mentions,
+                    queuedAuthVersion = msg.mainSessionAuthVersion,
+                    requireQueuedAuthVersion = true
+                )
             } catch (e: MainSessionAuthRequired) {
                 if (state.botList != null) {
                     save(state.copy(queue = state.queue.filterNot { it.id == msg.id }))

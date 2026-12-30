@@ -73,6 +73,11 @@ internal data class HubHomeState(
 internal fun hubHomeVisibilityTransition(current: HubHomeState, visible: Boolean): HubHomeState =
     if (!visible && current.hub != null) HubHomeState() else current
 
+internal fun offlineFallbackOpenNotice(canWriteHub: Boolean): String = tr(
+    if (canWriteHub) "当前离线，已打开已有会话。"
+    else "当前离线，已以只读方式打开已有会话。"
+)
+
 internal fun mainSessionAuthDialogTitle(bot: HubBot): String =
     if (bot.isSharedVisibilityScope()) tr("共享范围不支持主会话直聊")
     else tr("需在 Mac 端开启主会话直聊授权")
@@ -483,7 +488,7 @@ internal fun HubHomeList(
                 if (e is Revoked || e is MustChangePassword) onHubInvalidated()
                 val fallbackRoom = row.preferredHubRoomId
                 if (isTransientNetworkIoError(e) && fallbackRoom != null) {
-                    onDirectDmNotice(tr("当前离线，已以只读方式打开已有会话。"))
+                    onDirectDmNotice(offlineFallbackOpenNotice(canWriteHub))
                     onOpenHubRoom(fallbackRoom)
                 } else {
                     onDirectDmNotice(describeHubFailure(e))

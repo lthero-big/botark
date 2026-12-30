@@ -129,6 +129,18 @@ internal fun isGroupMentionExcludedForMainSession(
 }
 
 /**
+ * Composer input enablement guard (`RHEA-950` F3):
+ * Keeps text input consistent with the send button by disabling composition on read-only devices
+ * (`syncWrite == false`), blocked hubs, busy transitions, and unauthorized main-session DMs.
+ */
+internal fun isRoomComposerInputEnabled(
+    busy: Boolean,
+    isMainSessionBlocked: Boolean,
+    hubBlocked: Boolean,
+    syncWrite: Boolean?
+): Boolean = !busy && !isMainSessionBlocked && !hubBlocked && syncWrite != false
+
+/**
  * Restores an isolated rejected draft into the room composer only when the room is not blocked
  * and the user has not already started typing a new draft (`RHEA-948` R3).
  */
@@ -1107,11 +1119,14 @@ internal fun HubPanel(
                         (dmBot?.isLocalMainSessionBot() == true || (dmRoute != null && dmBot == null && requiresMainSessionForDirectDm(dmRoute.provider)))
                     val isMainSessionBlocked = isMainSessionDmComposerBlocked(dmPreview, dmRoute, dmBot)
                     val isDesktopLocalDm = dmPreview?.string("kind") == "dm" && dmBot?.nodeId != null
-                    LaunchedEffect(current, target, revision, isMainSessionBlocked) {
+                    LaunchedEffect(current, target, revision, isMainSessionBlocked, draft.text.isEmpty()) {
                         restoreRejectedDraftTextIfEmpty(draft.text, isMainSessionBlocked) {
                             current.consumeRejectedDraft(target)
                         }?.let { restored ->
                             draft = TextFieldValue(restored, TextRange(restored.length))
+                            if (current.pendingRejectedDraftCount(target) > 0) {
+                                notice = tr(PARTIAL_REJECTED_DRAFT_NOTICE)
+                            }
                         }
                     }
                     val roomMessages = remember(state.history[target]) { state.messages(target) }
@@ -1411,9 +1426,9 @@ internal fun HubPanel(
                     OutlinedTextField(draft, {
                         draft = if (it.text.length <= 16000) it
                             else TextFieldValue(it.text.take(16000), TextRange(minOf(it.selection.end, 16000)))
-                    }, enabled = !busy && !isMainSessionBlocked, label = { Text("消息") })
+                    }, enabled = isRoomComposerInputEnabled(busy, isMainSessionBlocked, state.blocked, state.grant.syncWrite), label = { Text("消息") })
                     val activeReplyId = quoteDraft?.messageId
-                    Button(enabled = !busy && !isMainSessionBlocked && draft.text.isNotBlank() && !state.blocked && state.grant.syncWrite != false &&
+                    Button(enabled = isRoomComposerInputEnabled(busy, isMainSessionBlocked, state.blocked, state.grant.syncWrite) && draft.text.isNotBlank() &&
                         selectedImages.size <= 10 && (selectedImages.isEmpty() || state.grant.attachmentRead) &&
                         (activeReplyId == null || state.indexOfMessage(target, activeReplyId) >= 0), onClick = {
                         val text = draft.text
@@ -1453,8 +1468,17 @@ internal fun HubPanel(
                                 selectionError = ""
                             }
                             current.sync(target)
+                            val postSyncState = current.state
+                            val postSyncPreview = postSyncState.previews
+                                .firstOrNull { it.jsonObject.string("conversationId") == target }?.jsonObject
+                            val postSyncRoute = (postSyncPreview?.get("primaryBotRoute") as? JsonObject)
+                                ?.let { runCatching { it.botRoute() }.getOrNull() }
+                            val postSyncBot = postSyncRoute?.let { r ->
+                                postSyncState.botList?.bots?.firstOrNull { it.route == r }
+                            }
+                            val postSyncBlocked = isMainSessionDmComposerBlocked(postSyncPreview, postSyncRoute, postSyncBot)
                             androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot {
-                                restoreRejectedDraftTextIfEmpty(draft.text, isMainSessionBlocked) {
+                                restoreRejectedDraftTextIfEmpty(draft.text, postSyncBlocked) {
                                     current.consumeRejectedDraft(target)
                                 }?.let { restored ->
                                     draft = TextFieldValue(restored, TextRange(restored.length))
