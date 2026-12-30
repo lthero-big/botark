@@ -839,6 +839,8 @@ export interface LocalNodeCollabJobLease {
   readonly sessionKind?: RelaySessionKind
   readonly continuationOfJobId?: string | null
   readonly conversationId?: string
+  readonly jobId?: string
+  readonly sourceMessageId?: string | null
   readonly prompt?: string
   readonly nodeId?: string
   readonly deviceId?: string

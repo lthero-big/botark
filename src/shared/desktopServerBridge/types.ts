@@ -311,6 +311,62 @@ export interface DesktopServerProfilesBridge {
   onChanged(listener: (event: DesktopServerProfilesChangedEvent) => void): () => void
 }
 
+export interface DesktopMainSessionGrantView {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly providerId: 'grok'
+  readonly localAccountId: string
+  readonly agentId: string
+  readonly authVersion: number
+  readonly status: 'pending' | 'confirmed'
+  readonly authorizedAtMs: number
+  readonly authorizedByDeviceId: string
+}
+
+export interface DesktopBeginMainSessionGrantInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly localAccountId?: string
+  readonly selectedAgentId?: string
+  readonly expectedBaseVersion?: number
+}
+
+export interface DesktopConfirmMainSessionGrantInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+  readonly authVersion: number
+}
+
+export interface DesktopRevokeMainSessionGrantInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly routeKey: string
+}
+
+export interface DesktopReconcileMainSessionGrantsInput {
+  readonly hubId: string
+  readonly accountId: string
+  readonly hubBots: readonly import('../hub/types').HubBotDirectoryItem[]
+  readonly localBindings?: readonly LocalExecutionBinding[]
+}
+
+export interface DesktopMainSessionGrantMutationResult {
+  readonly ok: boolean
+  readonly grant?: DesktopMainSessionGrantView
+  readonly errorCode?: string
+  readonly errorMessage?: string
+}
+
+export interface DesktopReconcileMainSessionGrantsResult {
+  readonly confirmedRouteKeys: readonly string[]
+  readonly revokedRouteKeys: readonly string[]
+  readonly needsHubRevokeRouteKeys: readonly string[]
+  readonly persistError?: string
+}
+
 export interface DesktopExecutionNodeBridge {
   getStatus(): Promise<DesktopExecutionNodeStatusView>
   configure(input: DesktopExecutionNodeConfigInput): Promise<DesktopExecutionNodeStatusView>
@@ -318,6 +374,13 @@ export interface DesktopExecutionNodeBridge {
   wakeRelayNow?(): Promise<{ ok: boolean }>
   setOffline(reason?: string): Promise<DesktopExecutionNodeStatusView>
   onStatusChanged(listener: (status: DesktopExecutionNodeStatusView) => void): () => void
+  listMainSessionGrants?(ref: DesktopServerNamespaceRef): Promise<readonly DesktopMainSessionGrantView[]>
+  beginMainSessionGrant?(input: DesktopBeginMainSessionGrantInput): Promise<DesktopMainSessionGrantMutationResult>
+  confirmMainSessionGrant?(input: DesktopConfirmMainSessionGrantInput): Promise<DesktopMainSessionGrantMutationResult>
+  revokeMainSessionGrant?(input: DesktopRevokeMainSessionGrantInput): Promise<DesktopMainSessionGrantMutationResult>
+  reconcileMainSessionGrants?(
+    input: DesktopReconcileMainSessionGrantsInput
+  ): Promise<DesktopReconcileMainSessionGrantsResult>
 }
 
 export interface DesktopNetworkBridge {

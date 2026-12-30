@@ -86,7 +86,7 @@ export const DEFAULT_PLATFORM_CAPABILITIES: Readonly<Record<HubPlatformId, Adapt
       platformId: 'grok',
       sessionPersistence: 'stateful',
       returnsStableSessionId: false,
-      isolatedDelegation: 'fresh-session',
+      isolatedDelegation: 'none',
       refusesRoomFrame: false,
       attachments: 'full',
       mcpClientNative: true

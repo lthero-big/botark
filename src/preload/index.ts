@@ -715,7 +715,17 @@ const bridge: BotHubBridge = {
       const handler = (_event: unknown, payload: DesktopExecutionNodeStatusView) => listener(payload)
       ipcRenderer.on(DESKTOP_EXECUTION_NODE_CHANNELS.statusChanged, handler)
       return () => ipcRenderer.removeListener(DESKTOP_EXECUTION_NODE_CHANNELS.statusChanged, handler)
-    }
+    },
+    listMainSessionGrants: (ref) =>
+      ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.listMainSessionGrants, ref),
+    beginMainSessionGrant: (input) =>
+      ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.beginMainSessionGrant, input),
+    confirmMainSessionGrant: (input) =>
+      ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.confirmMainSessionGrant, input),
+    revokeMainSessionGrant: (input) =>
+      ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.revokeMainSessionGrant, input),
+    reconcileMainSessionGrants: (input) =>
+      ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.reconcileMainSessionGrants, input)
   },
   desktopNetwork: {
     getPolicySnapshot: () => ipcRenderer.invoke(DESKTOP_NETWORK_POLICY_CHANNELS.getPolicySnapshot)

@@ -24,7 +24,9 @@ export const RELAY_FAILURE_REASON_CODES = [
   'MAIN_SESSION_AUTOMATION_FORBIDDEN',
   'MAIN_SESSION_AGENT_MISMATCH',
   'MAIN_SESSION_SHARED_SCOPE_FORBIDDEN',
-  'MAIN_SESSION_AUTH_REVOKED'
+  'MAIN_SESSION_AUTH_REVOKED',
+  'MAIN_SESSION_BUSY',
+  'MAIN_SESSION_SEND_STATUS_UNKNOWN'
 ] as const
 
 export type RelayFailureReasonCode = (typeof RELAY_FAILURE_REASON_CODES)[number]
@@ -139,6 +141,18 @@ export function formatDirectDmRelayError(input: {
         title: '该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止',
         badge: '已撤权',
         toastAction: '主会话跨端直聊授权已撤销，未继续发送'
+      }
+    case 'MAIN_SESSION_BUSY':
+      return {
+        title: '该 Grok Bot 官方主会话正忙于另一轮消息，未重复发送，请稍后重试',
+        badge: '会话忙',
+        toastAction: '该 Bot 主会话正忙，请稍后重试'
+      }
+    case 'MAIN_SESSION_SEND_STATUS_UNKNOWN':
+      return {
+        title: '桌面重启前该消息的投递状态不明，为避免重复发送已停止，请确认后手动重发',
+        badge: '需确认重发',
+        toastAction: '投递状态不明，已停止自动重发'
       }
     default:
       break

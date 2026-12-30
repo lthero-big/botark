@@ -27,7 +27,12 @@ export const DESKTOP_EXECUTION_NODE_CHANNELS = {
   heartbeatNow: 'desktop-server:node:heartbeat-now',
   wakeRelayNow: 'desktop-server:node:wake-relay-now',
   setOffline: 'desktop-server:node:set-offline',
-  statusChanged: 'desktop-server:node:status-changed'
+  statusChanged: 'desktop-server:node:status-changed',
+  listMainSessionGrants: 'desktop-server:node:list-main-session-grants',
+  beginMainSessionGrant: 'desktop-server:node:begin-main-session-grant',
+  confirmMainSessionGrant: 'desktop-server:node:confirm-main-session-grant',
+  revokeMainSessionGrant: 'desktop-server:node:revoke-main-session-grant',
+  reconcileMainSessionGrants: 'desktop-server:node:reconcile-main-session-grants'
 } as const
 
 export const DESKTOP_NETWORK_POLICY_CHANNELS = {
