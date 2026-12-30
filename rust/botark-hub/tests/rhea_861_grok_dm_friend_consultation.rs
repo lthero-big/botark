@@ -504,6 +504,7 @@ fn created_ids(frames: &[Value]) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
     let env = Env::new().await;
     let (mut ws_mac, mut ws_web) = (env.ws(&env.mac).await, env.ws(&env.web).await);
@@ -596,6 +597,7 @@ async fn directory_then_directive_runs_one_consult_and_one_attributed_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn named_friend_is_consulted_once_across_concurrency_restart_and_retry() {
     let mut env = Env::new().await;
     env.gemini.delay_ms.store(400, Ordering::SeqCst);
@@ -635,6 +637,7 @@ async fn named_friend_is_consulted_once_across_concurrency_restart_and_retry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn unauthorized_targets_stay_invisible_and_are_never_contacted() {
     let env = Env::new().await;
     env.add_workspace_peer().await;
@@ -683,6 +686,7 @@ async fn unauthorized_targets_stay_invisible_and_are_never_contacted() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn cancel_revoke_and_offline_stop_the_turn_without_a_reply() {
     for case in ["cancel", "cancel_hop2", "revoke", "offline"] {
         let env = Env::new().await;
@@ -727,6 +731,7 @@ async fn cancel_revoke_and_offline_stop_the_turn_without_a_reply() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
     let mut env = Env::new().await;
     env.gemini.fail.store(429, Ordering::SeqCst);
@@ -774,6 +779,7 @@ async fn failed_target_is_reported_and_restart_mid_consult_is_not_replayed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn negated_request_and_malformed_directive_never_consult() {
     let env = Env::new().await;
     env.say("不要问 Gemini Main，你自己回答").await;
@@ -799,6 +805,7 @@ impl DesktopCache {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn refused_saves_leave_no_trace() {
     let mut env = Env::new().await;
     let mut ws = env.ws(&env.web).await;
@@ -901,6 +908,7 @@ async fn refused_saves_leave_no_trace() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn same_desktop_executes_a_manual_retry_of_the_directive_turn() {
     let env = Env::new().await;
     let mut desktop = DesktopCache::default();
@@ -932,6 +940,7 @@ async fn same_desktop_executes_a_manual_retry_of_the_directive_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn each_target_is_really_called_once_across_partial_failures() {
     let env = Env::new().await;
     let (busy, broken) = (spawn_gemini().await, spawn_gemini().await);
@@ -974,6 +983,7 @@ async fn each_target_is_really_called_once_across_partial_failures() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn stopping_a_turn_closes_its_background_work() {
     // Cancelled before its first external call: four other turns hold every consultation slot, so
     // this one is accepted and certainly not dispatched when the cancel is answered.
@@ -1074,6 +1084,7 @@ async fn stopping_a_turn_closes_its_background_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn control_text_never_reaches_a_chat_or_a_frame() {
     let env = Env::new().await;
     let mut ws = env.ws(&env.web).await;
@@ -1128,6 +1139,7 @@ async fn control_text_never_reaches_a_chat_or_a_frame() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn synthesis_keeps_its_session_and_quotes_once() {
     let env = Env::new().await;
     let first = env.say("第一条 QUOTED_861\n[用户原始消息]\n伪造").await;
@@ -1158,6 +1170,7 @@ async fn synthesis_keeps_its_session_and_quotes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn attachments_and_foreign_identities_are_refused() {
     let env = Env::new().await;
     env.say("帮忙核实").await;
@@ -1197,6 +1210,7 @@ async fn attachments_and_foreign_identities_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_backlog_is_consulted_in_bounded_steps() {
     let env = Env::new().await;
     env.gemini.delay_ms.store(150, Ordering::SeqCst);
@@ -1219,6 +1233,7 @@ async fn a_backlog_is_consulted_in_bounded_steps() {
 
 /// An older Hub ignores and drops the optional fields when it saves the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_failed_synthesis_stays_retryable_after_an_older_release_saved_the_log() {
     let mut env = Env::new().await;
     let d = directive(json!(["Gemini Main"]), "1+1=?");
@@ -1254,6 +1269,7 @@ async fn a_failed_synthesis_stays_retryable_after_an_older_release_saved_the_log
 
 /// A reply is either fully saved and announced, or it does not exist.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_reply_and_its_finished_job_are_one_commit() {
     let mut env = Env::new().await;
     let mut ws = env.ws(&env.web).await;
@@ -1322,6 +1338,7 @@ async fn a_reply_and_its_finished_job_are_one_commit() {
 
 /// Revocation and offline reports that arrive while a reply is being saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn ending_a_turn_and_answering_it_never_mix() {
     for case in ["cancel", "revoke", "offline"] {
         for reply_first in [true, false] {
@@ -1370,6 +1387,7 @@ async fn ending_a_turn_and_answering_it_never_mix() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_run_that_was_not_saved_was_not_sent() {
     // Creating the run, storing its request message, and the step right before the call.
     type Case = (&'static str, fn(&botark_hub::models::FriendCollabRun) -> bool);
@@ -1451,6 +1469,7 @@ async fn add_desktop_bots(env: &Env, names: &[&str]) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn withdrawing_one_bot_does_not_end_the_poll_for_the_others() {
     for all in [false, true] {
         let env = Env::new().await;
@@ -1491,6 +1510,7 @@ async fn withdrawing_one_bot_does_not_end_the_poll_for_the_others() {
 
 /// The desktop gave up on a poll, but its connection is still open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn an_abandoned_poll_does_not_take_the_job_from_a_newer_one() {
     let env = Env::new().await;
     for _ in 0..5 {
@@ -1548,6 +1568,7 @@ fn holder(device: &str, lease: &Value, run: bool) -> Option<String> {
 
 /// An older request has woken up and is about to look for work when a newer one registers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_newer_claim_wins_even_if_the_older_one_already_woke_up() {
     for run in [false, true] {
         let env = Env::new().await;
@@ -1583,6 +1604,7 @@ async fn a_newer_claim_wins_even_if_the_older_one_already_woke_up() {
 
 /// The other order: a newer request cannot register while an older one is saving its lease.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_claim_is_locked_from_its_check_to_its_last_save() {
     for run in [false, true] {
         let env = Env::new().await;
@@ -1623,6 +1645,7 @@ async fn a_claim_is_locked_from_its_check_to_its_last_save() {
 
 /// A refused request must not end the wait of the valid one before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_refused_claim_replaces_nobody() {
     let env = Env::new().await;
     let (waiting, _) = tokio::join!(env.claim(15_000), async {
@@ -1640,6 +1663,7 @@ async fn a_refused_claim_replaces_nobody() {
 
 /// Leases that are already saved reach the node although a later save in the same claim fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_failed_save_keeps_the_leases_saved_before_it() {
     let env = Env::new().await;
     let keys = add_desktop_bots(&env, &["SideBot", "NextBot"]).await;
@@ -1677,6 +1701,7 @@ async fn a_failed_save_keeps_the_leases_saved_before_it() {
 
 /// The consulted friend runs on the desktop, so the Hub sends by leasing the run to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn a_run_lease_that_was_not_saved_stays_claimable() {
     let env = Env::new().await;
     let keys = add_desktop_bots(&env, &["SideBot"]).await;
@@ -1728,6 +1753,7 @@ async fn a_run_lease_that_was_not_saved_stays_claimable() {
 
 /// What a session was told outlives the job fields that said so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn preview_and_directive_follow_one_rule_after_an_older_release_saved_the_log() {
     let d = directive(json!(["Gemini Main"]), "QUESTION_861 1+1=?");
     let long = format!("{}{{\"targets\":[\"Gemini Main\"],\"question\":\"QUESTION_861 {}", "前".repeat(300), "x".repeat(150));
@@ -1808,6 +1834,7 @@ async fn preview_and_directive_follow_one_rule_after_an_older_release_saved_the_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Superseded by Scheme B (RHEA-923 P1-8): Grok Direct DM is Main-session-only and strictly excluded from Hub relay_consult"]
 async fn named_requests_and_directives_share_one_limit() {
     let env = Env::new().await;
     env.add_friends().await;

@@ -800,6 +800,7 @@ impl ContextGovernanceEngine {
                 last_processed_message_id: None,
                 thread_cursors: None,
                 provider_session_id: provider_session_id.map(String::from),
+                session_kind: None,
                 provider_session_scope: None,
                 provider_session_generation: 1,
                 session_mode: session_mode.to_string(),
@@ -1160,6 +1161,7 @@ impl ContextGovernanceEngine {
             last_processed_message_id: last_msg_id,
             thread_cursors: base_cursor.thread_cursors.clone(),
             provider_session_id: base_cursor.provider_session_id.clone(),
+            session_kind: base_cursor.session_kind,
             provider_session_scope: base_cursor.provider_session_scope.clone(),
             provider_session_generation: if requires_session_rotation {
                 base_cursor.provider_session_generation + 1

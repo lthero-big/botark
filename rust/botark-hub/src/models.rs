@@ -1635,6 +1635,12 @@ pub struct HubBotDirectoryItem {
     pub execution_capability: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_dm_capability: Option<String>,
+    #[serde(default)]
+    pub main_session_direct_dm_authorized: bool,
+    #[serde(default)]
+    pub main_session_auth_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_fresh_session_supported: Option<bool>,
     pub online_status: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
@@ -1714,6 +1720,8 @@ pub struct HubExecutionNodeStatus {
     pub exposed_bot_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct_dm_bot_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub main_session_direct_dm_bot_keys: Vec<String>,
     #[serde(default)]
     pub catalog_bot_keys: Vec<String>,
     pub last_heartbeat_at_ms: i64,
@@ -1784,6 +1792,8 @@ pub struct HubBotRouteReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_purpose: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<RelaySessionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offline_queue_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queueable_hint: Option<String>,
@@ -1793,6 +1803,24 @@ pub struct HubBotRouteReceipt {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_platform_collab_capability: Option<Value>,
+}
+
+/// Explicit session kind for pull-only Local Relay jobs and cursors (`RHEA-918` / `RHEA-923`).
+/// Missing field in legacy `event-log.json` defaults to `Named` semantics.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelaySessionKind {
+    Named,
+    Main,
+}
+
+impl RelaySessionKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Named => "named",
+            Self::Main => "main",
+        }
+    }
 }
 
 /// Orthogonal purpose classification for pull-only Local Relay jobs (`RHEA-767` / `RHEA-769` P1-2).
@@ -1931,6 +1959,8 @@ pub struct GroupRelayJobRecord {
     pub conversation_id: String,
     #[serde(default)]
     pub job_purpose: RelayJobPurpose,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<RelaySessionKind>,
     #[serde(default = "default_true_bool")]
     pub initiated_by_human: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1992,6 +2022,12 @@ pub struct GroupRelayJobRecord {
     pub updated_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<i64>,
+}
+
+impl GroupRelayJobRecord {
+    pub fn is_main_session(&self) -> bool {
+        self.session_kind == Some(RelaySessionKind::Main)
+    }
 }
 
 /// Hub-orchestrated friend consultation state of a direct DM relay job (RHEA-853).
@@ -2120,6 +2156,8 @@ pub struct BotConversationCursor {
     pub thread_cursors: Option<HashMap<String, u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<RelaySessionKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_session_scope: Option<String>,
     #[serde(default = "default_session_generation")]

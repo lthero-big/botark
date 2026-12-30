@@ -288,9 +288,9 @@ async fn rhea_789_gemini_api_key_complete_authorized_friend_directory_and_fail_c
             "atomic": true,
             "bots": [
                 {
-                    "providerId": "grok",
-                    "botId": "local-grok-online",
-                    "displayName": "GrokOnline",
+                    "providerId": "meta-muse",
+                    "botId": "local-muse-online",
+                    "displayName": "MuseOnline",
                     "locality": "desktop_local_node",
                     "executionNodeId": node_id,
                     "visibilityScope": "owner_only",
@@ -348,7 +348,7 @@ async fn rhea_789_gemini_api_key_complete_authorized_friend_directory_and_fail_c
     .await;
     assert_eq!(st, 201, "{batch_resp}");
 
-    let grok_rk = format!("{}::grok::acct_r789_owner::local-grok-online", hub_id);
+    let grok_rk = format!("{}::meta-muse::acct_r789_owner::local-muse-online", hub_id);
     let gw_rk = format!("{}::gemini-web::acct_r789_owner::local-gw-unauth", hub_id);
     let muse_rk = format!("{}::meta-muse::acct_r789_owner::local-muse-dm-only", hub_id);
     let dot_rk = format!("{}::dot::acct_r789_owner::local-dot-1", hub_id);
@@ -415,7 +415,7 @@ async fn rhea_789_gemini_api_key_complete_authorized_friend_directory_and_fail_c
 
     let find = |name: &str| friends.iter().find(|f| f["displayName"] == name).unwrap();
 
-    let f_grok = find("GrokOnline");
+    let f_grok = find("MuseOnline");
     assert_eq!(f_grok["capabilityLayer"], "auto_collab_capable");
     assert_eq!(f_grok["autoCollabCapable"], true);
     assert_eq!(f_grok["autoCollabReady"], true);
@@ -495,7 +495,7 @@ async fn rhea_789_gemini_api_key_complete_authorized_friend_directory_and_fail_c
     assert_eq!(st, 202, "{run1}");
     let reply1 = run1["finalText"].as_str().unwrap_or("");
     assert!(reply1.contains("【可自动协作 · 当前在线】"), "{reply1}");
-    assert!(reply1.contains("GrokOnline"), "{reply1}");
+    assert!(reply1.contains("MuseOnline"), "{reply1}");
     assert!(reply1.contains("【可自动协作 · 当前离线或未就绪】"), "{reply1}");
     assert!(reply1.contains("GeminiWebUnauth"), "{reply1}");
     assert!(reply1.contains("连接器未授权"), "{reply1}");
@@ -571,7 +571,7 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
     let tok_mac = login(&client, &base, "owner_c789", "OwnerPass!789", "OwnerMac", "mac").await;
     let tok_web = login(&client, &base, "owner_c789", "OwnerPass!789", "OwnerWeb", "web").await;
 
-    // Register owner's Grok & Meta Muse (both explicitly authorized for auto-collab) + Dot (Calpico)
+    // Register owner's Gemini Web & Meta Muse (both explicitly authorized for isolated auto-collab) + Dot (Calpico)
     let (st, reg) = post_json(
         &client,
         &format!("{}/directory/bots/batch", api),
@@ -580,9 +580,9 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
             "atomic": true,
             "bots": [
                 {
-                    "providerId": "grok",
-                    "botId": "local-grok-collab",
-                    "displayName": "GrokCollab",
+                    "providerId": "gemini-web",
+                    "botId": "local-gw-collab",
+                    "displayName": "GeminiWebCollab",
                     "locality": "desktop_local_node",
                     "executionNodeId": node_id,
                     "visibilityScope": "owner_only",
@@ -618,7 +618,7 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
     .await;
     assert_eq!(st, 201, "{reg}");
 
-    let grok_rk = format!("{}::grok::acct_c789_owner::local-grok-collab", hub_id);
+    let grok_rk = format!("{}::gemini-web::acct_c789_owner::local-gw-collab", hub_id);
     let muse_rk = format!("{}::meta-muse::acct_c789_owner::local-muse-collab", hub_id);
     let dot_rk = format!("{}::dot::acct_c789_owner::local-dot-calpico", hub_id);
 
@@ -756,8 +756,8 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
                     !lease.to_string().contains("PRIVATE_PRIMARY_DM_DO_NOT_LEAK_789"),
                     "auto-collab lease MUST NEVER contain primary private DM history"
                 );
-                let (reply_text, iso_sid) = if provider == "grok" {
-                    ("Grok isolated auto-collab reply: verified", "grok_iso_collab_sess_1")
+                let (reply_text, iso_sid) = if provider == "gemini-web" {
+                    ("GeminiWeb isolated auto-collab reply: verified", "gw_iso_collab_sess_1")
                 } else {
                     ("Muse isolated auto-collab reply: verified", "muse_iso_collab_sess_1")
                 };
@@ -804,9 +804,9 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
                     "taskId": "task_grok_1",
                     "targetRoute": {
                         "hubId": hub_id,
-                        "providerId": "grok",
+                        "providerId": "gemini-web",
                         "accountId": "acct_c789_owner",
-                        "botId": "local-grok-collab"
+                        "botId": "local-gw-collab"
                     },
                     "instruction": "请给出简短架构意见"
                 },
@@ -831,19 +831,19 @@ async fn rhea_789_grok_and_meta_muse_isolated_auto_collab_roundtrip_and_zero_pri
     let t_grok = tasks.iter().find(|t| t["taskId"] == "task_grok_1").unwrap();
     let t_muse = tasks.iter().find(|t| t["taskId"] == "task_muse_1").unwrap();
     assert_eq!(t_grok["status"], "completed", "{t_grok}");
-    assert_eq!(t_grok["targetRoute"]["providerId"], "grok");
+    assert_eq!(t_grok["targetRoute"]["providerId"], "gemini-web");
     assert_eq!(t_grok["attribution"]["impersonationForbidden"], true);
     assert!(
         t_grok["rawResponse"]
             .as_str()
             .unwrap()
-            .contains("Grok isolated auto-collab reply: verified"),
+            .contains("GeminiWeb isolated auto-collab reply: verified"),
         "{t_grok}"
     );
     assert!(t_grok["quotedForCaller"]
         .as_str()
         .unwrap()
-        .contains("GrokCollab"));
+        .contains("GeminiWebCollab"));
     assert_eq!(t_muse["status"], "completed", "{t_muse}");
     assert_eq!(t_muse["targetRoute"]["providerId"], "meta-muse");
     assert_eq!(t_muse["attribution"]["impersonationForbidden"], true);
@@ -923,9 +923,9 @@ async fn rhea_789_server_authoritative_accepts_delegation_orthogonal_gate_and_li
             "atomic": true,
             "bots": [
                 {
-                    "providerId": "grok",
-                    "botId": "ortho-grok",
-                    "displayName": "OrthoGrok",
+                    "providerId": "gemini-web",
+                    "botId": "ortho-gw-2",
+                    "displayName": "OrthoGw2",
                     "locality": "desktop_local_node",
                     "executionNodeId": node_id,
                     "visibilityScope": "owner_only",
@@ -958,7 +958,7 @@ async fn rhea_789_server_authoritative_accepts_delegation_orthogonal_gate_and_li
     .await;
     assert_eq!(st, 201, "{reg}");
 
-    let grok_rk = format!("{}::grok::acct_o789_owner::ortho-grok", hub_id);
+    let grok_rk = format!("{}::gemini-web::acct_o789_owner::ortho-gw-2", hub_id);
     let muse_rk = format!("{}::meta-muse::acct_o789_owner::ortho-muse", hub_id);
     let gw_rk = format!("{}::gemini-web::acct_o789_owner::ortho-gw", hub_id);
 
@@ -990,9 +990,9 @@ async fn rhea_789_server_authoritative_accepts_delegation_orthogonal_gate_and_li
     //    with DELEGATION_DISABLED and enqueue 0 relayJobs!
     let grok_route = json!({
         "hubId": hub_id,
-        "providerId": "grok",
+        "providerId": "gemini-web",
         "accountId": "acct_o789_owner",
-        "botId": "ortho-grok"
+        "botId": "ortho-gw-2"
     });
     let muse_route = json!({
         "hubId": hub_id,
@@ -1229,9 +1229,9 @@ async fn rhea_789_scoped_mcp_token_recomputes_summary_and_only_delegatable_match
             "atomic": true,
             "bots": [
                 {
-                    "providerId": "grok",
-                    "botId": "mcp-grok-on",
-                    "displayName": "McpGrok",
+                    "providerId": "gemini-web",
+                    "botId": "mcp-gw-on",
+                    "displayName": "McpGwOn",
                     "locality": "desktop_local_node",
                     "executionNodeId": node_id,
                     "visibilityScope": "owner_only",
@@ -1274,7 +1274,7 @@ async fn rhea_789_scoped_mcp_token_recomputes_summary_and_only_delegatable_match
     .await;
     assert_eq!(st, 201, "{reg}");
 
-    let grok_rk = format!("{}::grok::acct_m789_owner::mcp-grok-on", hub_id);
+    let grok_rk = format!("{}::gemini-web::acct_m789_owner::mcp-gw-on", hub_id);
     let gw_rk = format!("{}::gemini-web::acct_m789_owner::mcp-gw-off", hub_id);
     let muse_rk = format!("{}::meta-muse::acct_m789_owner::mcp-muse-dm", hub_id);
     let dot_rk = format!("{}::dot::acct_m789_owner::mcp-dot-cat", hub_id);

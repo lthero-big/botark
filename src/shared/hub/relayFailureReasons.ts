@@ -19,7 +19,12 @@ export const RELAY_FAILURE_REASON_CODES = [
   'PROVIDER_EMPTY_REPLY',
   'PROVIDER_TURN_FAILED',
   'RELAY_SECRET_BLOCKED',
-  'NODE_EXECUTION_FAILED'
+  'NODE_EXECUTION_FAILED',
+  'MAIN_SESSION_NOT_AUTHORIZED',
+  'MAIN_SESSION_AUTOMATION_FORBIDDEN',
+  'MAIN_SESSION_AGENT_MISMATCH',
+  'MAIN_SESSION_SHARED_SCOPE_FORBIDDEN',
+  'MAIN_SESSION_AUTH_REVOKED'
 ] as const
 
 export type RelayFailureReasonCode = (typeof RELAY_FAILURE_REASON_CODES)[number]
@@ -104,6 +109,36 @@ export function formatDirectDmRelayError(input: {
         title: '回复包含受保护的本机敏感信息，已被安全策略拦截',
         badge: '已拦截',
         toastAction: '回复触发敏感信息保护拦截，未回传'
+      }
+    case 'MAIN_SESSION_NOT_AUTHORIZED':
+      return {
+        title: '该 Bot 尚未开启主会话跨端直聊授权，请在绑定桌面端逐 Bot 开启',
+        badge: '未授权',
+        toastAction: '请先在桌面端为该 Bot 开启主会话跨端直聊'
+      }
+    case 'MAIN_SESSION_AUTOMATION_FORBIDDEN':
+      return {
+        title: '主会话跨端直聊仅限本人在规范私聊中手动发送，已拒绝自动化或跨会话触发',
+        badge: '禁止自动触发',
+        toastAction: '主会话直聊仅支持本人规范私聊手动发送'
+      }
+    case 'MAIN_SESSION_AGENT_MISMATCH':
+      return {
+        title: '桌面端当前绑定的 Bot 身份与授权记录不一致，请重新确认后再开启',
+        badge: '身份不匹配',
+        toastAction: 'Bot 绑定已变更，请在桌面端重新确认授权'
+      }
+    case 'MAIN_SESSION_SHARED_SCOPE_FORBIDDEN':
+      return {
+        title: '主会话跨端直聊仅限本人私有（owner_only）Bot，共享工作区或多人会话禁止使用',
+        badge: '共享受限',
+        toastAction: '共享范围或含其他账号成员的会话禁止使用主会话直聊'
+      }
+    case 'MAIN_SESSION_AUTH_REVOKED':
+      return {
+        title: '该 Bot 的主会话跨端直聊授权已被撤销，当前任务已停止',
+        badge: '已撤权',
+        toastAction: '主会话跨端直聊授权已撤销，未继续发送'
       }
     default:
       break

@@ -14,7 +14,8 @@ import { tiers as CLOUD_CONNECTOR_TIERS } from './cloudConnectorContract.ts'
 import type {
   BotExecutionLocality,
   HubBotDirectoryItem,
-  HubExecutionNodeStatus
+  HubExecutionNodeStatus,
+  RelaySessionKind
 } from './types.ts'
 import type { ProviderGatewayState } from './localAccountStatus.ts'
 
@@ -104,7 +105,11 @@ export interface BotAvailabilityResolution {
   readonly executionCapability?: HubBotDirectoryItem['executionCapability']
   readonly directDmExecutionCapability?: HubBotDirectoryItem['directDmCapability']
   readonly directDmAvailable?: boolean
-  readonly directDmState?: BotAvailabilityState | 'catalog_only_manual_bridge'
+  readonly directDmState?: BotAvailabilityState | 'catalog_only_manual_bridge' | 'main_session_auth_required'
+  readonly directDmSessionKind?: RelaySessionKind
+  readonly mainSessionDirectDmAuthorized?: boolean
+  readonly mainSessionAuthVersion?: number
+  readonly isolatedFreshSessionSupported?: boolean
   readonly autoCollabExecutionCapability?: HubBotDirectoryItem['executionCapability']
   readonly autoCollabAvailable?: boolean
   readonly closedPlatformCollabCapability?: ClosedPlatformCollabCapability
@@ -487,7 +492,12 @@ export function resolveHubBotAvailability(input: {
   const tier = resolvePlatformTier(bot.providerId)
   const matchedNode =
     (bot.executionNodeId ? nodes.find((n) => n.nodeId === bot.executionNodeId) : undefined) ??
-    nodes.find((n) => n.exposedBotKeys.includes(bot.routeKey))
+    nodes.find(
+      (n) =>
+        n.exposedBotKeys.includes(bot.routeKey) ||
+        Boolean(n.directDmBotKeys?.includes(bot.routeKey)) ||
+        Boolean(n.mainSessionDirectDmBotKeys?.includes(bot.routeKey))
+    )
 
   let providerAuthState: ProviderAuthState
   let errorCode: string | undefined
@@ -540,31 +550,110 @@ export function resolveHubBotAvailability(input: {
     errorCode,
     errorMessage
   })
-  if (bot.locality !== 'desktop_local_node' || (!bot.executionCapability && !bot.directDmCapability)) return resolved
+  const isolatedFreshSessionSupported = resolveIsolatedFreshSessionSupported(bot.providerId, bot.locality)
+  const mainSessionAuthorized = Boolean(bot.mainSessionDirectDmAuthorized)
+  const mainSessionAuthVersion =
+    typeof bot.mainSessionAuthVersion === 'number' && Number.isFinite(bot.mainSessionAuthVersion)
+      ? bot.mainSessionAuthVersion
+      : 0
+  if (bot.locality !== 'desktop_local_node') {
+    return {
+      ...resolved,
+      mainSessionDirectDmAuthorized: mainSessionAuthorized,
+      mainSessionAuthVersion,
+      ...(isolatedFreshSessionSupported !== undefined ? { isolatedFreshSessionSupported } : {})
+    }
+  }
+  const requiresMain = requiresMainSessionForDirectDm(bot.providerId)
+  if (!bot.executionCapability && !bot.directDmCapability && !requiresMain) {
+    return {
+      ...resolved,
+      mainSessionDirectDmAuthorized: mainSessionAuthorized,
+      mainSessionAuthVersion,
+      ...(isolatedFreshSessionSupported !== undefined ? { isolatedFreshSessionSupported } : {})
+    }
+  }
   const autoCollabReady = localRelayReady(bot, nodes, nowMs)
   const directDmReady = localDirectDmRelayReady(bot, nodes, nowMs)
   const directDmCap =
     bot.directDmCapability ??
-    (supportsLocalDirectDmRelay(bot.providerId) && bot.executionCapability === 'remote_isolated_relay'
+    (supportsLocalDirectDmRelay(bot.providerId)
       ? 'remote_isolated_relay'
       : 'catalog_only_manual_bridge')
-  const autoCollabCap = bot.executionCapability ?? 'catalog_only_manual_bridge'
+  const autoCollabCap = supportsLocalAutoCollabRelay(bot.providerId)
+    ? (bot.executionCapability ?? 'catalog_only_manual_bridge')
+    : 'catalog_only_manual_bridge'
+  const directDmSessionKind: RelaySessionKind | undefined = requiresMain
+    ? mainSessionAuthorized && bot.visibilityScope === 'owner_only'
+      ? 'main'
+      : undefined
+    : supportsLocalIsolatedFreshSession(bot.providerId)
+      ? 'named'
+      : undefined
+  const mainSessionProjection = {
+    mainSessionDirectDmAuthorized: mainSessionAuthorized,
+    mainSessionAuthVersion,
+    ...(isolatedFreshSessionSupported !== undefined ? { isolatedFreshSessionSupported } : {}),
+    ...(directDmSessionKind ? { directDmSessionKind } : {})
+  }
   if (autoCollabReady || directDmReady) {
     return {
       ...resolved,
+      ...mainSessionProjection,
       connectorState: bot.connectorState,
       executionCapability: autoCollabCap,
       directDmExecutionCapability: directDmCap,
       directDmAvailable: directDmReady,
-      directDmState: directDmReady ? 'local_online' : 'waiting_local_node',
+      directDmState: directDmReady
+        ? 'local_online'
+        : requiresMain && (!mainSessionAuthorized || bot.visibilityScope !== 'owner_only')
+          ? 'main_session_auth_required'
+          : 'waiting_local_node',
       autoCollabExecutionCapability: autoCollabCap,
       autoCollabAvailable: autoCollabReady
+    }
+  }
+  if (requiresMain) {
+    const authRequired = !mainSessionAuthorized || bot.visibilityScope !== 'owner_only'
+    const connNotReady = bot.connectorState !== undefined && bot.connectorState !== 'ready'
+    const directDmState: BotAvailabilityResolution['directDmState'] = authRequired
+      ? 'main_session_auth_required'
+      : connNotReady
+        ? bot.connectorState === 'auth_expired' || bot.connectorState === 'error'
+          ? 'degraded_error'
+          : 'unconnected'
+        : 'waiting_local_node'
+    const label = authRequired
+      ? '未开启主会话跨端直聊'
+      : connNotReady
+        ? '请在桌面重新登录'
+        : '等待本地节点'
+    return {
+      ...resolved,
+      ...mainSessionProjection,
+      connectorState: bot.connectorState,
+      executionCapability: 'catalog_only_manual_bridge',
+      directDmExecutionCapability: directDmCap,
+      directDmAvailable: false,
+      directDmState,
+      autoCollabExecutionCapability: 'catalog_only_manual_bridge',
+      autoCollabAvailable: false,
+      isAvailable: false,
+      isHealthyNormal: false,
+      dotTone: authRequired ? 'offline' : resolved.dotTone,
+      state: authRequired ? 'waiting_local_node' : resolved.state,
+      label,
+      compactLabel: label,
+      detail: label,
+      recoveryAction: authRequired ? 'none' : resolved.recoveryAction,
+      recoveryLabel: authRequired ? undefined : resolved.recoveryLabel
     }
   }
   const manual = !supportsLocalDirectDmRelay(bot.providerId) || directDmCap !== 'remote_isolated_relay'
   const label = manual ? '仅目录可见 · 手工桥接' : bot.connectorState !== 'ready' ? '请在桌面重新登录' : '等待本地节点'
   return {
     ...resolved,
+    ...mainSessionProjection,
     connectorState: bot.connectorState,
     executionCapability: autoCollabCap,
     directDmExecutionCapability: directDmCap,
@@ -585,14 +674,46 @@ export function resolveHubBotAvailability(input: {
 }
 
 export const VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS = ['gemini-web', 'grok', 'meta-muse'] as const
-export const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS = ['gemini-web', 'grok', 'meta-muse'] as const
+export const VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS = ['gemini-web', 'meta-muse'] as const
+export const VERIFIED_LOCAL_MAIN_SESSION_DIRECT_DM_PROVIDERS = ['grok'] as const
+export const VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS = ['gemini-web', 'meta-muse'] as const
 
 export function supportsLocalDirectDmRelay(providerId: string): boolean {
-  return (VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS as readonly string[]).includes(providerId)
+  return (VERIFIED_LOCAL_DIRECT_DM_RELAY_PROVIDERS as readonly string[]).includes(
+    providerId.trim().toLowerCase()
+  )
+}
+
+export function supportsLocalIsolatedFreshSession(providerId: string): boolean {
+  return (VERIFIED_LOCAL_ISOLATED_FRESH_SESSION_PROVIDERS as readonly string[]).includes(
+    providerId.trim().toLowerCase()
+  )
+}
+
+export function supportsLocalMainSessionDirectDm(providerId: string): boolean {
+  return (VERIFIED_LOCAL_MAIN_SESSION_DIRECT_DM_PROVIDERS as readonly string[]).includes(
+    providerId.trim().toLowerCase()
+  )
+}
+
+export function requiresMainSessionForDirectDm(providerId: string): boolean {
+  return supportsLocalMainSessionDirectDm(providerId) && !supportsLocalIsolatedFreshSession(providerId)
+}
+
+export function resolveIsolatedFreshSessionSupported(
+  providerId: string,
+  locality?: EffectiveExecutionLocality | BotExecutionLocality
+): boolean | undefined {
+  const tier = resolvePlatformTier(providerId)
+  const eff = resolveEffectiveLocality({ providerId, tier, locality })
+  if (eff !== 'desktop_local_node') return undefined
+  return supportsLocalIsolatedFreshSession(providerId)
 }
 
 export function supportsLocalAutoCollabRelay(providerId: string): boolean {
-  return (VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS as readonly string[]).includes(providerId)
+  return (VERIFIED_LOCAL_AUTO_COLLAB_RELAY_PROVIDERS as readonly string[]).includes(
+    providerId.trim().toLowerCase()
+  )
 }
 
 export function directoryNode(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[]) {
@@ -608,6 +729,15 @@ export function freshNode(node?: HubExecutionNodeStatus, now = Date.now()) {
 export function localDirectDmRelayReady(bot: HubBotDirectoryItem, nodes: readonly HubExecutionNodeStatus[], now = Date.now()) {
   const node = directoryNode(bot, nodes)
   if (!bot.enabled || !supportsLocalDirectDmRelay(bot.providerId)) return false
+  if (requiresMainSessionForDirectDm(bot.providerId)) {
+    // P1-3: Main session NEVER falls back to directDmBotKeys or exposedBotKeys.
+    if (bot.mainSessionDirectDmAuthorized !== true) return false
+    if (bot.visibilityScope !== 'owner_only') return false
+    if (bot.connectorState !== 'ready') return false
+    if (bot.availability?.directDmAvailable === false) return false
+    if (!freshNode(node, now)) return false
+    return Boolean(node?.mainSessionDirectDmBotKeys?.includes(bot.routeKey))
+  }
   const directCap = bot.directDmCapability ?? (bot.providerId === 'gemini-web' ? bot.executionCapability : undefined)
   if (directCap !== 'remote_isolated_relay') return false
   if (bot.connectorState !== 'ready') return false
@@ -679,6 +809,8 @@ export interface ClosedPlatformCollabCapability {
 export interface LocalNodeCollabJobLease {
   readonly jobKind?: 'group_chat_relay' | 'friend_collab'
   readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly sessionKind?: RelaySessionKind
+  readonly continuationOfJobId?: string | null
   readonly conversationId?: string
   readonly prompt?: string
   readonly nodeId?: string
@@ -694,7 +826,7 @@ export interface LocalNodeCollabJobLease {
   readonly callerDisplayName: string
   readonly topicKey: string
   readonly turnIndex: number
-  readonly isolatedSessionMode: 'fresh_session'
+  readonly isolatedSessionMode: 'fresh_session' | 'authorized_main_session'
   readonly includesFullHistory: false
   readonly providerSessionId?: string | null
   readonly collabProviderSessionId?: string | null

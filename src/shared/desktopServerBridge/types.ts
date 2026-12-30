@@ -164,6 +164,7 @@ export interface DesktopExecutionNodeConfigInput {
   readonly displayName?: string
   readonly exposedBotKeys?: readonly string[]
   readonly directDmBotKeys?: readonly string[]
+  readonly mainSessionDirectDmBotKeys?: readonly string[]
   readonly authorizedWorkspaceRoots?: readonly string[]
   readonly heartbeatIntervalMs?: number
   readonly enabled?: boolean
@@ -181,6 +182,7 @@ export interface DesktopExecutionNodeStatusView {
   readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
   readonly directDmBotKeys?: readonly string[]
+  readonly mainSessionDirectDmBotKeys?: readonly string[]
   readonly authorizedWorkspaceRoots: readonly string[]
   readonly relayActive: boolean
   readonly lastHeartbeatAtMs: number | null

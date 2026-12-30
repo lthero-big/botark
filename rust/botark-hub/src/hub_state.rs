@@ -43,6 +43,12 @@ use zeroize::Zeroizing;
 pub mod auth_governance;
 use auth_governance::*;
 pub mod bot_groups;
+
+pub(crate) struct MainSessionRevocationStaged {
+    pub hub_events: Vec<HubEvent>,
+    pub config_events: Vec<ConfigSyncEventRecord>,
+    pub pruned_node_keys: Vec<(usize, usize)>,
+}
 pub mod connector_dedup;
 pub(crate) mod grok_collab;
 pub mod message_refs;
@@ -2831,6 +2837,59 @@ impl HubEngine {
             inner
                 .event_log
                 .forget_device_reports(tenant_id, target_device_id);
+
+            // P1-1: Atomically revoke main-session direct DM authorization on every bot bound
+            // to execution nodes belonging to this revoked device.
+            let affected_node_ids: Vec<String> = inner
+                .event_log
+                .execution_nodes
+                .iter()
+                .filter(|n| n.tenant_id == tenant_id && n.device_id == target_device_id)
+                .map(|n| n.node_id.clone())
+                .collect();
+            let mut affected_main_bots: Vec<(String, String)> = Vec::new();
+            for node in &inner.event_log.execution_nodes {
+                if node.tenant_id == tenant_id && node.device_id == target_device_id {
+                    for rk in &node.main_session_direct_dm_bot_keys {
+                        let pair = (node.account_id.clone(), rk.clone());
+                        if !affected_main_bots.contains(&pair) {
+                            affected_main_bots.push(pair);
+                        }
+                    }
+                }
+            }
+            for bot in &inner.event_log.bots {
+                if bot.tenant_id == tenant_id
+                    && bot.main_session_direct_dm_authorized
+                    && bot
+                        .execution_node_id
+                        .as_deref()
+                        .is_some_and(|nid| affected_node_ids.iter().any(|x| x == nid))
+                {
+                    let pair = (bot.route.account_id.clone(), bot.route_key.clone());
+                    if !affected_main_bots.contains(&pair) {
+                        affected_main_bots.push(pair);
+                    }
+                }
+            }
+            let mut device_revoke_hub_events: Vec<HubEvent> = Vec::new();
+            let mut device_revoke_config_events: Vec<ConfigSyncEventRecord> = Vec::new();
+            for (acct_id, rk) in &affected_main_bots {
+                let staged = self.revoke_main_session_locked(
+                    &mut inner,
+                    tenant_id,
+                    acct_id,
+                    owner_id,
+                    actor_device_id,
+                    rk,
+                    "device_revoked",
+                    true,
+                    now,
+                );
+                device_revoke_hub_events.extend(staged.hub_events);
+                device_revoke_config_events.extend(staged.config_events);
+            }
+
             let mut payload = serde_json::Map::new();
             payload.insert("revokedDeviceId".into(), json!(target_device_id));
             Self::append_event_locked(
@@ -2850,6 +2909,12 @@ impl HubEngine {
                 payload,
             );
             self.persist_event_log(&inner)?;
+            for ev in &device_revoke_hub_events {
+                self.broadcast_event_locked(&inner, ev);
+            }
+            for cfg_rec in &device_revoke_config_events {
+                self.broadcast_config_event_locked(&inner, cfg_rec);
+            }
             Self::push_audit(
                 &mut inner,
                 "device.revoked",
@@ -7358,6 +7423,24 @@ impl HubEngine {
                             Self::authorize_bot_target_in_conversation_locked(
                                 &inner, ctx, c, bot,
                             )?;
+                            // P1-6: Prevent @B in A's DM (or any non-canonical DM) from targeting B's Main session.
+                            if conv_kind == "dm"
+                                && crate::availability::requires_main_session_for_direct_dm(
+                                    &bot.provider_id,
+                                )
+                                && (!c.direct_dm_canonical
+                                    || c.primary_bot_route
+                                        .as_ref()
+                                        .map(|r| r.route_key())
+                                        .as_deref()
+                                        != Some(bot.route_key.as_str()))
+                            {
+                                return Err(HubError::new(
+                                    "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                                    "Main session direct DM can only be triggered in that bot's own canonical DM",
+                                    StatusCode::FORBIDDEN,
+                                ));
+                            }
                         } else {
                             Self::authorize_bot_target_locked(&inner, ctx, bot)?;
                         }
@@ -7646,6 +7729,7 @@ impl HubEngine {
                             effective_offline_ttl_ms,
                             now,
                             None,
+                            Some((message_id.as_str(), ctx.actor_id.as_str(), text)),
                         ) {
                             Ok((job, ev_opt)) => {
                                 if job.state == GroupRelayJobState::QueuedOffline {
@@ -11206,11 +11290,55 @@ impl HubEngine {
             })
     }
 
+    pub(crate) fn find_matching_node_for_main_session_direct_dm_bot_locked<'a>(
+        inner: &'a HubInner,
+        tenant_id: &str,
+        bot: &HubBotDirectoryItem,
+    ) -> Option<&'a HubExecutionNodeStatus> {
+        if !crate::availability::supports_local_main_session_direct_dm(&bot.provider_id)
+            || !bot.main_session_direct_dm_authorized
+            || bot.visibility_scope.as_deref() != Some("owner_only")
+        {
+            return None;
+        }
+        bot.execution_node_id
+            .as_deref()
+            .and_then(|nid| {
+                inner.event_log.execution_nodes.iter().find(|n| {
+                    n.tenant_id == tenant_id
+                        && n.node_id == nid
+                        && n.account_id == bot.route.account_id
+                        && n.main_session_direct_dm_bot_keys
+                            .iter()
+                            .any(|k| k == &bot.route_key)
+                })
+            })
+            .or_else(|| {
+                if bot.execution_node_id.is_some() {
+                    None
+                } else {
+                    inner.event_log.execution_nodes.iter().find(|n| {
+                        n.tenant_id == tenant_id
+                            && n.account_id == bot.route.account_id
+                            && n.main_session_direct_dm_bot_keys
+                                .iter()
+                                .any(|k| k == &bot.route_key)
+                    })
+                }
+            })
+    }
+
     pub(crate) fn find_matching_node_for_direct_dm_bot_locked<'a>(
         inner: &'a HubInner,
         tenant_id: &str,
         bot: &HubBotDirectoryItem,
     ) -> Option<&'a HubExecutionNodeStatus> {
+        if crate::availability::requires_main_session_for_direct_dm(&bot.provider_id) {
+            // P1-3: Main session NEVER falls back to exposed_bot_keys or direct_dm_bot_keys.
+            return Self::find_matching_node_for_main_session_direct_dm_bot_locked(
+                inner, tenant_id, bot,
+            );
+        }
         if !crate::availability::supports_local_direct_dm_relay(&bot.provider_id) {
             return None;
         }
@@ -11253,6 +11381,9 @@ impl HubEngine {
                         && n.account_id == bot.route.account_id
                         && (n.catalog_bot_keys.iter().any(|k| k == &bot.route_key)
                             || n.direct_dm_bot_keys.iter().any(|k| k == &bot.route_key)
+                            || n.main_session_direct_dm_bot_keys
+                                .iter()
+                                .any(|k| k == &bot.route_key)
                             || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
                 })
             })
@@ -11265,6 +11396,9 @@ impl HubEngine {
                             && n.account_id == bot.route.account_id
                             && (n.catalog_bot_keys.iter().any(|k| k == &bot.route_key)
                                 || n.direct_dm_bot_keys.iter().any(|k| k == &bot.route_key)
+                                || n.main_session_direct_dm_bot_keys
+                                    .iter()
+                                    .any(|k| k == &bot.route_key)
                                 || n.exposed_bot_keys.iter().any(|k| k == &bot.route_key))
                     })
                 }
@@ -11429,6 +11563,11 @@ impl HubEngine {
         item.effective_locality = Some(eff_loc.to_string());
         item.execution_capability = Some(exec_cap.to_string());
         item.direct_dm_capability = Some(direct_dm_cap.to_string());
+        item.isolated_fresh_session_supported =
+            crate::availability::resolve_isolated_fresh_session_supported(
+                &item.provider_id,
+                Some(&item.locality),
+            );
         if exec_cap == "catalog_only_manual_bridge" {
             // Server-authoritative enforcement: catalog-only local providers NEVER accept remote delegation
             item.accepts_delegation = false;
@@ -12009,6 +12148,9 @@ impl HubEngine {
                     b.display_name.clone(),
                     b.visibility_scope.clone(),
                     b.connector_state.clone(),
+                    b.execution_node_id.clone(),
+                    b.main_session_direct_dm_authorized,
+                    b.main_session_auth_version,
                 )
             });
         let (
@@ -12019,10 +12161,27 @@ impl HubEngine {
             prev_name,
             prev_scope,
             prev_conn_state,
+            prev_exec_node_id,
+            prev_main_auth,
+            prev_main_auth_ver,
             existed,
         ) = match existing_meta {
-            Some((av, role, gid, cv, dn, sc, cs)) => (av, role, gid, cv, Some(dn), sc, cs, true),
-            None => (None, None, None, inner.event_log.config_seq, None, None, None, false),
+            Some((av, role, gid, cv, dn, sc, cs, nid, ma, mav)) => {
+                (av, role, gid, cv, Some(dn), sc, cs, nid, ma, mav, true)
+            }
+            None => (
+                None,
+                None,
+                None,
+                inner.event_log.config_seq,
+                None,
+                None,
+                None,
+                None,
+                false,
+                0,
+                false,
+            ),
         };
         if let Some(expected_cv) = expected_config_version_opt {
             if existed && prev_cfg_ver > expected_cv {
@@ -12134,6 +12293,16 @@ impl HubEngine {
                 })
                 .map(|n| n.display_name.clone())
         });
+        let scope_widened_from_owner_only =
+            final_scope.as_deref() != Some("owner_only");
+        let node_rebound = existed && prev_exec_node_id != clean_node_id;
+        let should_revoke_main =
+            prev_main_auth && (scope_widened_from_owner_only || node_rebound || !is_enabled);
+        let isolated_fresh_supported =
+            crate::availability::resolve_isolated_fresh_session_supported(
+                provider_id,
+                Some(locality),
+            );
         let record = HubBotDirectoryItem {
             route,
             route_key: route_key.clone(),
@@ -12155,6 +12324,9 @@ impl HubEngine {
             connector_state: final_connector_state,
             execution_capability: Some(exec_cap.to_string()),
             direct_dm_capability: Some(direct_dm_cap.to_string()),
+            main_session_direct_dm_authorized: prev_main_auth,
+            main_session_auth_version: prev_main_auth_ver,
+            isolated_fresh_session_supported: isolated_fresh_supported,
             online_status: online_status_opt.unwrap_or("online").to_string(),
             capabilities: capabilities.unwrap_or_else(|| vec!["reasoning".to_string()]),
             accepts_delegation: enforced_accepts_delegation,
@@ -12186,8 +12358,33 @@ impl HubEngine {
             inner.event_log.bots.len() - 1
         };
 
+        // P1-1: Atomically revoke main-session authorization on scope widening, node rebind, or disable.
+        let main_revocation_staged = if should_revoke_main {
+            let reason = if node_rebound {
+                "bot_execution_node_rebound"
+            } else if scope_widened_from_owner_only {
+                "bot_scope_widened_on_register"
+            } else {
+                "bot_disabled_on_register"
+            };
+            Some(self.revoke_main_session_locked(
+                &mut inner,
+                &ctx.tenant_id,
+                &ctx.account_id,
+                &ctx.actor_id,
+                &ctx.device_id,
+                &route_key,
+                reason,
+                false,
+                now,
+            ))
+        } else {
+            None
+        };
+
+        let bot_after_revoke = inner.event_log.bots[pos].clone();
         let hydrated_for_event =
-            Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, &record);
+            Self::hydrate_bot_directory_item_locked(&inner, &ctx.tenant_id, &bot_after_revoke);
         let cfg_seq = self.project_bot_update_and_broadcast_locked(
             &mut inner,
             ctx,
@@ -12204,13 +12401,169 @@ impl HubEngine {
             &inner.event_log.bots[pos],
         );
         self.persist_event_log(&inner)?;
+        if let Some(staged) = main_revocation_staged {
+            for ev in &staged.hub_events {
+                self.broadcast_event_locked(&inner, ev);
+            }
+            for cfg_rec in &staged.config_events {
+                self.broadcast_config_event_locked(&inner, cfg_rec);
+            }
+        }
         Ok((out, cfg_seq))
     }
 
+    /// Unified write-lock revocation helper for Main Session Direct DM (`RHEA-919` P1-1).
+    /// Shared by PATCH (`update_bot_directory_metadata`), registration (`register_bot_with_metadata` /
+    /// `batch_register_bots`), bot disable/tombstone (`revoke_bot_directory_entry_with_options`),
+    /// and device revocation (`revoke_device`).
+    ///
+    /// Atomically under the caller's exclusive `inner` write lock:
+    /// 1. Sets `main_session_direct_dm_authorized = false` and increments `main_session_auth_version`;
+    /// 2. Prunes `route_key` from `execution_nodes[*].main_session_direct_dm_bot_keys`;
+    /// 3. Cancels all active & `QueuedOffline` `Main` relay jobs as `RevokedCancelled` (`MAIN_SESSION_AUTH_REVOKED`);
+    /// 4. Stages `account_only` `bot.updated` (when requested), `node.updated`, and `group_relay.job_updated` events.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn revoke_main_session_locked(
+        &self,
+        inner: &mut HubInner,
+        tenant_id: &str,
+        account_id: &str,
+        actor_id: &str,
+        device_id: &str,
+        route_key: &str,
+        reason: &str,
+        emit_bot_updated: bool,
+        now: i64,
+    ) -> MainSessionRevocationStaged {
+        let mut was_authorized = false;
+        let mut updated_bot_snap: Option<HubBotDirectoryItem> = None;
+        if let Some(bot) = inner
+            .event_log
+            .bots
+            .iter_mut()
+            .find(|b| b.tenant_id == tenant_id && b.route_key == route_key)
+        {
+            if bot.main_session_direct_dm_authorized {
+                was_authorized = true;
+                bot.main_session_direct_dm_authorized = false;
+                bot.main_session_auth_version = bot.main_session_auth_version.saturating_add(1);
+            }
+            updated_bot_snap = Some(bot.clone());
+        }
+
+        let mut pruned_node_keys: Vec<(usize, usize)> = Vec::new();
+        let mut pruned_nodes: Vec<(String, Vec<String>, Vec<String>, Vec<String>, Vec<String>)> =
+            Vec::new();
+        for (i, node) in inner.event_log.execution_nodes.iter_mut().enumerate() {
+            if node.tenant_id == tenant_id && node.account_id == account_id {
+                let before = node.main_session_direct_dm_bot_keys.len();
+                pruned_node_keys.extend(
+                    node.main_session_direct_dm_bot_keys
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, k)| *k == route_key)
+                        .map(|(k, _)| (i, k)),
+                );
+                node.main_session_direct_dm_bot_keys
+                    .retain(|k| k != route_key);
+                if node.main_session_direct_dm_bot_keys.len() != before {
+                    pruned_nodes.push((
+                        node.node_id.clone(),
+                        node.exposed_bot_keys.clone(),
+                        node.direct_dm_bot_keys.clone(),
+                        node.main_session_direct_dm_bot_keys.clone(),
+                        node.catalog_bot_keys.clone(),
+                    ));
+                }
+            }
+        }
+
+        let hub_events = Self::revoke_group_relay_jobs_matching_locked(
+            inner,
+            tenant_id,
+            now,
+            "MAIN_SESSION_AUTH_REVOKED",
+            reason,
+            |job| job.target_route_key == route_key && job.is_main_session(),
+        );
+
+        let mut config_events: Vec<ConfigSyncEventRecord> = Vec::new();
+        for (nid, exposed, direct_dm, main_dm, catalog) in &pruned_nodes {
+            let mut np = serde_json::Map::new();
+            np.insert("nodeId".into(), json!(nid));
+            np.insert("accountId".into(), json!(account_id));
+            np.insert("prunedBotRouteKey".into(), json!(route_key));
+            np.insert("exposedBotKeys".into(), json!(exposed));
+            np.insert("directDmBotKeys".into(), json!(direct_dm));
+            np.insert("mainSessionDirectDmBotKeys".into(), json!(main_dm));
+            np.insert("catalogBotKeys".into(), json!(catalog));
+            np.insert("reason".into(), json!(reason));
+            let (_, node_cfg_rec) = self.record_config_event_locked(
+                inner,
+                tenant_id,
+                account_id,
+                "account_only",
+                None,
+                "node",
+                "node.updated",
+                &format!("node:{}", nid),
+                actor_id,
+                device_id,
+                now,
+                np,
+                None,
+            );
+            config_events.push(node_cfg_rec);
+        }
+
+        let revoked = was_authorized || !pruned_nodes.is_empty() || !hub_events.is_empty();
+        if emit_bot_updated && revoked {
+            if let Some(ref bot_snap) = updated_bot_snap {
+                let mut bp = serde_json::Map::new();
+                bp.insert("route".into(), json!(bot_snap.route));
+                bp.insert("routeKey".into(), json!(bot_snap.route_key));
+                bp.insert(
+                    "mainSessionDirectDmAuthorized".into(),
+                    json!(bot_snap.main_session_direct_dm_authorized),
+                );
+                bp.insert(
+                    "mainSessionAuthVersion".into(),
+                    json!(bot_snap.main_session_auth_version),
+                );
+                bp.insert("reason".into(), json!(reason));
+                let (_, bot_cfg_rec) = self.record_config_event_locked(
+                    inner,
+                    tenant_id,
+                    account_id,
+                    "account_only",
+                    None,
+                    "bot",
+                    "bot.updated",
+                    &format!("bot:{}", bot_snap.route_key),
+                    actor_id,
+                    device_id,
+                    now,
+                    bp,
+                    None,
+                );
+                config_events.push(bot_cfg_rec);
+            }
+        }
+        if revoked {
+            self.relay_signal(tenant_id).notify_waiters();
+        }
+        MainSessionRevocationStaged {
+            hub_events,
+            config_events,
+            pruned_node_keys,
+        }
+    }
+
     /// Updates a registered Bot's shared metadata (displayName, avatar, role, groupId, enabled,
-    /// acceptsDelegation, capabilities, onlineStatus, visibilityScope, workspaceId) atomically,
-    /// triggering atomic revocation cascades when `enabled` becomes `false` or `visibilityScope`
-    /// narrows to `owner_only`, and broadcasting `bot.updated` / `bot.revoked` + `conversation.updated`.
+    /// acceptsDelegation, capabilities, onlineStatus, visibilityScope, workspaceId,
+    /// mainSessionDirectDmAuthorized) atomically, triggering atomic revocation cascades when
+    /// `enabled` becomes `false`, `mainSessionDirectDmAuthorized` becomes `false`, or
+    /// `visibilityScope` switches away from `owner_only`.
     pub fn update_bot_directory_metadata(
         &self,
         ctx: &RequestContext,
@@ -12218,6 +12571,39 @@ impl HubEngine {
         body: &Value,
         client_syncs_groups: bool,
     ) -> HubResult<(HubBotDirectoryItem, u64)> {
+        let main_auth_patch: Option<bool> = match body.get("mainSessionDirectDmAuthorized") {
+            None => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                return Err(HubError::invalid_input(
+                    "mainSessionDirectDmAuthorized must be a boolean",
+                ));
+            }
+        };
+        // P1-1: PATCH combining visibilityScope=shared_workspace with mainSessionDirectDmAuthorized=true
+        // MUST fail-closed with 403 MAIN_SESSION_SHARED_SCOPE_FORBIDDEN.
+        if main_auth_patch == Some(true)
+            && body
+                .get("visibilityScope")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                == Some("shared_workspace")
+        {
+            return Err(HubError::new(
+                "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN",
+                "mainSessionDirectDmAuthorized cannot be combined with shared_workspace visibilityScope",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        if main_auth_patch == Some(true)
+            && body.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+        {
+            return Err(HubError::new(
+                "MAIN_SESSION_NOT_AUTHORIZED",
+                "Cannot enable mainSessionDirectDmAuthorized while disabling the bot",
+                StatusCode::FORBIDDEN,
+            ));
+        }
         if body.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
             let revoke_res =
                 self.revoke_bot_directory_entry(ctx, route_key, Some("bot_disabled_via_patch"))?;
@@ -12267,6 +12653,7 @@ impl HubEngine {
         let prev_name = next.display_name.clone();
         let prev_scope = next.visibility_scope.clone();
         let prev_accepts_delegation = next.accepts_delegation;
+        let prev_main_auth = next.main_session_direct_dm_authorized;
         let mut narrowed_to_owner_only = false;
         // Only local Bots have a client that pushes names on its own.
         let user_rename =
@@ -12418,6 +12805,97 @@ impl HubEngine {
                 next.online_status = clean.to_string();
             }
         }
+        next.isolated_fresh_session_supported =
+            crate::availability::resolve_isolated_fresh_session_supported(
+                &next.provider_id,
+                Some(&next.locality),
+            );
+
+        // P1-1 & P1-2: Explicit per-bot Main Session Direct DM enable / revoke enforcement.
+        let mut revoke_main_session_reason: Option<&'static str> = None;
+        if main_auth_patch == Some(true) {
+            if next.visibility_scope.as_deref() != Some("owner_only") {
+                return Err(HubError::new(
+                    "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN",
+                    "Main session direct DM requires visibilityScope=owner_only",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if !next.enabled
+                || next.locality != "desktop_local_node"
+                || !crate::availability::supports_local_main_session_direct_dm(&next.provider_id)
+            {
+                return Err(HubError::new(
+                    "MAIN_SESSION_NOT_AUTHORIZED",
+                    "Target bot is not eligible for main session direct DM authorization",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if ctx.device_id.trim().is_empty() {
+                return Err(HubError::new(
+                    "MAIN_SESSION_NOT_AUTHORIZED",
+                    "Enabling main session direct DM requires an authenticated desktop device",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            // Verify caller device is active and is NOT a mobile/web/unknown platform.
+            Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+            let caller_device = inner
+                .security_state
+                .devices
+                .iter()
+                .find(|d| d.tenant_id == ctx.tenant_id && d.device_id == ctx.device_id);
+            let device_platform_ok = caller_device.is_some_and(|d| {
+                let p = d.platform.trim().to_ascii_lowercase();
+                !p.is_empty()
+                    && !matches!(
+                        p.as_str(),
+                        "web" | "android" | "ios" | "mobile" | "unknown"
+                    )
+            });
+            if !device_platform_ok {
+                return Err(HubError::new(
+                    "MAIN_SESSION_NOT_AUTHORIZED",
+                    "Main session direct DM can only be enabled from the bound desktop device",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            let Some(bound_nid) = next.execution_node_id.as_deref() else {
+                return Err(HubError::new(
+                    "MAIN_SESSION_NOT_AUTHORIZED",
+                    "Target bot has no bound executionNodeId",
+                    StatusCode::FORBIDDEN,
+                ));
+            };
+            let bound_node_ok = inner.event_log.execution_nodes.iter().any(|n| {
+                n.tenant_id == ctx.tenant_id
+                    && n.node_id == bound_nid
+                    && n.account_id == ctx.account_id
+                    && n.owner_id == ctx.actor_id
+                    && !n.device_id.is_empty()
+                    && n.device_id == ctx.device_id
+                    && n.status == "online"
+                    && now - n.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
+            });
+            if !bound_node_ok {
+                return Err(HubError::new(
+                    "MAIN_SESSION_NOT_AUTHORIZED",
+                    "Main session direct DM can only be enabled by the bot's online bound desktop node device",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            if !next.main_session_direct_dm_authorized {
+                next.main_session_direct_dm_authorized = true;
+                next.main_session_auth_version =
+                    next.main_session_auth_version.saturating_add(1);
+            }
+        } else if main_auth_patch == Some(false) {
+            // Revocation is allowed from any active authenticated device of the same owner/account.
+            revoke_main_session_reason = Some("main_session_auth_revoked_via_patch");
+        }
+        if next.visibility_scope.as_deref() != Some("owner_only") && prev_main_auth {
+            revoke_main_session_reason = Some("bot_scope_changed_to_shared_workspace");
+        }
         if let Some(caps) = body.get("capabilities").and_then(|v| v.as_array()) {
             let parsed: Vec<String> = caps
                 .iter()
@@ -12521,6 +12999,24 @@ impl HubEngine {
         let mut staged_config_events: Vec<ConfigSyncEventRecord> = Vec::new();
 
         inner.event_log.bots[pos] = next.clone();
+        if let Some(reason) = revoke_main_session_reason {
+            let main_staged = self.revoke_main_session_locked(
+                &mut inner,
+                &ctx.tenant_id,
+                &ctx.account_id,
+                &ctx.actor_id,
+                &ctx.device_id,
+                route_key,
+                reason,
+                false,
+                now,
+            );
+            undo.main_session_nodes
+                .extend(main_staged.pruned_node_keys);
+            staged_hub_events.extend(main_staged.hub_events);
+            staged_config_events.extend(main_staged.config_events);
+            next = inner.event_log.bots[pos].clone();
+        }
         if delegation_disabled {
             // Server-authoritative orthogonal teardown (`RHEA-789` Round 1 P0):
             // Prune ONLY `exposed_bot_keys` (NEVER `direct_dm_bot_keys` or `catalog_bot_keys`)
@@ -12942,6 +13438,18 @@ impl HubEngine {
             } else {
                 "collaborators"
             };
+            // P1-1: Atomically revoke main-session direct DM authorization before generic bot disable teardown.
+            let main_revoke_staged = self.revoke_main_session_locked(
+                &mut inner,
+                &ctx.tenant_id,
+                &ctx.account_id,
+                &ctx.actor_id,
+                &ctx.device_id,
+                route_key,
+                reason,
+                false,
+                now,
+            );
             {
                 let bot = &mut inner.event_log.bots[pos];
                 bot.enabled = false;
@@ -13015,9 +13523,16 @@ impl HubEngine {
                 &format!("Bot revoked ({})", reason),
                 |job| job.target_route_key == route_key,
             );
-            let revoked_group_relay_count = revoked_relay_events.len();
+            let revoked_group_relay_count =
+                main_revoke_staged.hub_events.len() + revoked_relay_events.len();
+            for ev in &main_revoke_staged.hub_events {
+                self.broadcast_event_locked(&inner, ev);
+            }
             for ev in &revoked_relay_events {
                 self.broadcast_event_locked(&inner, ev);
+            }
+            for cfg_rec in &main_revoke_staged.config_events {
+                self.broadcast_config_event_locked(&inner, cfg_rec);
             }
 
             // 4. Broadcast bot.revoked & node config.changed with strict audience isolation
@@ -13656,6 +14171,38 @@ impl HubEngine {
         authorized_workspaces_opt: Option<Vec<AuthorizedNodeWorkspace>>,
         relay_media_capabilities_opt: Option<RelayMediaCapabilities>,
     ) -> HubResult<HubExecutionNodeStatus> {
+        self.report_execution_node_status_v4(
+            ctx,
+            node_id,
+            display_name,
+            platform,
+            status,
+            exposed_bot_keys,
+            direct_dm_bot_keys,
+            Vec::new(),
+            catalog_bot_keys,
+            offline_reason,
+            authorized_workspaces_opt,
+            relay_media_capabilities_opt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_execution_node_status_v4(
+        &self,
+        ctx: &RequestContext,
+        node_id: &str,
+        display_name: &str,
+        platform: &str,
+        status: &str,
+        exposed_bot_keys: Vec<String>,
+        direct_dm_bot_keys: Vec<String>,
+        main_session_direct_dm_bot_keys: Vec<String>,
+        catalog_bot_keys: Vec<String>,
+        offline_reason: Option<String>,
+        authorized_workspaces_opt: Option<Vec<AuthorizedNodeWorkspace>>,
+        relay_media_capabilities_opt: Option<RelayMediaCapabilities>,
+    ) -> HubResult<HubExecutionNodeStatus> {
         let nid = node_id.trim();
         if !is_valid_entity_id(nid) {
             return Err(HubError::invalid_input("Invalid execution nodeId"));
@@ -13689,6 +14236,8 @@ impl HubEngine {
 
         let mut deduped_exposed_keys: Vec<String> = Vec::with_capacity(exposed_bot_keys.len());
         let mut deduped_direct_dm_keys: Vec<String> = Vec::with_capacity(direct_dm_bot_keys.len());
+        let mut deduped_main_session_keys: Vec<String> =
+            Vec::with_capacity(main_session_direct_dm_bot_keys.len());
         let mut deduped_catalog_keys: Vec<String> = Vec::with_capacity(catalog_bot_keys.len());
         for raw_k in catalog_bot_keys {
             let clean_k = raw_k.trim().to_string();
@@ -13700,19 +14249,42 @@ impl HubEngine {
                 deduped_catalog_keys.push(clean_k);
             }
         }
+        for raw_k in main_session_direct_dm_bot_keys {
+            let clean_k = raw_k.trim().to_string();
+            if clean_k.is_empty() {
+                continue;
+            }
+            assert_no_secrets(&clean_k, None)?;
+            let provider_from_key = clean_k.split("::").nth(1).unwrap_or("");
+            if !provider_from_key.is_empty()
+                && !crate::availability::supports_local_main_session_direct_dm(provider_from_key)
+            {
+                if !deduped_catalog_keys.contains(&clean_k) {
+                    deduped_catalog_keys.push(clean_k);
+                }
+                continue;
+            }
+            if !deduped_main_session_keys.contains(&clean_k) {
+                deduped_main_session_keys.push(clean_k.clone());
+            }
+            if !deduped_catalog_keys.contains(&clean_k) {
+                deduped_catalog_keys.push(clean_k);
+            }
+        }
         for raw_k in direct_dm_bot_keys {
             let clean_k = raw_k.trim().to_string();
             if clean_k.is_empty() {
                 continue;
             }
             assert_no_secrets(&clean_k, None)?;
-            // Server-authoritative enforcement (`RHEA-769` P1-2): ONLY providers verified for
-            // Direct DM Local Relay (`gemini-web`, `grok`, `meta-muse`) may appear in
-            // `direct_dm_bot_keys`; `dot` (Calpico) and other unverified providers are downgraded
-            // to `catalog_bot_keys` only!
+            // Server-authoritative enforcement (`RHEA-769` P1-2 / `RHEA-923` P1-3):
+            // ONLY isolated fresh-session Direct DM providers (`gemini-web`, `meta-muse`) may appear
+            // in `direct_dm_bot_keys`; `grok` (main-session-only) and unverified providers are downgraded
+            // to `catalog_bot_keys` only.
             let provider_from_key = clean_k.split("::").nth(1).unwrap_or("");
             if !provider_from_key.is_empty()
-                && !crate::availability::supports_local_direct_dm_relay(provider_from_key)
+                && (!crate::availability::supports_local_direct_dm_relay(provider_from_key)
+                    || crate::availability::requires_main_session_for_direct_dm(provider_from_key))
             {
                 if !deduped_catalog_keys.contains(&clean_k) {
                     deduped_catalog_keys.push(clean_k);
@@ -13772,6 +14344,28 @@ impl HubEngine {
                 None => true,
             }
         };
+        // P1-4: Any key whose Hub `main_session_direct_dm_authorized` is false (or non-owner_only /
+        // disabled / different account / different node) MUST be stripped from `main_session_direct_dm_bot_keys`.
+        let main_session_allowed = |inner: &HubInner, k: &str| {
+            inner
+                .event_log
+                .bots
+                .iter()
+                .find(|b| b.tenant_id == ctx.tenant_id && b.route_key == k)
+                .is_some_and(|bot| {
+                    bot.enabled
+                        && bot.route.account_id == ctx.account_id
+                        && bot.visibility_scope.as_deref() == Some("owner_only")
+                        && bot.main_session_direct_dm_authorized
+                        && crate::availability::supports_local_main_session_direct_dm(
+                            &bot.provider_id,
+                        )
+                        && bot
+                            .execution_node_id
+                            .as_deref()
+                            .is_none_or(|enid| enid == nid)
+                })
+        };
         // A renewal changes only the live timestamp. Re-evaluate the gate under
         // the exclusive lock on any difference (including ownership/capability).
         if status == "online" {
@@ -13791,6 +14385,9 @@ impl HubEngine {
                     && n.offline_reason == offline_reason
                     && n.catalog_bot_keys == deduped_catalog_keys
                     && n.direct_dm_bot_keys == deduped_direct_dm_keys
+                    && n.main_session_direct_dm_bot_keys
+                        .iter()
+                        .eq(deduped_main_session_keys.iter().filter(|k| main_session_allowed(&inner, k)))
                     && n.exposed_bot_keys.iter().eq(deduped_exposed_keys.iter().filter(|k| allowed(&inner, k)))
                     && (validated_workspaces.is_empty() || n.authorized_workspaces == validated_workspaces)
                     && (relay_media_capabilities_opt.is_none() || n.relay_media_capabilities == relay_media_capabilities_opt))
@@ -13808,12 +14405,14 @@ impl HubEngine {
             self.reconcile_pending_compensation_locked(&mut inner)?;
             let now = now_ms();
             deduped_exposed_keys.retain(|k| allowed(&inner, k));
+            deduped_main_session_keys.retain(|k| main_session_allowed(&inner, k));
 
             let (
                 existing_workspaces,
                 existing_relay_media_caps,
                 prev_exposed_keys,
                 prev_direct_dm_keys,
+                prev_main_session_keys,
             ) = inner
                 .event_log
                 .execution_nodes
@@ -13825,9 +14424,10 @@ impl HubEngine {
                         n.relay_media_capabilities.clone(),
                         n.exposed_bot_keys.clone(),
                         n.direct_dm_bot_keys.clone(),
+                        n.main_session_direct_dm_bot_keys.clone(),
                     )
                 })
-                .unwrap_or((Vec::new(), None, Vec::new(), Vec::new()));
+                .unwrap_or((Vec::new(), None, Vec::new(), Vec::new(), Vec::new()));
 
             let removed_keys: Vec<String> = prev_exposed_keys
                 .into_iter()
@@ -13836,6 +14436,10 @@ impl HubEngine {
             let removed_direct_dm_keys: Vec<String> = prev_direct_dm_keys
                 .into_iter()
                 .filter(|k| !deduped_direct_dm_keys.contains(k) && !deduped_exposed_keys.contains(k))
+                .collect();
+            let removed_main_session_keys: Vec<String> = prev_main_session_keys
+                .into_iter()
+                .filter(|k| !deduped_main_session_keys.contains(k))
                 .collect();
 
             let rec = HubExecutionNodeStatus {
@@ -13850,6 +14454,7 @@ impl HubEngine {
                 status: status.to_string(),
                 exposed_bot_keys: deduped_exposed_keys,
                 direct_dm_bot_keys: deduped_direct_dm_keys,
+                main_session_direct_dm_bot_keys: deduped_main_session_keys,
                 catalog_bot_keys: deduped_catalog_keys,
                 last_heartbeat_at_ms: now,
                 live_heartbeat: Default::default(),
@@ -13910,7 +14515,29 @@ impl HubEngine {
                     "Bot removed from execution node directDmBotKeys",
                     |job| {
                         job.job_purpose == RelayJobPurpose::DirectDm
+                            && !job.is_main_session()
                             && removed_direct_dm_keys
+                                .iter()
+                                .any(|k| k == &job.target_route_key)
+                            && (job.execution_node_id == nid
+                                || job.claimed_node_id.as_deref() == Some(nid))
+                    },
+                );
+                for ev in &revoked_evs {
+                    self.broadcast_event_locked(&inner, ev);
+                }
+            }
+            if !removed_main_session_keys.is_empty() {
+                let revoked_evs = Self::revoke_group_relay_jobs_matching_locked(
+                    &mut inner,
+                    &ctx.tenant_id,
+                    now,
+                    "MAIN_SESSION_AUTH_REVOKED",
+                    "Bot removed from execution node mainSessionDirectDmBotKeys",
+                    |job| {
+                        job.job_purpose == RelayJobPurpose::DirectDm
+                            && job.is_main_session()
+                            && removed_main_session_keys
                                 .iter()
                                 .any(|k| k == &job.target_route_key)
                             && (job.execution_node_id == nid
@@ -13975,6 +14602,10 @@ impl HubEngine {
             node_payload.insert("lastHeartbeatAtMs".into(), json!(rec.last_heartbeat_at_ms));
             node_payload.insert("exposedBotKeys".into(), json!(rec.exposed_bot_keys));
             node_payload.insert("directDmBotKeys".into(), json!(rec.direct_dm_bot_keys));
+            node_payload.insert(
+                "mainSessionDirectDmBotKeys".into(),
+                json!(rec.main_session_direct_dm_bot_keys),
+            );
             node_payload.insert("catalogBotKeys".into(), json!(rec.catalog_bot_keys));
             if let Some(ref or) = rec.offline_reason {
                 node_payload.insert("offlineReason".into(), json!(or));
@@ -13990,6 +14621,7 @@ impl HubEngine {
                 let mut cnp = node_payload.clone();
                 cnp.insert("exposedBotKeys".into(), json!(shared_exposed));
                 cnp.insert("directDmBotKeys".into(), json!(shared_direct_dm));
+                cnp.remove("mainSessionDirectDmBotKeys");
                 cnp.insert("catalogBotKeys".into(), json!(shared_catalog));
                 Some(cnp)
             };
@@ -14596,6 +15228,7 @@ impl HubEngine {
                         &cloned.account_id,
                         &cloned.direct_dm_bot_keys,
                     );
+                    cloned.main_session_direct_dm_bot_keys.clear();
                     cloned.catalog_bot_keys = Self::filter_shared_exposed_bot_keys_locked(
                         &inner,
                         &ctx.tenant_id,
@@ -14709,6 +15342,7 @@ impl HubEngine {
                 relay_state: None,
                 expires_at_ms: None,
                 job_purpose: Some(purpose.as_str().to_string()),
+                session_kind: None,
                 offline_queue_policy: None,
                 queueable_hint: None,
                 error_code: None,
@@ -14716,9 +15350,23 @@ impl HubEngine {
                 closed_platform_collab_capability: None,
             };
         }
-        // Orthogonal capability gate (`RHEA-769` P1-2 / `RHEA-789` Round 1 P0):
+        // Orthogonal capability gate (`RHEA-769` P1-2 / `RHEA-789` Round 1 P0 / `RHEA-923`):
         // - DirectDm uses `resolve_direct_dm_execution_capability` (`gemini-web`, `grok`, `meta-muse`)
+        //   with explicit per-bot `main_session_direct_dm_authorized` + `owner_only` for `grok`
         // - GroupChatRelay / AutoFriendCollab uses `resolve_execution_capability` + `bot.accepts_delegation == true`
+        let requires_main = purpose == RelayJobPurpose::DirectDm
+            && crate::availability::requires_main_session_for_direct_dm(&bot.provider_id);
+        let receipt_session_kind = if purpose == RelayJobPurpose::DirectDm {
+            if requires_main {
+                Some(RelaySessionKind::Main)
+            } else if crate::availability::supports_local_isolated_fresh_session(&bot.provider_id) {
+                Some(RelaySessionKind::Named)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let exec_cap = match purpose {
             RelayJobPurpose::DirectDm => crate::availability::resolve_direct_dm_execution_capability(
                 &bot.provider_id,
@@ -14768,12 +15416,86 @@ impl HubEngine {
                 relay_state: None,
                 expires_at_ms: None,
                 job_purpose: Some(purpose.as_str().to_string()),
+                session_kind: None,
                 offline_queue_policy: None,
                 queueable_hint: None,
                 error_code: Some(err_code.to_string()),
                 error_message: Some(err_msg.to_string()),
                 closed_platform_collab_capability: Some(json!(cap)),
             };
+        }
+
+        if requires_main {
+            if bot.visibility_scope.as_deref() != Some("owner_only") {
+                let cap = crate::availability::capability(
+                    &bot.provider_id,
+                    tier,
+                    eff_loc,
+                    false,
+                    false,
+                );
+                return HubBotRouteReceipt {
+                    route: bot.route.clone(),
+                    route_key: bot.route_key.clone(),
+                    display_name: bot.display_name.clone(),
+                    account_alias: bot.account_alias.clone(),
+                    provider_id: bot.provider_id.clone(),
+                    locality: bot.locality.clone(),
+                    effective_locality: Some(eff_loc.to_string()),
+                    execution_node_id: bot.execution_node_id.clone(),
+                    node_display_name: ndn,
+                    delivery_status: "capability_restricted".to_string(),
+                    queueable: false,
+                    relay_job_id: None,
+                    relay_state: None,
+                    expires_at_ms: None,
+                    job_purpose: Some(purpose.as_str().to_string()),
+                    session_kind: receipt_session_kind,
+                    offline_queue_policy: None,
+                    queueable_hint: None,
+                    error_code: Some("MAIN_SESSION_SHARED_SCOPE_FORBIDDEN".to_string()),
+                    error_message: Some(
+                        "Main session direct DM is forbidden when visibilityScope is not owner_only"
+                            .to_string(),
+                    ),
+                    closed_platform_collab_capability: Some(json!(cap)),
+                };
+            }
+            if !bot.main_session_direct_dm_authorized {
+                let cap = crate::availability::capability(
+                    &bot.provider_id,
+                    tier,
+                    eff_loc,
+                    false,
+                    false,
+                );
+                return HubBotRouteReceipt {
+                    route: bot.route.clone(),
+                    route_key: bot.route_key.clone(),
+                    display_name: bot.display_name.clone(),
+                    account_alias: bot.account_alias.clone(),
+                    provider_id: bot.provider_id.clone(),
+                    locality: bot.locality.clone(),
+                    effective_locality: Some(eff_loc.to_string()),
+                    execution_node_id: bot.execution_node_id.clone(),
+                    node_display_name: ndn,
+                    delivery_status: "capability_restricted".to_string(),
+                    queueable: false,
+                    relay_job_id: None,
+                    relay_state: None,
+                    expires_at_ms: None,
+                    job_purpose: Some(purpose.as_str().to_string()),
+                    session_kind: receipt_session_kind,
+                    offline_queue_policy: None,
+                    queueable_hint: None,
+                    error_code: Some("MAIN_SESSION_NOT_AUTHORIZED".to_string()),
+                    error_message: Some(
+                        "Main session direct DM is not authorized for this bot; enable it on the bound desktop node first"
+                            .to_string(),
+                    ),
+                    closed_platform_collab_capability: Some(json!(cap)),
+                };
+            }
         }
 
         if matches!(
@@ -14804,6 +15526,7 @@ impl HubEngine {
                 relay_state: None,
                 expires_at_ms: None,
                 job_purpose: Some(purpose.as_str().to_string()),
+                session_kind: None,
                 offline_queue_policy: None,
                 queueable_hint: None,
                 error_code: Some("DELEGATION_DISABLED".to_string()),
@@ -14852,6 +15575,7 @@ impl HubEngine {
                 relay_state: None,
                 expires_at_ms: None,
                 job_purpose: Some(purpose.as_str().to_string()),
+                session_kind: receipt_session_kind,
                 offline_queue_policy: None,
                 queueable_hint: None,
                 error_code: Some(err_code.to_string()),
@@ -14905,6 +15629,7 @@ impl HubEngine {
                 relay_state: None,
                 expires_at_ms: None,
                 job_purpose: Some(purpose.as_str().to_string()),
+                session_kind: receipt_session_kind,
                 offline_queue_policy: None,
                 queueable_hint: None,
                 error_code: None,
@@ -14951,6 +15676,7 @@ impl HubEngine {
                 relay_state: None,
                 expires_at_ms: None,
                 job_purpose: Some(purpose.as_str().to_string()),
+                session_kind: receipt_session_kind,
                 offline_queue_policy: None,
                 queueable_hint: Some(
                     "Execution node is offline. Confirm and resubmit with offlineQueuePolicy=\"queue_cancellable\" to queue for up to 15 minutes."
@@ -15118,6 +15844,61 @@ impl HubEngine {
                 .cloned()
                 .ok_or_else(|| HubError::not_found(format!("Bot not found: {}", r.route_key())))?;
             Self::authorize_bot_target_in_conversation_locked(&inner, ctx, &conv_snap, &bot)?;
+            // P1-6: For Main-session Direct DM targets, enforce real human-authored sourceMessageId,
+            // forbid any prompt/text override, and enforce canonical DM primary-bot binding.
+            let is_main_dm_target = job_purpose == RelayJobPurpose::DirectDm
+                && crate::availability::requires_main_session_for_direct_dm(&bot.provider_id);
+            if is_main_dm_target {
+                if prompt_opt.map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    return Err(HubError::new(
+                        "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                        "Main session direct DM dispatch forbids prompt/text override; text must come from stored sourceMessageId",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+                let Some(src_mid) = source_message_id_opt
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(HubError::new(
+                        "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                        "Main session direct DM dispatch requires a human-authored sourceMessageId",
+                        StatusCode::FORBIDDEN,
+                    ));
+                };
+                if conv_snap.kind != "dm"
+                    || !conv_snap.direct_dm_canonical
+                    || conv_snap
+                        .primary_bot_route
+                        .as_ref()
+                        .map(|pr| pr.route_key())
+                        .as_deref()
+                        != Some(bot.route_key.as_str())
+                {
+                    return Err(HubError::new(
+                        "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                        "Main session direct DM dispatch requires the target bot's own canonical DM",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+                let msg_key = conv_composite_key(&ctx.tenant_id, conversation_id);
+                let human_source_ok = inner
+                    .event_log
+                    .messages_by_conversation
+                    .get(&msg_key)
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|m| m.message_id == src_mid && m.status == "active")
+                    })
+                    .is_some_and(|m| m.author_kind != "bot" && m.author_id == ctx.actor_id);
+                if !human_source_ok {
+                    return Err(HubError::new(
+                        "MAIN_SESSION_AUTOMATION_FORBIDDEN",
+                        "Main session direct DM dispatch requires a stored message authored by the human caller",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            }
             let mut receipt = Self::build_routing_receipt_for_purpose_locked(
                 &inner,
                 &ctx.tenant_id,
@@ -15154,6 +15935,7 @@ impl HubEngine {
                     offline_queue_policy,
                     effective_offline_ttl_ms,
                     now,
+                    None,
                     None,
                 )?;
                 if job.state == GroupRelayJobState::QueuedOffline {
@@ -15192,6 +15974,15 @@ impl HubEngine {
             {
                 let code = if receipts
                     .iter()
+                    .all(|r| r.error_code.as_deref() == Some("MAIN_SESSION_NOT_AUTHORIZED"))
+                {
+                    "MAIN_SESSION_NOT_AUTHORIZED"
+                } else if receipts.iter().all(|r| {
+                    r.error_code.as_deref() == Some("MAIN_SESSION_SHARED_SCOPE_FORBIDDEN")
+                }) {
+                    "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN"
+                } else if receipts
+                    .iter()
                     .all(|r| r.error_code.as_deref() == Some("DELEGATION_DISABLED"))
                 {
                     "DELEGATION_DISABLED"
@@ -15205,7 +15996,11 @@ impl HubEngine {
                 };
                 return Err(HubError::with_details(
                     code,
-                    if code == "DELEGATION_DISABLED" {
+                    if code == "MAIN_SESSION_NOT_AUTHORIZED" {
+                        "Target bot requires explicit per-bot main-session direct DM authorization on its desktop node"
+                    } else if code == "MAIN_SESSION_SHARED_SCOPE_FORBIDDEN" {
+                        "Main session direct DM is forbidden for shared_workspace bots"
+                    } else if code == "DELEGATION_DISABLED" {
                         "All target bots have group/autonomous collaboration disabled (acceptsDelegation=false)"
                     } else {
                         "All target bots lack verified isolated remote execution capability"
@@ -15700,6 +16495,13 @@ impl HubEngine {
             connector_state: None,
             execution_capability: Some(exec_cap.to_string()),
             direct_dm_capability: Some(direct_dm_cap.to_string()),
+            main_session_direct_dm_authorized: false,
+            main_session_auth_version: 0,
+            isolated_fresh_session_supported:
+                crate::availability::resolve_isolated_fresh_session_supported(
+                    provider_id,
+                    Some(locality),
+                ),
             online_status: online_status.to_string(),
             capabilities,
             accepts_delegation: enforced_accepts_delegation,
@@ -15788,12 +16590,26 @@ impl HubEngine {
         if let Some(ref dc) = bot.direct_dm_capability {
             owner_payload.insert("directDmCapability".into(), json!(dc));
         }
+        owner_payload.insert(
+            "mainSessionDirectDmAuthorized".into(),
+            json!(bot.main_session_direct_dm_authorized),
+        );
+        owner_payload.insert(
+            "mainSessionAuthVersion".into(),
+            json!(bot.main_session_auth_version),
+        );
+        if let Some(iso) = bot.isolated_fresh_session_supported {
+            owner_payload.insert("isolatedFreshSessionSupported".into(), json!(iso));
+        }
         owner_payload.insert("disambiguationLabel".into(), json!(bot.disambiguation_label));
         owner_payload.insert("capabilities".into(), json!(bot.capabilities));
 
-        // Collaborator payload strictly strips private model/systemInstruction/fingerprint/endpoint details
+        // Collaborator payload strictly strips private model/systemInstruction/fingerprint/endpoint
+        // and owner-only main-session authorization details.
         let mut collab_payload = owner_payload.clone();
         collab_payload.remove("groupId");
+        collab_payload.remove("mainSessionDirectDmAuthorized");
+        collab_payload.remove("mainSessionAuthVersion");
 
         if let Some(cv) = connector_view {
             owner_payload.insert("connectorId".into(), json!(cv.connector_id));
@@ -21747,6 +22563,7 @@ impl HubEngine {
                 last_processed_message_id: Some(in_msg_id.clone()),
                 thread_cursors: None,
                 provider_session_id: updated_thread.collab_provider_session_id.clone(),
+                session_kind: None,
                 provider_session_scope: None,
                 provider_session_generation: existing_gen,
                 session_mode: session_mode.to_string(),
@@ -22330,6 +23147,7 @@ impl HubEngine {
                 last_processed_message_id: None,
                 thread_cursors: None,
                 provider_session_id: None,
+                session_kind: None,
                 provider_session_scope: None,
                 provider_session_generation: 1,
                 session_mode: "stateful".to_string(),

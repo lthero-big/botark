@@ -703,6 +703,8 @@ export interface SyncCursorResponse {
 /* 4-Layer Context Isolation & Context Compiler Contracts                     */
 /* -------------------------------------------------------------------------- */
 
+export type RelaySessionKind = 'named' | 'main'
+
 export interface BotConversationCursor {
   conversationId: string
   botId: string
@@ -712,6 +714,8 @@ export interface BotConversationCursor {
   /** Independent cursors per isolated (`thread_only`) thread so thread turns never advance main seq. */
   threadCursors?: Readonly<Record<string, ConversationSeq>>
   providerSessionId?: string
+  readonly sessionKind?: RelaySessionKind
+  readonly providerSessionScope?: string
   providerSessionGeneration: number
   sessionMode: ProviderSessionMode
   briefVersionSeen?: number
@@ -1652,6 +1656,7 @@ export interface HubExecutionNodeStatus {
   readonly catalogBotKeys?: readonly string[]
   readonly exposedBotKeys: readonly string[]
   readonly directDmBotKeys?: readonly string[]
+  readonly mainSessionDirectDmBotKeys?: readonly string[]
   readonly lastHeartbeatAtMs: number
   readonly offlineReason?: string
   readonly relayMediaCapabilities?: {
@@ -1684,6 +1689,9 @@ export interface HubBotDirectoryItem {
   readonly connectorState?: 'ready' | 'login_required' | 'auth_expired' | 'error' | 'unknown'
   readonly executionCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
   readonly directDmCapability?: 'cloud_direct' | 'private_gateway' | 'remote_isolated_relay' | 'catalog_only_manual_bridge'
+  readonly mainSessionDirectDmAuthorized?: boolean
+  readonly mainSessionAuthVersion?: number
+  readonly isolatedFreshSessionSupported?: boolean
   readonly nodeDisplayName?: string
   readonly effectiveLocality?: string
   readonly visibilityScope?: 'owner_only' | 'shared_workspace'

@@ -708,6 +708,7 @@ fn t8_golden_vectors_hashes_surfaces_fsm_ws_whitelist_and_restart_convergence() 
                     last_processed_message_id: None,
                     thread_cursors: None,
                     provider_session_id: None,
+                    session_kind: None,
                     provider_session_scope: None,
                     provider_session_generation: 1,
                     session_mode: "stateless".into(),
