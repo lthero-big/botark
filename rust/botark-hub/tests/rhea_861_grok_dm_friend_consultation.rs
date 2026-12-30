@@ -2213,3 +2213,210 @@ async fn a_turn_does_not_store_a_card_that_is_already_deleted() {
     assert_eq!(h.bot.requests.lock().unwrap().len(), before, "nobody is asked again");
     check(&env);
 }
+
+/// ① Neither the first answer to a DELETE nor a repeated one shows anything of the card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_answer_to_a_delete_shows_nothing_of_the_card() {
+    let env = Env::new().await;
+    let h = env.helper().await;
+    let file = env.upload(&env.conv, "DELFILE.png").await;
+    *env.gemini.script.lock().unwrap() = Some("DELANSWER 回答".into());
+    let (_, asked) = env.ask_with(json!({
+        "text": "DELQUESTION 是什么", "consultTargets": [Env::key("gemini-main")], "attachmentIds": [file]
+    })).await;
+    let asked = env.done(&env.conv, &asked).await;
+    let suggested = env.suggestion(&h, "DELQUESTION 是什么").await;
+    for word in ["DELQUESTION", "DELFILE", "DELANSWER"] {
+        assert!(asked.to_string().contains(word), "{word}: {asked}");
+    }
+    for (conv, card) in [(&env.conv, &asked), (&h.conv, &suggested)] {
+        let binding = consult(card)["binding"].as_str().filter(|b| !b.is_empty()).unwrap().to_string();
+        for repeated in [false, true] {
+            let (st, v) = env.try_delete(conv, &card["messageId"]).await;
+            assert_eq!((st, v["data"]["status"].as_str(), v["deduplicated"].as_bool()), (200, Some("deleted"), Some(repeated)), "{v}");
+            let raw = v.to_string();
+            for word in ["DELQUESTION", "DELFILE", "DELANSWER", "binding", binding.as_str()] {
+                assert!(!raw.contains(word), "repeated: {repeated}: {word} in {raw}");
+            }
+        }
+    }
+}
+
+/// ② A deletion whose first save fails has not happened. Whatever is written afterwards, the card
+/// is whole or gone, never an active card without its content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn other_writes_after_a_failed_deletion_never_save_half_a_card() {
+    let mut env = Env::new().await;
+    let h = env.helper().await;
+    let path = format!("/conversations/{}/messages", env.conv);
+    let mut n = 0;
+    for write in ["post", "edit"] {
+        for then in ["log fails again", "texts fail", "succeeds"] {
+            n += 1;
+            let case = format!("{write}, {then}");
+            let plain = format!("msg_r885_between_{n}");
+            let body = |id: &str| json!({"messageId": id, "text": "普通消息", "mentions": []});
+            assert_eq!(env.post(&env.web, &path, body(&plain)).await.0, 201);
+            *env.gemini.script.lock().unwrap() = Some(format!("PNG WHOLEA{n}"));
+            let card = env.suggestion(&h, &format!("WHOLEQ{n} 是什么")).await;
+            assert_eq!(env.confirm(&card).await.0, 200);
+            let done = env.done(&h.conv, &card).await;
+            let file = done["attachments"][0]["attachmentId"].as_str().unwrap().to_string();
+            let id = card["messageId"].as_str().unwrap().to_string();
+
+            // The card with its run, its stored answer, its texts and its file, in memory and on the disk.
+            let whole = async |env: &Env, when: &str| {
+                assert_eq!(env.card(&h.conv, &card["messageId"]).await, done, "{case}, {when}");
+                let log = env.disk().load_event_log().unwrap().unwrap();
+                let slots = env.disk().load_content_slots().unwrap().unwrap();
+                let rec = log.messages_by_conversation.values().flatten().find(|m| m.message_id == id).unwrap();
+                assert_eq!(rec.status, "active", "{case}, {when}");
+                for slot in [rec.current_content_slot_id.clone(), format!("{}#card", rec.current_content_slot_id)] {
+                    assert!(slots.slots.contains_key(&slot), "{case}, {when}: an active card without its content");
+                }
+                assert!(log.collab_runs.iter().any(|r| r.core_question.contains(&format!("WHOLEQ{n}")) && r.reply_summary.is_some()), "{case}, {when}");
+                assert!(log.connector_run_dedup_ledger.values().any(|e| {
+                    e.message_id.as_ref() == Some(&id) && e.final_text.as_ref().is_some_and(|t| t.contains(&format!("WHOLEQ{n}")))
+                }), "{case}, {when}");
+                assert!(log.pending_deletes.is_empty(), "{case}, {when}");
+                assert!(env.disk().list_attachment_blob_ids().unwrap().contains(&file), "{case}, {when}");
+            };
+
+            env.refuse_saves(|_| true);
+            assert_eq!(env.try_delete(&h.conv, &card["messageId"]).await.0, 500, "{case}");
+            match then {
+                "texts fail" => {
+                    env.allow_saves();
+                    env.refuse.texts.store(true, Ordering::SeqCst);
+                }
+                "succeeds" => env.allow_saves(),
+                // Texts are saved, the log is not: the same as a stop between the two.
+                _ => {}
+            }
+            let st = if write == "post" {
+                env.post(&env.web, &path, body(&format!("{plain}_new"))).await.0
+            } else {
+                let url = format!("{}/api/hub/v1{path}/{plain}", env.base);
+                send_as(&env.client, reqwest::Method::PATCH, url, &env.web, json!({"text": "改过", "expectedVersion": 1})).await.0
+            };
+            assert_eq!(st < 300, then == "succeeds", "{case}: {st}");
+            whole(&env, "after the other write").await;
+            env.restart_after(|e| e.allow_saves()).await;
+            whole(&env, "after a cold start").await;
+
+            env.delete(&h.conv, &card["messageId"]).await;
+            for when in ["deleted", "after another start"] {
+                let log = env.disk().load_event_log().unwrap().unwrap();
+                let slots = env.disk().load_content_slots().unwrap();
+                let raw = json!([log, slots, env.messages(&h.conv).await]).to_string();
+                assert!(!raw.contains(&format!("WHOLEQ{n}")) && !raw.contains(&format!("WHOLEA{n}")), "{case}, {when}");
+                assert!(log.pending_deletes.is_empty(), "{case}, {when}");
+                assert!(!env.disk().list_attachment_blob_ids().unwrap().contains(&file), "{case}, {when}");
+                env.restart().await;
+            }
+        }
+    }
+    assert_eq!(env.calls(), n);
+}
+
+/// ③ A file that came in after the deletion belongs to the card: its DELETE fails until it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_is_not_done_while_a_late_file_is_left() {
+    let mut env = Env::new().await;
+    let h = env.helper().await;
+    *env.gemini.script.lock().unwrap() = Some("PNG LATEFILE".into());
+    for restart in [false, true] {
+        env.gemini.delay_ms.store(60_000, Ordering::SeqCst);
+        let calls = env.calls();
+        let card = env.suggestion(&h, "LATEFILE").await;
+        assert_eq!(env.confirm(&card).await.0, 200);
+        env.wait_until("the call", |e| e.calls() == calls + 1).await;
+        env.delete(&h.conv, &card["messageId"]).await;
+        env.refuse.files.store(true, Ordering::SeqCst);
+        env.gemini.delay_ms.store(0, Ordering::SeqCst);
+        env.wait_until("the late file", |e| e.hub().inner.read().unwrap().event_log.pending_deletes.len() == 1).await;
+        if restart {
+            // The files still cannot be deleted when the Hub starts.
+            env.restart().await;
+        }
+        for _ in 0..2 {
+            assert_eq!(env.disk().list_attachment_blob_ids().unwrap().len(), 1);
+            let (st, v) = env.try_delete(&h.conv, &card["messageId"]).await;
+            assert_eq!(st, 500, "restart: {restart}: a file of this card is still on the disk: {v}");
+        }
+        env.allow_saves();
+        env.delete(&h.conv, &card["messageId"]).await;
+        assert!(env.disk().list_attachment_blob_ids().unwrap().is_empty(), "restart: {restart}");
+        assert!(env.disk().load_event_log().unwrap().unwrap().pending_deletes.is_empty(), "restart: {restart}");
+    }
+}
+
+/// ④ A turn without a trigger message has no stored answer, but it still answers its caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_without_a_trigger_message_does_not_answer_with_a_deleted_card() {
+    let mut env = Env::new().await;
+    let h = env.helper().await;
+    env.suggestion(&h, "先来一个").await;
+    let ctx = env.ctx();
+    let mut hit = None;
+    // The deletion waits for the lock while the card is saved. It nearly always gets it before the
+    // turn saves its cursor, which is before the turn answers. Only such a try counts.
+    for n in 0..40 {
+        let word = format!("NOTRIGGER{n}Q");
+        let answer = json!({"targets": ["Gemini Main"], "question": word});
+        *h.bot.script.lock().unwrap() = Some(format!("好的\n[[BOTARK_FRIEND_DM]]\n{answer}\n[[/BOTARK_FRIEND_DM]]"));
+        let known: std::collections::HashSet<String> = env.hub().inner.read().unwrap()
+            .event_log.messages_by_conversation.values().flatten().map(|m| m.message_id.clone()).collect();
+        let deleted_first = Arc::new(AtomicBool::new(false));
+        let thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Default::default();
+        let (hub, ctx, conv, first, slot) = (env.hub().clone(), ctx.clone(), h.conv.clone(), deleted_first.clone(), thread.clone());
+        let new_card: Mutex<Option<String>> = Mutex::new(None);
+        env.refuse_saves(move |s| {
+            let mut new_card = new_card.lock().unwrap();
+            let mut cards = s.messages_by_conversation.values().flatten().filter(|m| m.author_id == "hub:consult");
+            if let Some(id) = new_card.as_ref() {
+                let by_turn = std::thread::current().name() != Some("late-delete");
+                if by_turn && cards.any(|m| m.message_id == *id && m.status == "deleted") {
+                    first.store(true, Ordering::SeqCst);
+                }
+            } else if let Some(card) = cards.find(|m| !known.contains(&m.message_id)) {
+                *new_card = Some(card.message_id.clone());
+                let (hub, ctx, conv, id) = (hub.clone(), ctx.clone(), conv.clone(), card.message_id.clone());
+                let delete = move || {
+                    hub.delete_message(&ctx, &conv, &id, None, None).unwrap();
+                };
+                *slot.lock().unwrap() = Some(std::thread::Builder::new().name("late-delete".into()).spawn(delete).unwrap());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        });
+        let (st, v) = env.post(&env.web, "/connector-runs", json!({
+            "providerId": "gemini", "accountId": ACCT, "botId": "helper", "conversationId": h.conv, "prompt": "帮忙核实一下"
+        })).await;
+        let thread = thread.lock().unwrap().take().unwrap_or_else(|| panic!("no card: {v}"));
+        thread.join().unwrap();
+        env.allow_saves();
+        assert!(st < 300, "{st} {v}");
+        if deleted_first.load(Ordering::SeqCst) {
+            hit = Some((word, v));
+            break;
+        }
+    }
+    let (word, v) = hit.expect("the deletion never came before the answer");
+    assert!(!v.to_string().contains(&word), "the answer shows a card that was already deleted: {v}");
+    assert!(v["messageId"].is_string(), "{v}");
+    for when in ["now", "after a cold start"] {
+        {
+            let inner = env.hub().inner.read().unwrap();
+            let raw = json!([inner.event_log, inner.run_chunks, inner.content_slots]).to_string();
+            assert!(!raw.contains(&word), "{when}");
+        }
+        let disk = json!([env.disk().load_event_log().unwrap(), env.disk().load_content_slots().unwrap()]);
+        assert!(!disk.to_string().contains(&word), "{when}");
+        for path in ["messages", "events", "snapshot"] {
+            let v = env.get(&env.web, &format!("/conversations/{}/{path}", h.conv)).await;
+            assert!(v["error"].is_null() && !v.to_string().contains(&word), "{when}: {path}: {v}");
+        }
+        env.restart().await;
+    }
+}
