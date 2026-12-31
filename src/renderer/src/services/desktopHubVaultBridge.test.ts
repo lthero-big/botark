@@ -7,10 +7,10 @@ import {
   type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
 import type { HubProfile } from '@shared/hub/types'
-import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import {
   clearDesktopSessionFromMain,
   DESKTOP_VAULT_TOKEN_SENTINEL,
+  LOGIN_NOT_DELETED,
   migrateAndHydrateDesktopVaultSessions,
   registerDesktopProxyEndpoint,
   removeDesktopProfileFromMain,
@@ -541,15 +541,20 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
 
     // Clearing active session removes activeAccountByHubId cache
     // A login the main process had to keep stays usable
-    vi.mocked(bridge.clearSession).mockRejectedValueOnce(new Error(WITHDRAWAL_NOT_SAVED))
-    expect(await clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)).toBe(false)
+    vi.mocked(bridge.clearSession).mockRejectedValueOnce(new Error('EACCES: /home/someone/credentials.json'))
+    expect(await clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)).toBe(LOGIN_NOT_DELETED)
     expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBe('acc_b')
 
-    void clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)
+    expect(await clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)).toBeUndefined()
     expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBeNull()
 
     // Removing Hub profile removes endpointToHubId cache too
-    void removeDesktopProfileFromMain('hub_rust_18852', bridge)
+    vi.mocked(bridge.remove).mockRejectedValueOnce(new Error('EACCES'))
+    expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBe(LOGIN_NOT_DELETED)
+    expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBe('hub_rust_18852')
+    // Not known there at all: nothing is left to delete
+    vi.mocked(bridge.remove).mockResolvedValueOnce({ ok: false, hubId: 'hub_rust_18852', purgedNamespaces: [] })
+    expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBeUndefined()
     expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBeNull()
   })
 })

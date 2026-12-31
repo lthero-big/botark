@@ -3,7 +3,7 @@ import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/c
 import { getBridge } from '@/lib/bridge'
 import { emitManageNotice } from '@/services/manageClient'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
-import { MANAGE_CAPABILITY, WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
+import { MANAGE_CAPABILITY } from '@shared/manageSync'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
@@ -1528,7 +1528,8 @@ export interface HubConnectionStoreState {
     | { ok: false; code?: string; error: string }
   >
   readonly deduplicateProfiles: () => void
-  readonly removeProfile: (profileId: string) => void
+  /** False if this computer could not delete the logins. The server then stays in the list. */
+  readonly removeProfile: (profileId: string) => Promise<boolean>
   readonly probeProfile: (profileId: string) => Promise<{ ok: true } | { ok: false; error: string }>
   readonly pairWithServer: (
     profileId: string,
@@ -5288,9 +5289,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       })
     },
 
-    removeProfile: (profileId) => {
+    removeProfile: async (profileId) => {
+      const hubId = get().profiles.find((p) => p.id === profileId)?.hubId
+      const kept = hubId ? await removeDesktopProfileFromMain(hubId) : undefined
+      if (kept) {
+        pushNotice('error', kept)
+        return false
+      }
       const target = get().profiles.find((p) => p.id === profileId)
-      if (!target) return
+      if (!target) return true
       if (target.hubId) {
         for (const acc of target.accounts) {
           clearPendingRefreshAttempt({ hubId: target.hubId, accountId: acc.accountId })
@@ -5298,9 +5305,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         purgeMemory(target.hubId)
         webAuth.notifyProfileRemoved(target.hubId, target.accounts.map((a) => a.accountId))
         abortDesktopHubScope({ hubId: target.hubId })
-        void removeDesktopProfileFromMain(target.hubId).then((removed) => {
-          if (!removed) pushNotice('error', WITHDRAWAL_NOT_SAVED)
-        })
       }
       const removingActive = get().activeProfileId === profileId
       if (removingActive) {
@@ -5337,6 +5341,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         if (fallback?.hubId && get().activeAccountId) void get().connectActiveWs()
       }
       pushNotice('info', `已删除服务器「${target.displayName}」及其本机隔离缓存与凭据。`)
+      return true
     },
 
     probeProfile: async (profileId) => {
@@ -6104,9 +6109,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       } catch {
         confirmed = false
       }
-      // The Mac keeps the login if it could not note what the Hub has to be told later.
-      if (!(await clearDesktopSessionFromMain({ hubId, accountId }))) {
-        pushNotice('error', WITHDRAWAL_NOT_SAVED)
+      // Nothing is cleared here before the login is gone, or there would be no way to try again.
+      const kept = await clearDesktopSessionFromMain({ hubId, accountId })
+      if (kept) {
+        pushNotice('error', kept)
         return false
       }
       clearPendingRefreshAttempt({ hubId, accountId })
@@ -6460,8 +6466,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       webAuth.notifyRevoked({ hubId, accountId }, reason || 'revoked')
       const key = makeHubScopeKey(hubId, accountId)
       abortDesktopHubScope({ hubId, accountId })
-      void clearDesktopSessionFromMain({ hubId, accountId }).then((cleared) => {
-        if (!cleared) pushNotice('error', WITHDRAWAL_NOT_SAVED)
+      // The Hub has ended this login already, so the page is cleared in any case.
+      void clearDesktopSessionFromMain({ hubId, accountId }).then((kept) => {
+        if (kept) pushNotice('error', kept)
       })
       if (activeWsScope === key || get().getActiveScopeKey() === key) {
         teardownActiveWs(true)

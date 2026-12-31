@@ -4,6 +4,7 @@ import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { desktopAuthFailure } from '@/services/hubClient'
 import {
   DESKTOP_VAULT_TOKEN_SENTINEL,
+  LOGIN_NOT_DELETED,
   resetDesktopVaultBridgeStateForTest
 } from '@/services/desktopHubVaultBridge'
 import {
@@ -39,7 +40,9 @@ function setup(accessTtlMs: number) {
   const issueWsTicket = vi.fn()
   const refreshSession = vi.fn()
   const clearSession = vi.fn(async () => ({ ok: true, namespaceKey: SCOPE }))
+  const remove = vi.fn(async () => ({ ok: true, hubId: HUB, purgedNamespaces: [] }))
   const bridge = {
+    remove,
     list: async () => [],
     setActive: async (input: { hubId: string; accountId?: string }) => ({
       ok: true,
@@ -107,7 +110,7 @@ function setup(accessTtlMs: number) {
     wsLastRevokeReason: null,
     notice: null
   })
-  return { issueWsTicket, refreshSession, clearSession }
+  return { issueWsTicket, refreshSession, clearSession, remove }
 }
 
 function expectLoginKept(clearSession: ReturnType<typeof vi.fn>) {
@@ -229,17 +232,33 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     expectLoginKept(clearSession)
   })
 
-  it('logout: stays logged in, with the reason, when the Mac could not save the withdrawal', async () => {
-    const { clearSession } = setup(HOUR)
-    clearSession.mockRejectedValueOnce(new Error(`Error invoking remote method 'x': Error: ${WITHDRAWAL_NOT_SAVED}`))
-    expect(await useHubConnectionStore.getState().logoutCurrentUser()).toBe(false)
+  it.each([
+    ['logout', WITHDRAWAL_NOT_SAVED, WITHDRAWAL_NOT_SAVED], ['logout', 'EACCES', LOGIN_NOT_DELETED],
+    ['remove', WITHDRAWAL_NOT_SAVED, WITHDRAWAL_NOT_SAVED], ['remove', 'EACCES', LOGIN_NOT_DELETED]
+  ])('%s: everything stays, with the reason, until the main process has deleted the login (%s)', async (action, error, text) => {
+    const { clearSession, remove } = setup(HOUR)
+    const failing = action === 'logout' ? clearSession : remove
+    failing.mockRejectedValueOnce(new Error(`Error invoking remote method 'x': Error: ${error}`))
+    const act = () => action === 'logout'
+      ? useHubConnectionStore.getState().logoutCurrentUser()
+      : useHubConnectionStore.getState().removeProfile('srv_offline')
+    expect(await act()).toBe(false)
     const kept = useHubConnectionStore.getState()
     expect(kept.profiles[0]?.accounts).toHaveLength(1)
-    expect(kept.activeAccountId).toBe(ACCOUNT)
-    expect(kept.notice).toMatchObject({ kind: 'error', text: WITHDRAWAL_NOT_SAVED })
+    expect(kept).toMatchObject({ activeAccountId: ACCOUNT, activeProfileId: 'srv_offline' })
+    expect(kept.scopedData[SCOPE]?.cursorsByConversationId).toEqual({ conv_1: 'cursor_7' })
+    expect(kept.notice).toMatchObject({ kind: 'error', text })
 
-    await useHubConnectionStore.getState().logoutCurrentUser()
+    // Not cleared either while the answer is still on its way.
+    let finish: () => void = () => undefined
+    failing.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ ok: true } as never) }))
+    const again = act()
+    await vi.waitFor(() => expect(failing).toHaveBeenCalledTimes(2))
+    expect(useHubConnectionStore.getState().profiles[0]?.accounts).toHaveLength(1)
+    finish()
+    await again
     expect(useHubConnectionStore.getState().getActiveSession()).toBeNull()
+    expect(useHubConnectionStore.getState().profiles).toHaveLength(action === 'logout' ? 1 : 0)
   })
 
   it('keeps the status the Hub sent and names other local failures as they are', () => {

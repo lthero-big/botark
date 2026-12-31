@@ -450,47 +450,53 @@ export function setDesktopActiveSelection(
   return pending.then(active => latestSelection === pending && !!active)
 }
 
-/** False if the login is still there, see `WITHDRAWAL_NOT_SAVED`. */
+/** The main process could not delete a login from the disk. */
+export const LOGIN_NOT_DELETED = '没有完成：这台电脑删除不了本机保存的登录信息，账号仍然保留。请检查磁盘空间后重试。'
+
+const whyKept = (error: unknown): string =>
+  error instanceof Error && error.message.includes(WITHDRAWAL_NOT_SAVED) ? WITHDRAWAL_NOT_SAVED : LOGIN_NOT_DELETED
+
+/**
+ * Undefined once the login is gone, also if there was none. Otherwise it is still there, nothing
+ * was changed here, and the text says why.
+ */
 export async function clearDesktopSessionFromMain(
   ref: { readonly hubId: string; readonly accountId: string },
   bridgeOverride?: DesktopServerProfilesBridge
-): Promise<boolean> {
-  const cleanHubId = ref.hubId.trim()
-  const cleanAccountId = ref.accountId.trim()
-  const scope = makeScopeKey(cleanHubId, cleanAccountId)
-  const verified = verifiedVaultScopes.delete(scope)
-  const active = activeAccountByHubId.get(cleanHubId) === cleanAccountId
-  if (active) activeAccountByHubId.delete(cleanHubId)
+): Promise<string | undefined> {
+  const hubId = ref.hubId.trim()
+  const accountId = ref.accountId.trim()
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return true
-  const cleared = await bridge.clearSession({ hubId: cleanHubId, accountId: cleanAccountId }).then(() => true, clearedAnyway)
-  if (!cleared) {
-    if (verified) verifiedVaultScopes.add(scope)
-    if (active && !activeAccountByHubId.has(cleanHubId)) activeAccountByHubId.set(cleanHubId, cleanAccountId)
+  try {
+    await bridge?.clearSession({ hubId, accountId })
+  } catch (error) {
+    return whyKept(error)
   }
-  return cleared
+  verifiedVaultScopes.delete(makeScopeKey(hubId, accountId))
+  if (activeAccountByHubId.get(hubId) === accountId) activeAccountByHubId.delete(hubId)
+  return undefined
 }
 
-/** Any other failure was never reported here and still is not. */
-const clearedAnyway = (error: unknown): boolean => !(error instanceof Error && error.message.includes(WITHDRAWAL_NOT_SAVED))
-
-/** False if the logins are still there, see `WITHDRAWAL_NOT_SAVED`. */
+/** Like `clearDesktopSessionFromMain`, for a server with all its logins. */
 export async function removeDesktopProfileFromMain(
   hubId: string,
   bridgeOverride?: DesktopServerProfilesBridge
-): Promise<boolean> {
+): Promise<string | undefined> {
   const cleanHubId = hubId.trim()
+  const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
+  try {
+    // `ok: false` means that the main process does not know this server.
+    await bridge?.remove(cleanHubId)
+  } catch (error) {
+    return whyKept(error)
+  }
   const prefix = `${cleanHubId}::`
   for (const key of Array.from(verifiedVaultScopes)) {
     if (key.startsWith(prefix)) verifiedVaultScopes.delete(key)
   }
   activeAccountByHubId.delete(cleanHubId)
   for (const [origin, mappedHubId] of Array.from(endpointToHubId.entries())) {
-    if (mappedHubId === cleanHubId) {
-      endpointToHubId.delete(origin)
-    }
+    if (mappedHubId === cleanHubId) endpointToHubId.delete(origin)
   }
-  const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return true
-  return bridge.remove(cleanHubId).then(() => true, clearedAnyway)
+  return undefined
 }

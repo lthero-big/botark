@@ -1038,7 +1038,7 @@ export function ServerConnectionPanel({
                         type="button"
                         aria-label="删除本机服务器配置"
                         data-testid={`delete-server-${profile.hubId ?? profile.id}`}
-                        onClick={() => removeProfile(profile.id)}
+                        onClick={() => void removeProfile(profile.id)}
                         className="press-icon grid size-8 place-items-center rounded-lg border border-line text-ink-secondary hover:border-status-error/40 hover:bg-status-error/8 hover:text-status-error-ink"
                       >
                         <Trash2 className="size-3.5" aria-hidden />
