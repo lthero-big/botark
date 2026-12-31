@@ -1,5 +1,6 @@
 import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
+import { emitManageNotice } from '@/services/manageClient'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
@@ -1549,6 +1550,8 @@ export interface HubConnectionStoreState {
   >
   readonly completeMandatoryPasswordChange: (profileId: string, accountId: string) => Promise<void>
   readonly refreshAuthDirectory: (query?: HubAuthDevicesQuery) => Promise<void>
+  /** Runs a Hub request for the active account. Results are not stored here. */
+  readonly callHub: <T>(request: (auth: HubAuthParams) => Promise<T>) => Promise<T>
   readonly revokeManagedDevice: (targetDeviceId: string) => Promise<boolean>
   readonly archiveManagedDevice: (targetDeviceId: string) => Promise<boolean>
   readonly archiveAllRevokedDevices: () => Promise<{ ok: boolean; archivedCount: number }>
@@ -5959,6 +5962,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       )
     },
 
+    callHub: (request) => runAuthed((auth) => request(auth)),
+
     refreshAuthDirectory: async (query) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
@@ -7473,6 +7478,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           onEvent: (frame) => {
             applyLiveWsEvent(hubId, accountId, frame)
           },
+          onManageNotice: emitManageNotice,
           onRevoked: ({ reason }) => {
             get().handleSessionRevoked(hubId, accountId, reason)
           },

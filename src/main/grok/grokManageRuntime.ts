@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, powerMonitor, session } from 'electron'
-import type { GrokManageResponse } from '@shared/grokManage'
+import { readGrokList, type GrokListItems, type GrokListResult } from '@shared/grokLists'
+import { buildGrokManageRead, type GrokManageResponse } from '@shared/grokManage'
 import { loadAccountProxyUrlStrict } from '../muse/accountProxy'
 import { normalizeProxyUrl } from '../proxyUrl'
 import { buildGrokConnectHeaders, GROK_API_BASE } from './connectClient'
@@ -88,6 +89,24 @@ function getService(): GrokManageService<Credential> {
     powerEpoch: () => powerEpoch
   })
   return service
+}
+
+const READ_CATEGORY = { tasks: 'task', automations: 'automation', routines: 'routine' } as const
+
+/** Reads one list the way the page does. Failures leave here as a state, never with their text. */
+export async function readGrokListForSync<K extends keyof typeof READ_CATEGORY>(
+  kind: K, accountId: string, agentId: string, signal: AbortSignal
+): Promise<GrokListResult<GrokListItems[K]> | { state: 'login_required' }> {
+  let loggedOut = false
+  const result = await readGrokList(kind, async () => {
+    await loadAccountProxyUrlStrict(accountId)
+    const call = buildGrokManageRead(READ_CATEGORY[kind], agentId)
+    const response = await runGrokRpc({ accountId, op: 'call', method: call.method, params: { ...call.body } }, signal)
+    if (response.ok) return response.data
+    loggedOut = response.message === 'list_login_required'
+    throw new Error('list_read_failed')
+  })
+  return loggedOut ? { state: 'login_required' } : result
 }
 
 export function handleGrokManage(request: unknown, options?: GrokManageExecuteOptions): Promise<GrokManageResponse> {

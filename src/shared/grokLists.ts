@@ -17,6 +17,8 @@ export interface GrokTaskItem {
   done?: boolean
   /** Present only if the row has one valid ID that no other row uses; without it no write is offered. */
   actionId?: string
+  updatedAtMs?: number
+  subtasks?: { title: string; done?: boolean }[]
 }
 export interface GrokAutomationItem {
   key: string
@@ -26,6 +28,7 @@ export interface GrokAutomationItem {
   isEnabled?: boolean
   isRoutine: boolean
   actionId?: string
+  nextRunAtMs?: number
 }
 
 export interface GrokListItems {
@@ -63,6 +66,29 @@ const text = (row: Row, ...keys: string[]): string => {
   return ''
 }
 
+/** A time in milliseconds, seconds or ISO text. Undefined when missing or not plausible. */
+function time(row: Row, name: string): number | undefined {
+  const snake = name.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)
+  for (const key of [`${name}Ms`, `${snake}_ms`, name, snake]) {
+    const value = row[key]
+    if (value === undefined || value === null || value === '') continue
+    const text = String(value).trim()
+    const number = /^\d+$/.test(text) ? Number(text) : Date.parse(text)
+    const ms = number > 0 && number < 1e11 ? number * 1000 : number
+    return ms >= Date.UTC(2015, 0) && ms < Date.UTC(2100, 0) ? ms : undefined
+  }
+  return undefined
+}
+
+function subtasks(row: Row): GrokTaskItem['subtasks'] {
+  const list = row['subtasks'] ?? row['subTasks'] ?? row['sub_tasks']
+  if (!Array.isArray(list)) return undefined
+  return list.map(asObj).flatMap((sub) => {
+    const title = sub && text(sub, 'title', 'description', 'name')
+    return title ? [{ title, done: parseGrokManageRow('task', sub).state }] : []
+  })
+}
+
 function plainRows(raw: unknown, key: string): Row[] | null {
   const root = asObj(raw)
   if (!root) return null
@@ -97,7 +123,8 @@ function automationItems(category: 'automation' | 'routine', rows: Row[]): (Grok
       schedule: text(record, 'triggerDescription', 'scheduleDescription', 'schedule'),
       isEnabled: parseGrokManageRow(category, row).state,
       isRoutine: category === 'routine',
-      actionId: ids[index]
+      actionId: ids[index],
+      nextRunAtMs: time(record, 'nextRunAt')
     }
   })
 }
@@ -115,7 +142,14 @@ const PARSERS: { [K in GrokListKind]: (raw: unknown) => (GrokListItems[K] | null
     return rows.map((row, index) => {
       const title = text(row, 'title', 'description', 'name')
       return title
-        ? { key: `${index}:${ids[index] ?? ''}`, title, done: parseGrokManageRow('task', row).state, actionId: ids[index] }
+        ? {
+            key: `${index}:${ids[index] ?? ''}`,
+            title,
+            done: parseGrokManageRow('task', row).state,
+            actionId: ids[index],
+            updatedAtMs: time(row, 'updatedAt'),
+            subtasks: subtasks(row)
+          }
         : null
     })
   },

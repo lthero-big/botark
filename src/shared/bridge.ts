@@ -438,6 +438,7 @@ export interface BotHubBridge {
   readonly transcriptExport?: import('./transcriptExport').TranscriptExportBridge
   readonly serverProfiles?: import('./desktopServerBridge').DesktopServerProfilesBridge
   readonly executionNode?: import('./desktopServerBridge').DesktopExecutionNodeBridge
+  readonly manageSharing?: import('./manageSync').ManageSharingBridge
   readonly desktopNetwork?: import('./desktopServerBridge').DesktopNetworkBridge
   readonly desktopPermalink?: import('./desktopPermalink').DesktopPermalinkBridge
 }

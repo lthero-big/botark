@@ -8,6 +8,7 @@ import type {
   HubHandshakeInfo,
   HubProfileKind
 } from '@shared/hub/types'
+import { MANAGE_CAPABILITY } from '@shared/manageSync'
 import {
   normalizeCertFingerprintSha256,
   validateDesktopServerEndpoint,
@@ -44,6 +45,8 @@ export interface SecureHubRequestOptions {
   readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
   readonly headers?: Record<string, string>
   readonly jsonBody?: Record<string, unknown>
+  /** Sent as it is, for the chunks of a copy. */
+  readonly rawBody?: Buffer
   readonly responseType?: 'json' | 'binary'
   readonly longPollClaim?: boolean
   readonly signal?: AbortSignal
@@ -106,7 +109,8 @@ export async function sendSecureHubJsonRequest(
   }
 
   const isHttps = targetUrl.protocol === 'https:'
-  const payload = options.jsonBody ? Buffer.from(JSON.stringify(options.jsonBody), 'utf8') : undefined
+  const payload = options.rawBody ??
+    (options.jsonBody ? Buffer.from(JSON.stringify(options.jsonBody), 'utf8') : undefined)
   const timeoutMs = Math.max(500, Math.min(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, 30_000))
   const responseType = options.responseType ?? 'json'
   const maxBytes = responseType === 'binary' ? MAX_BINARY_RESPONSE_BYTES : MAX_JSON_RESPONSE_BYTES
@@ -122,8 +126,8 @@ export async function sendSecureHubJsonRequest(
     }
   }
   if (payload) {
-    // Lock single canonical Content-Type & Content-Length when sending JSON payload.
-    headerEntries.set('content-type', ['Content-Type', 'application/json'])
+    // Lock single canonical Content-Type & Content-Length when sending a payload.
+    headerEntries.set('content-type', ['Content-Type', options.rawBody ? 'application/octet-stream' : 'application/json'])
     headerEntries.set('content-length', ['Content-Length', String(payload.byteLength)])
   }
   const headers: Record<string, string> = {}
@@ -557,8 +561,19 @@ export interface PostExecutionNodeStatusParams {
 }
 
 export type PostExecutionNodeStatusResult =
-  | { readonly ok: true; readonly node: HubExecutionNodeStatus; readonly latencyMs: number }
+  | {
+      readonly ok: true
+      readonly node: HubExecutionNodeStatus
+      readonly latencyMs: number
+      /** Present only if the Hub offers management. True when a page asks for newer content. */
+      readonly manageOpsPending?: boolean
+    }
   | { readonly ok: false; readonly errorCode: string; readonly errorMessage: string; readonly statusCode?: number }
+
+/** Only a Mac can be the source of management data, so nothing else declares it. */
+function manageCapability(platform: PostExecutionNodeStatusParams['platform']): Record<string, string> {
+  return platform === 'mac' ? { 'X-Hub-Capabilities': MANAGE_CAPABILITY } : {}
+}
 
 export async function postExecutionNodeStatus(
   params: PostExecutionNodeStatusParams
@@ -580,7 +595,8 @@ export async function postExecutionNodeStatus(
         Authorization: `Bearer ${params.accessToken}`,
         'X-Hub-Timestamp': String(nowMs),
         'X-Hub-Nonce': nonce,
-        'Idempotency-Key': idempotencyKey
+        'Idempotency-Key': idempotencyKey,
+        ...manageCapability(params.platform)
       },
       jsonBody: {
         nodeId: params.nodeId,
@@ -623,7 +639,13 @@ export async function postExecutionNodeStatus(
       }
     }
 
-    return { ok: true, node, latencyMs: response.latencyMs }
+    const manage = response.body['manageOpsPending']
+    return {
+      ok: true,
+      node,
+      latencyMs: response.latencyMs,
+      ...(typeof manage === 'boolean' ? { manageOpsPending: manage } : {})
+    }
   } catch (error) {
     if (error instanceof DesktopHubTransportError) {
       return {
@@ -663,7 +685,8 @@ export async function postCollabJob(
       Authorization: 'Bearer ' + params.accessToken,
       'X-Hub-Timestamp': String((params.now ?? Date.now)()),
       'X-Hub-Nonce': nonce,
-      'Idempotency-Key': 'relay:' + nonce
+      'Idempotency-Key': 'relay:' + nonce,
+      ...(action === 'claim' ? manageCapability(params.platform) : {})
     },
     jsonBody,
     signal,

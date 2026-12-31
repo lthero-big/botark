@@ -33,6 +33,8 @@ import { geminiRelay } from './geminiRelay'
 import { grokRelay } from './grokRelay'
 import { museRelay } from './museRelay'
 import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
+import { createManageSyncService, registerManageSyncIpc } from './manageSync/manageSyncIpc'
+import type { ManageSyncService } from './manageSync/manageSyncService'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
 import { RelayMainSessionGrantStore } from './relayMainSessionGrantStore'
@@ -49,6 +51,7 @@ let relaySessionStoreSingleton: RelaySessionStore | null = null
 let relayMainSessionGrantStoreSingleton: RelayMainSessionGrantStore | null = null
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
+let manageSyncSingleton: ManageSyncService | null = null
 let grokCoordinatorInitialized = false
 const nativeSocket = new NativeHubSocket()
 let registered = false
@@ -111,7 +114,8 @@ export function getLocalExecutionNodeManager(): LocalExecutionNodeManager {
           ['meta-muse', museRelay(sessionStore, sessionStore)]
         ])
       ),
-      store: getDesktopServerProfileStore()
+      store: getDesktopServerProfileStore(),
+      onManageFlag: (hubId, accountId, flag) => getManageSyncService().noteFlag(hubId, accountId, flag)
     })
   }
   return nodeManagerSingleton
@@ -126,6 +130,22 @@ export function getDesktopHubProxyService(): DesktopHubProxyService {
   return proxyServiceSingleton
 }
 
+export function getManageSyncService(): ManageSyncService {
+  return (manageSyncSingleton ??= createManageSyncService({
+    profiles: getDesktopServerProfileStore(),
+    proxy: getDesktopHubProxyService(),
+    bindings: getRelaySessionStore(),
+    node: getLocalExecutionNodeManager
+  }))
+}
+
+/** Before a login is deleted here. A failure must not keep the user logged in. */
+async function rememberHubLogout(hubId: string, accountId?: string): Promise<void> {
+  await getManageSyncService().hubLoggingOut(hubId, accountId).catch(() => {
+    console.warn('[manage-sync] logout not saved, the next login withdraws the shares')
+  })
+}
+
 export function shouldAutoStartLegacyLanSync(): boolean {
   return getDesktopServerProfileStore().shouldAutoStartLegacyMobileSync()
 }
@@ -134,6 +154,7 @@ export async function stopDesktopExecutionNode(): Promise<void> {
   cancelOAuth()
   proxyServiceSingleton?.abortScope()
   nativeSocket.reset()
+  manageSyncSingleton?.stop()
   getGrokMainSessionCoordinator().releaseAll()
   if (nodeManagerSingleton) {
     await nodeManagerSingleton.stop().catch(() => undefined)
@@ -168,6 +189,11 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
   const assertMainWindowSender = (
     event: Parameters<typeof assertMainWindowMainFrameSender>[0]
   ) => assertMainWindowMainFrameSender(event, getMainWindow, 'desktop server bridge')
+
+  const manageSync = getManageSyncService()
+  registerManageSyncIpc(manageSync, assertMainWindowSender, getMainWindow)
+  // A logout from an earlier run may still have to reach the Hub.
+  manageSync.kick()
 
   nodeManager.onStatusChanged((status) => {
     const win = getMainWindow()
@@ -220,7 +246,9 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
       await nodeManager.setOffline('hub_profile_removed')
     }
+    await rememberHubLogout(cleanHubId)
     const result = await store.removeProfile(cleanHubId)
+    manageSync.kick()
     if (result.ok) broadcastProfilesChanged(getMainWindow)
     return result
   })
@@ -329,7 +357,9 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       getRelaySessionStore().setBindings([], new Set())
       await nodeManager.setOffline('session_cleared')
     }
+    await rememberHubLogout(ref.hubId.trim(), ref.accountId.trim())
     const result = await store.clearSession(ref)
+    manageSync.kick()
     broadcastProfilesChanged(getMainWindow)
     return result
   })

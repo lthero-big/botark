@@ -18,6 +18,7 @@ import {
   type DispatchRendererRuntimeRequest,
   type DispatchRendererRuntimeResponse
 } from '@shared/dispatchMcp'
+import { MANAGE_SHARING_CHANNELS } from '@shared/manageSync'
 import {
   NOTIFICATIONS_CHANNEL,
   NOTIFICATIONS_CLICK_CHANNEL,
@@ -727,6 +728,17 @@ const bridge: BotHubBridge = {
       ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.revokeMainSessionGrant, input),
     reconcileMainSessionGrants: (input) =>
       ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.reconcileMainSessionGrants, input)
+  },
+  manageSharing: {
+    getState: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.getState, ref),
+    preview: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.preview, ref),
+    allow: (ref, grantees) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.allow, ref, grantees),
+    disable: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.disable, ref),
+    onChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(MANAGE_SHARING_CHANNELS.changed, handler)
+      return () => ipcRenderer.removeListener(MANAGE_SHARING_CHANNELS.changed, handler)
+    }
   },
   desktopNetwork: {
     getPolicySnapshot: () => ipcRenderer.invoke(DESKTOP_NETWORK_POLICY_CHANNELS.getPolicySnapshot)

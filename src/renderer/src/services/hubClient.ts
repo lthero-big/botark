@@ -1,5 +1,6 @@
 import { MAX_RESOLVE_BATCH_SIZE } from '@shared/hub/messagePermalink'
 import { containsLocalSecret } from '@shared/hub/localCredential'
+import { MANAGE_CAPABILITY } from '@shared/manageSync'
 import { desktopLiveSocket } from './desktopLiveSocket'
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import {
@@ -110,7 +111,8 @@ export const WEB_HUB_CAPABILITIES = [
   'message_permalink_v1',
   'cross_conversation_references_v1',
   BOT_USER_FIELDS_CAPABILITY,
-  BOT_GROUP_SYNC_CAPABILITY
+  BOT_GROUP_SYNC_CAPABILITY,
+  MANAGE_CAPABILITY
 ] as const
 
 export interface HubHealthCompatibility {
@@ -1061,7 +1063,7 @@ async function requestJson<T>(
   return data as T
 }
 
-function requestAuthedJson<T>(
+export function requestAuthedJson<T>(
   auth: HubAuthParams,
   url: string,
   init: RequestInit
@@ -3078,6 +3080,7 @@ export function connectHubWebSocket(options: {
     readonly event: HubProjectedEvent
   }) => void
   readonly onAck?: (frame: Record<string, unknown>) => void
+  readonly onManageNotice?: (notice: 'manage.changed' | 'manage.revoked') => void
   readonly onRevoked?: (info: { readonly code: number; readonly reason: string; readonly conversationId?: string }) => void
   readonly onClose?: (info: { readonly code: number; readonly reason: string }) => void
   readonly onError?: () => void
@@ -3136,6 +3139,8 @@ export function connectHubWebSocket(options: {
       })
     } else if (type === 'ack') {
       options.onAck?.(frame)
+    } else if (type === 'manage.changed' || type === 'manage.revoked') {
+      options.onManageNotice?.(type)
     } else if (type === 'session.revoked') {
       if (!revokedNotified) {
         revokedNotified = true

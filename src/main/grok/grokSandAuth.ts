@@ -130,6 +130,18 @@ export function extractAccountHandleFromJwt(token: string): string | undefined {
   return inferSubjectFromJwt(token)
 }
 
+/**
+ * One-way fingerprint of the user behind a token. Stays the same when the token is refreshed.
+ * A key that is no JWT is its own identity.
+ */
+export function grokIdentityFingerprint(accessToken: string): string {
+  const payload = decodeJwtPayload(accessToken)
+  const user = payload
+    ? JSON.stringify(['jwt', payload['iss'] ?? null, payload['sub'] ?? null])
+    : JSON.stringify(['key', accessToken])
+  return createHash('sha256').update(user).digest('hex')
+}
+
 function sameJwtIdentity(a: string, b: string): boolean {
   const left = decodeJwtPayload(a)
   const right = decodeJwtPayload(b)

@@ -32,6 +32,15 @@ interface CachedClockOffset {
   readonly updatedAtMs: number
 }
 
+/** The window may look, ask for a refresh and switch off. Allowing and uploading stay in the main process. */
+const WINDOW_MANAGE_ROUTES = new Set([
+  'GET /api/hub/v1/manage/status',
+  'GET /api/hub/v1/manage/copies',
+  'POST /api/hub/v1/manage/copies/read',
+  'POST /api/hub/v1/manage/refresh',
+  'POST /api/hub/v1/manage/disable'
+])
+
 export type DesktopLoginPlatform = 'mac' | 'windows' | 'linux'
 
 /** The platform a login record gets. The Hub only lets Mac logins be the source of management data. */
@@ -370,6 +379,9 @@ export class DesktopHubProxyService {
     }
 
     const { pathname, normalizedPathWithQuery } = pathCheck.value
+    if (pathname.startsWith('/api/hub/v1/manage/') && !WINDOW_MANAGE_ROUTES.has(`${methodCheck.value} ${pathname}`)) {
+      return { ok: false, statusCode: 403, errorCode: 'main_only' }
+    }
     const exchange = pathname === '/api/hub/v1/auth/oauth/exchange'
     const activation = /^\/api\/hub\/v1\/auth\/invites\/hubinv_[A-Za-z0-9_-]{43}\/activate$/.test(pathname)
     const preview = /^\/api\/hub\/v1\/auth\/invites\/hubinv_[A-Za-z0-9_-]{43}$/.test(pathname)

@@ -8,7 +8,8 @@ import type { DesktopServerProfileStore } from './serverProfileStore'
 import type { DesktopHubProxyService } from './hubProxyService'
 
 const outbound = new Set(['subscribe', 'config.sync', 'client.capabilities', 'message.send', 'ping'])
-const inbound = new Set(['config.synced', 'subscribed', 'event', 'ack', 'session.revoked', 'error'])
+const inbound = new Set(['config.synced', 'subscribed', 'event', 'ack', 'session.revoked', 'error',
+  'manage.changed', 'manage.revoked'])
 const nonDestructiveRevocationReasons = new Set([
   'membership_revoked',
   'room_membership_revoked',

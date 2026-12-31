@@ -7,10 +7,12 @@ import {
   type GrokOpenLoginRequest,
   type GrokSetAccessTokenRequest
 } from '@shared/ipc'
+import { grokManageCategory, parseGrokManageRequest } from '@shared/grokManage'
 import { handleDispatchAccountPurged } from '../mcp/dispatchIpc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { cancelAllGrokLogins, cancelGrokLogin, onGrokAuthCaptured, openGrokLoginWindow } from './grokLogin'
 import { getOrCreateGrokMachineId } from './grokMachineId'
+import { grokAccountListener } from './grokAccountEvents'
 import { handleGrokManage } from './grokManageRuntime'
 import { getGrokMainSessionCoordinator } from './grokMainSessionCoordinator'
 import { runGrokRpc } from './grokRpc'
@@ -177,6 +179,12 @@ export function registerGrokIpc(): void {
     }
     getGrokMainSessionCoordinator().releaseByAccount(accountId)
     getGrokMainSessionCoordinator().clearAuthoritativeAgents(accountId)
+    try {
+      grokAccountListener()?.accountGone(accountId)
+    } catch {
+      // Nothing is uploaded without a login, and another user is noticed by the fingerprint.
+      console.warn('[manage-sync] withdrawal not saved')
+    }
     await clearGrokCredentials(accountId, () => {
       cancelLogins()
       if (accountId !== '*') broadcastAuthEvent({ accountId, signedIn: false })
@@ -198,7 +206,16 @@ export function registerGrokIpc(): void {
     }
   )
 
-  ipcMain.handle(GROK_CHANNELS.manage, (_event, request: unknown) => handleGrokManage(request))
+  ipcMain.handle(GROK_CHANNELS.manage, async (_event, request: unknown) => {
+    const response = await handleGrokManage(request)
+    if (response.outcome === 'succeeded') {
+      const write = parseGrokManageRequest(request)
+      if (write && 'operationId' in write) {
+        grokAccountListener()?.changed(write.accountId, write.agentId, grokManageCategory(write))
+      }
+    }
+    return response
+  })
 
   ipcMain.handle(GROK_CHANNELS.rpc, async (event, request: unknown) => {
     if (typeof request !== 'object' || request === null) {

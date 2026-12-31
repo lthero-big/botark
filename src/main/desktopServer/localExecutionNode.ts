@@ -43,6 +43,7 @@ function mapNodePlatform(platform: NodeJS.Platform): 'mac' | 'windows' | 'linux'
 
 export interface LocalExecutionNodeManagerOptions {
   readonly relay?: LocalRelayWorker
+  readonly onManageFlag?: ManageFlagListener
   readonly store: DesktopServerProfileStore
   readonly nodeId?: string
   readonly displayName?: string
@@ -58,8 +59,15 @@ export interface LocalExecutionNodeManagerOptions {
  * heartbeats via `POST /api/hub/v1/nodes/status`, and emits explicit `offline` notifications
  * when switching Hubs or quitting the app. Completely independent of legacy LAN QR sync.
  */
+/**
+ * What the Hub said about management in an answer this node gets anyway: whether something is
+ * waiting, `undefined` if the Hub does not offer it, `'lost'` if it could not be reached.
+ */
+export type ManageFlagListener = (hubId: string, accountId: string, flag: boolean | undefined | 'lost') => void
+
 export class LocalExecutionNodeManager {
   private readonly relay?: LocalRelayWorker
+  private readonly onManageFlag?: ManageFlagListener
   private readonly store: DesktopServerProfileStore
   private readonly postStatus: (params: PostExecutionNodeStatusParams) => Promise<PostExecutionNodeStatusResult>
   private readonly now: () => number
@@ -88,6 +96,8 @@ export class LocalExecutionNodeManager {
 
   constructor(options: LocalExecutionNodeManagerOptions) {
     this.relay = options.relay
+    this.onManageFlag = options.onManageFlag
+    if (this.relay) this.relay.onManageFlag = options.onManageFlag
     this.store = options.store
     this.postStatus = options.postStatus ?? postExecutionNodeStatus
     this.now = options.now ?? Date.now
@@ -447,6 +457,7 @@ export class LocalExecutionNodeManager {
       this.relay?.stop()
     }
 
+    this.onManageFlag?.(this.hubId, this.accountId, result.ok ? result.manageOpsPending : 'lost')
     if (!result.ok) {
       this.status = 'offline'
       this.offlineReason = offlineReason ?? result.errorCode
@@ -515,6 +526,7 @@ export type IsolatedExecutor = (
  * distinct bots execute concurrently (`RHEA-768 P0-3`).
  */
 export class LocalRelayWorker {
+  onManageFlag?: ManageFlagListener
   private readonly seen = new Map<string, number>()
   private readonly activeRouteSlots = new Set<string>()
   private readonly activeControllers = new Set<AbortController>()
@@ -680,6 +692,7 @@ export class LocalRelayWorker {
       })
       if (this.claim !== claim) return
       this.claimFailures = this.retryAfter = 0
+      if (res['manageOpsPending'] === true) this.onManageFlag?.(hub, account, true)
       const leases = Array.isArray(res['leases']) ? (res['leases'] as LocalNodeCollabJobLease[]) : []
       // Throttle fast responses with no usable work. Hub 1c07044 polls internally every 100ms.
       if (performance.now() - started < 1500) delay = 2000
