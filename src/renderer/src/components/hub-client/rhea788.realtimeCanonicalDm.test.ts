@@ -256,7 +256,8 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     const openDirectDmSpy = vi.fn(async ({ targetRouteKey }: { targetRouteKey?: string }) => ({
       ok: true as const,
       conversationId: targetRouteKey === grokHubBot.routeKey ? canonicalGrokConvId : 'conv_canonical_other',
-      created: false
+      created: false,
+      activated: true
     }))
 
     useBotStore.setState({
@@ -798,7 +799,7 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     const scopeKey = makeHubScopeKey(hubId, accountId)
 
     let resolveFirst!: (v: { ok: false; error: string }) => void
-    let resolveSecond!: (v: { ok: true; conversationId: string; created: boolean }) => void
+    let resolveSecond!: (v: { ok: true; conversationId: string; created: boolean; activated: boolean }) => void
     let callIdx = 0
     const openDirectDmRace = vi.fn(
       () =>
@@ -916,7 +917,7 @@ describe('RHEA-788 canonical DM single routing & Mac↔Web no-refresh live sync'
     })
     expect(openDirectDmRace).toHaveBeenCalledTimes(3)
     await act(async () => {
-      resolveSecond({ ok: true, conversationId: 'conv_muse_ok', created: false })
+      resolveSecond({ ok: true, conversationId: 'conv_muse_ok', created: false, activated: true })
       await Promise.resolve()
     })
     expect(useUnifiedSurfaceStore.getState().activeSurface).toBe('hub-conversation')

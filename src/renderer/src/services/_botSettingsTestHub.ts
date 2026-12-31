@@ -194,3 +194,71 @@ export function seedBaseline(routeKey: string, entry: Record<string, unknown>) {
 }
 
 export { testDoc }
+
+export interface SyncedDms {
+  /** Local Bot ids in the order their DM was requested. */
+  readonly asked: string[]
+  /** Holds back the DM of a Bot until the returned function is called with whether it succeeds. */
+  readonly hold: (botId: string) => (ok?: boolean) => void
+}
+
+/** Two synced Bots, `local-a` and `local-b`. The Hub answers for their DMs, `dm-local-a` and `dm-local-b`. */
+export async function createTwoSyncedBots(): Promise<SyncedDms> {
+  const hub = await createTestHub({})
+  const bots = [localBot(), localBot({ id: 'local-b', name: 'B', accountIds: ['acc-b'], activeAccountId: 'acc-b' })]
+  const accounts = { 'acc-a': account, 'acc-b': { ...account, id: 'acc-b' } }
+  const { localBotIdToRouteKey } = await buildLocalRouteMapping(HUB, ACCOUNT, DEVICE, bots, accounts)
+  const directory = bots.map((bot): HubBotDirectoryItem => {
+    const routeKey = localBotIdToRouteKey.get(bot.id)!
+    return { ...hub.item, routeKey, displayName: bot.name, route: { ...hub.item.route, botId: routeKey.split('::')[3]! } }
+  })
+  useBotStore.setState({ bots, accounts })
+  useHubConnectionStore.setState((s) => ({
+    scopedData: { ...s.scopedData, [SCOPE]: { ...s.scopedData[SCOPE]!, bots: directory } }
+  }))
+
+  const asked: string[] = []
+  const held = new Map<string, Promise<boolean>>()
+  const conversation = (botId: string) => ({
+    conversationId: `dm-${botId}`, kind: 'dm', title: `synced ${botId}`, participants: [], createdAtMs: 1, updatedAtMs: 1
+  })
+  const answer = globalThis.fetch
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit = {}) => {
+    if (String(url).includes('/directory/bots')) {
+      return Response.json({ bots: directory.map((bot) => ({ bot, availability: { isAvailable: true } })) })
+    }
+    if (String(url).endsWith('/conversations/direct')) {
+      const { targetRouteKey } = JSON.parse(String(init.body)) as { targetRouteKey: string }
+      const botId = bots.find((b) => localBotIdToRouteKey.get(b.id) === targetRouteKey)!.id
+      asked.push(botId)
+      if (!((await held.get(botId)) ?? true)) return Response.json({ code: 'X', message: 'no' }, { status: 503 })
+      return Response.json({ conversation: conversation(botId), created: false })
+    }
+    if (String(url).includes('/conversations/previews')) {
+      const previews = bots.map((b) => ({
+        conversationId: `dm-${b.id}`, kind: 'dm', title: `synced ${b.id}`, pinned: false, lastVisibleSeq: 0,
+        unreadCount: 0, lastActivityAtMs: 1
+      }))
+      return Response.json({ previews })
+    }
+    const snapshot = /conversations\/dm-([\w-]+)\/snapshot/.exec(String(url))
+    if (snapshot) {
+      return Response.json({ conversation: conversation(snapshot[1]!), messages: [], resumeCursor: 'c1', events: [] })
+    }
+    return answer(url, init)
+  })
+  return {
+    asked,
+    hold(botId) {
+      let release!: (ok: boolean) => void
+      held.set(botId, new Promise((resolve) => { release = resolve }))
+      return (ok = true) => {
+        held.delete(botId)
+        release(ok)
+      }
+    }
+  }
+}
+
+export const activeConversation = () =>
+  useHubConnectionStore.getState().getActiveScopedData()?.activeConversationId ?? null

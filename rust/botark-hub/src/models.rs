@@ -1107,6 +1107,10 @@ pub struct HubMessageRecord {
     pub attachments: Vec<HubAttachmentSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<MessageReference>,
+    /// Set when the message asked the Hub for a consultation (RHEA-885), as a hash of the choice.
+    /// Saved with the message, never shown to clients, and kept after the card is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consult_intent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1222,6 +1226,18 @@ pub struct HubAttachmentSummary {
     pub collab_thread_id: Option<String>,
     pub created_at_ms: i64,
     pub created_by: String,
+}
+
+/// What is left to erase after a deletion. Saved together with the deletion itself, so that an
+/// interrupted deletion is continued by a retry, by the next deletion or by the next start.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDelete {
+    pub tenant_id: String,
+    /// The message. For everything of a consultation this is its card, also when it came in late.
+    pub id: String,
+    pub slot_ids: Vec<String>,
+    pub attachment_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1957,11 +1973,10 @@ impl GroupRelayJobState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GroupRelayJobRecord {
-    /// Set only on the single synthesis turn the Hub derives from a human-initiated job.
+    /// Written only by older Hubs, which continued a direct DM turn by themselves. Such a job is
+    /// never executed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation_of_job_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub consultation: Option<RelayConsultation>,
     pub job_id: String,
     pub tenant_id: String,
     pub conversation_id: String,
@@ -2036,24 +2051,6 @@ impl GroupRelayJobRecord {
     pub fn is_main_session(&self) -> bool {
         self.session_kind == Some(RelaySessionKind::Main)
     }
-}
-
-/// Hub-orchestrated friend consultation state of a direct DM relay job (RHEA-853).
-/// `stage` is a plain string and every field is optional so older Hubs can still read the log.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RelayConsultation {
-    /// `directory` | `consulting` | `handed_off` | `synthesis`
-    pub stage: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub trigger: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub continued_by_job_id: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<String>,
-    /// Attribution copied into the reply metadata, then dropped from the job.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3158,6 +3155,24 @@ pub struct PersistedConnectorRunDedupEntry {
     pub expires_at_ms: i64,
 }
 
+impl PersistedConnectorRunDedupEntry {
+    /// Keeps that the turn was answered, and by which message, but not what was said.
+    pub fn erase_answer(&mut self) {
+        self.final_text = self.final_text.take().map(|_| String::new());
+        if let Some(p) = self.response_payload.as_mut() {
+            erase_answer_payload(p);
+        }
+    }
+}
+
+pub fn erase_answer_payload(payload: &mut Value) {
+    if let Some(p) = payload.as_object_mut() {
+        p.insert("finalText".into(), "".into());
+        p.remove("thought");
+        p.remove("autonomousFriendCollaboration");
+    }
+}
+
 /// Internal server-only execution & revocation tracking metadata for a `FriendCollabRun`
 /// (persisted in EventLogSnapshot for retry/revocation checks; never exposed on WS).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3325,6 +3340,9 @@ pub struct EventLogSnapshot {
     pub bot_cursors: HashMap<String, BotConversationCursor>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub room_memories: HashMap<String, PersistedHubRoomMemory>,
+    /// Content of deleted messages that may still be on the disk. See `HubEngine::finish_deletes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_deletes: Vec<PendingDelete>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collab_threads: Vec<FriendCollabThread>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3397,6 +3415,7 @@ impl Default for EventLogSnapshot {
             delegation_guard_state: PersistedDelegationGuardState::default(),
             bot_cursors: HashMap::new(),
             room_memories: HashMap::new(),
+            pending_deletes: Vec::new(),
             collab_threads: Vec::new(),
             collab_runs: Vec::new(),
             group_relay_jobs: Vec::new(),

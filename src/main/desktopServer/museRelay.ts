@@ -8,6 +8,7 @@ import {
   type MuseNativeClient
 } from '../muse-native'
 import { getReadyMuseNativeClient } from '../muse/museIpc'
+import { lastCharacters } from './previewText'
 import type { IsolatedExecutor } from './localExecutionNode'
 import type { RelaySessionStore } from './relaySessionStore'
 
@@ -207,7 +208,7 @@ export function museRelay(
             void report({
               phase: 'streaming',
               acceptedAtMs,
-              progressPreview: update.text.slice(-200),
+              progressPreview: lastCharacters(update.text, 200),
               progressPhase: 'streaming'
             }).catch(() => undefined)
           }

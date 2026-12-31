@@ -1,3 +1,4 @@
+import { HUB_CONSULT_CAPABILITY, isHubConsultCommand } from '@/lib/hubConsult'
 import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
@@ -123,6 +124,7 @@ import {
   patchHubConversation,
   pinHubConversation,
   postHubMessage,
+  decideHubApproval,
   probeHubHealth,
   refreshHubSession,
   reopenCollabThread,
@@ -543,8 +545,10 @@ export function makeHubScopeKey(hubId: string, accountId: string): string {
 }
 
 function shredDeletedMessage(msg: HubMessageView, deletedAtMs?: number, updatedAtMs?: number): HubMessageView {
+  // The metadata of a consultation card holds its question, file names and results.
+  const { metadata: _erased, ...rest } = msg
   return {
-    ...msg,
+    ...rest,
     status: 'deleted',
     text: '',
     attachments: [],
@@ -552,6 +556,18 @@ function shredDeletedMessage(msg: HubMessageView, deletedAtMs?: number, updatedA
     deletedAtMs: deletedAtMs ?? msg.deletedAtMs,
     updatedAtMs: updatedAtMs !== undefined ? Math.max(msg.updatedAtMs, updatedAtMs) : msg.updatedAtMs
   }
+}
+
+/** The preview line after a deletion: the newest message that is left, or nothing. */
+function withPreviewOfNewestLeft<P extends { lastMessagePreview?: string; lastMessageAuthor?: string }>(
+  preview: P,
+  messages: readonly HubMessageView[]
+): P {
+  const newest = messages.reduce<HubMessageView | undefined>(
+    (best, m) => (m.status !== 'deleted' && (!best || m.seq >= best.seq) ? m : best),
+    undefined
+  )
+  return { ...preview, lastMessagePreview: newest?.text.slice(0, 120) ?? '', lastMessageAuthor: newest?.authorId ?? '' }
 }
 
 function reconcileSnapshotWithExistingMessage(
@@ -571,16 +587,11 @@ function reconcileSnapshotWithExistingMessage(
     )
   }
   if (existing.status === 'deleted') {
-    return {
-      ...snap,
-      version: Math.max(snap.version, existing.version),
-      status: 'deleted',
-      text: '',
-      attachments: [],
-      references: [],
-      deletedAtMs: existing.deletedAtMs,
-      updatedAtMs: Math.max(snap.updatedAtMs, existing.updatedAtMs)
-    }
+    return shredDeletedMessage(
+      { ...snap, version: Math.max(snap.version, existing.version) },
+      existing.deletedAtMs,
+      existing.updatedAtMs
+    )
   }
 
   // Authoritative monotonic version wins for active messages (protects newer WS edits from stale snapshots).
@@ -1642,7 +1653,16 @@ export interface HubConnectionStoreState {
     /** Explicit offline queue policy (`fail_closed` default; `queue_cancellable` only on manual user click). */
     readonly offlineQueuePolicy?: 'fail_closed' | 'queue_cancellable'
     readonly offlineQueueTtlMs?: number
+    /** routeKeys that the Hub asks instead of this chat's bot. */
+    readonly consultTargets?: readonly string[]
   }) => Promise<{ ok: true; queued?: boolean; queuedOfflineJobId?: string } | { ok: false; error: string; code?: string }>
+  /** Answers a consultation card. `binding` belongs to the content that was on screen. */
+  readonly decideHubConsult: (input: {
+    readonly conversationId: string
+    readonly approvalId: string
+    readonly decision: 'approved' | 'rejected'
+    readonly binding?: string
+  }) => Promise<boolean>
   readonly uploadAttachment: (
     conversationId: string,
     input: {
@@ -2003,6 +2023,30 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     })
   }
+
+  /** Adds a message, or replaces an older version of it. The same change may also arrive over WS. */
+  const upsertMessage = (hubId: string, accountId: string, conversationId: string, msg: HubMessageView) =>
+    updateScopeData(hubId, accountId, (prev) => {
+      const list = prev.messagesByConversationId[conversationId] ?? []
+      const known = list.find((m) => m.messageId === msg.messageId)
+      if (known && (known.status === 'deleted' || known.version >= msg.version)) return prev
+      const next = [...list.filter((m) => m !== known), msg].sort((a, b) => a.seq - b.seq)
+      return {
+        ...prev,
+        messagesByConversationId: { ...prev.messagesByConversationId, [conversationId]: next },
+        previews: prev.previews.map((p) =>
+          p.conversationId === conversationId && msg.seq >= p.lastVisibleSeq
+            ? {
+                ...p,
+                lastVisibleSeq: msg.seq,
+                lastMessagePreview: msg.text.slice(0, 120),
+                lastMessageAuthor: msg.authorId,
+                lastActivityAtMs: msg.createdAtMs
+              }
+            : p
+        )
+      }
+    })
 
   /**
    * Loads a conversation and makes it the active one: at once by default, or with `shouldActivate`
@@ -3886,6 +3930,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           ev.payload['metadata'] && typeof ev.payload['metadata'] === 'object'
             ? (ev.payload['metadata'] as Record<string, unknown>)
             : undefined
+        const attachments = Array.isArray(ev.payload['attachments'])
+          ? (ev.payload['attachments'] as HubMessageView['attachments'])
+          : undefined
         nextMsgs = existingMsgs.map((m) => {
           if (m.messageId !== messageId) return m
           // Terminal deletion is irreversible; never resurrect deleted content or downgrade version.
@@ -3895,6 +3942,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             text,
             version,
             ...(metadata ? { metadata } : {}),
+            ...(attachments ? { attachments } : {}),
             updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
           }
         })
@@ -3902,17 +3950,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const messageId = String(ev.payload['messageId'] ?? '')
         nextMsgs = existingMsgs.map((m) =>
           m.messageId === messageId
-            ? {
-                ...m,
-                text: '',
-                status: 'deleted',
-                attachments: [],
-                references: [],
-                deletedAtMs: m.deletedAtMs ?? ev.occurredAtMs,
-                updatedAtMs: Math.max(m.updatedAtMs, ev.occurredAtMs)
-              }
+            ? shredDeletedMessage(m, m.deletedAtMs ?? ev.occurredAtMs, ev.occurredAtMs)
             : m
         )
+        // The Hub knows the right preview also when the messages of this chat are not loaded.
+        needsConversationSync = true
         // Immediately scrub any cached cross-conversation reference preview pointing to the deleted message
         if (messageId) {
           get().invalidateResolvedReferencesForMessage(frame.conversationId, messageId)
@@ -3925,6 +3967,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
       const nextPreviews = prev.previews.map((p) => {
         if (p.conversationId !== frame.conversationId) return p
+        if (ev.type === 'message.deleted') return withPreviewOfNewestLeft(p, nextMsgs)
         if (ev.type === 'message.created') {
           const isOtherConversation = prev.activeConversationId !== frame.conversationId
           const isFromOtherActor = Boolean(activeOwnerId && ev.actorId !== activeOwnerId)
@@ -7691,7 +7734,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       references,
       authorizedAttachmentIds,
       offlineQueuePolicy,
-      offlineQueueTtlMs
+      offlineQueueTtlMs,
+      consultTargets
     }) => {
       const cleanText = text.trim()
       const cleanAttachmentIds = (attachmentIds ?? []).filter(
@@ -7731,6 +7775,60 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         return {
           ok: false,
           error: '当前会话需要重新验证身份，已锁定只读以保护草稿与离线待发队列；请先重新验证后再发送。'
+        }
+      }
+
+      const picked = Boolean(consultTargets?.length)
+      const isCommand =
+        profile.capabilities?.includes(HUB_CONSULT_CAPABILITY) === true && isHubConsultCommand(cleanText)
+      if (picked || isCommand) {
+        const refuse = (error: string, code?: string) => {
+          pushNotice('warning', error)
+          return { ok: false as const, error, ...(code ? { code } : {}) }
+        }
+        if (scoped.conversationsById[conversationId]?.kind !== 'dm') {
+          return refuse('/ask 和 /compare 只能在你和 Bot 的私聊里使用，这条消息没有发送')
+        }
+        if (picked && isCommand) {
+          return refuse('已经选择了要咨询的 Bot，就不要再写 /ask 或 /compare。请去掉其中一种后再发送')
+        }
+        if (profile.connectionState === 'offline') return refuse('咨询其他 Bot 需要在线发送，请连接后再试')
+        if (!cleanText) return refuse('请写明要问的问题')
+        if (
+          explicitAuthorizedAttachmentIds !== undefined &&
+          explicitAuthorizedAttachmentIds.length !== cleanAttachmentIds.length
+        ) {
+          return refuse('咨询会附上这条消息的全部附件，请先移除不想发送的附件')
+        }
+        const request = {
+          text: cleanText,
+          replyToMessageId,
+          ...(cleanAttachmentIds.length > 0 ? { attachmentIds: cleanAttachmentIds } : {}),
+          ...(cleanReferences.length > 0 ? { references: cleanReferences } : {}),
+          ...(consultTargets?.length ? { consultTargets } : {}),
+          idempotencyKey: createIdempotencyKey('msg')
+        }
+        const post = () => runAuthed((auth) => postHubMessage(auth, conversationId, request))
+        try {
+          // The Hub may have the message although its answer got lost. The same key asks nobody twice.
+          const posted = await post().catch((err: unknown) => {
+            if (err instanceof HubClientError && err.code === 'NETWORK_ERROR') return post()
+            throw err
+          })
+          for (const msg of [posted.data, posted.hubConsult]) {
+            if (msg) upsertMessage(hubId, accountId, conversationId, msg)
+          }
+          return { ok: true }
+        } catch (err) {
+          const lost = err instanceof HubClientError && err.code === 'NETWORK_ERROR'
+          return refuse(
+            lost
+              ? '网络中断，不能确定是否已发出咨询。请恢复连接后先查看聊天记录，再决定是否重发'
+              : err instanceof HubClientError
+                ? err.friendlyMessage
+                : '发送消息失败',
+            err instanceof HubClientError ? err.code : undefined
+          )
         }
       }
 
@@ -8283,6 +8381,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     },
 
+    decideHubConsult: async ({ conversationId, approvalId, decision, binding }) => {
+      const hubId = get().getActiveProfile()?.hubId
+      const accountId = get().activeAccountId
+      if (!hubId || !accountId) return false
+      try {
+        const res = await runAuthed((auth) => decideHubApproval(auth, approvalId, decision, binding))
+        if (res.message) upsertMessage(hubId, accountId, conversationId, res.message)
+        return true
+      } catch (err) {
+        pushNotice(
+          'warning',
+          err instanceof HubClientError && err.status === 409
+            ? '这条建议已经处理过或已改变，没有再次发送'
+            : err instanceof HubClientError
+              ? err.friendlyMessage
+              : '操作失败，请重试'
+        )
+        return false
+      }
+    },
+
     enqueueOfflineMessage: (input) => {
       const profile = get().getActiveProfile()
       const accountId = get().activeAccountId
@@ -8489,15 +8608,18 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       if (!profile?.hubId || !accountId) return false
       try {
         const res = await runAuthed((auth) => deleteHubMessage(auth, conversationId, messageId))
-        updateScopeData(profile.hubId, accountId, (prev) => ({
-          ...prev,
-          messagesByConversationId: {
-            ...prev.messagesByConversationId,
-            [conversationId]: (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
-              m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
-            )
+        updateScopeData(profile.hubId, accountId, (prev) => {
+          const left = (prev.messagesByConversationId[conversationId] ?? []).map((m) =>
+            m.messageId === messageId ? reconcileSnapshotWithExistingMessage(res.data, m) : m
+          )
+          return {
+            ...prev,
+            previews: prev.previews.map((p) =>
+              p.conversationId === conversationId ? withPreviewOfNewestLeft(p, left) : p
+            ),
+            messagesByConversationId: { ...prev.messagesByConversationId, [conversationId]: left }
           }
-        }))
+        })
         get().invalidateResolvedReferencesForMessage(conversationId, messageId)
         pushNotice('info', '消息已撤回并执行服务端物理擦除。')
         return true

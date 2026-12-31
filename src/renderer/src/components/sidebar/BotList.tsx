@@ -1,4 +1,4 @@
-import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
+import { buildLocalRouteMapping, findDuplicateBotDisplayNames, matchesUnifiedBotSearch, normalizeBotNameForDisambiguation, providerDisplayLabel, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
 import { HubBotAvatarDialog } from '@/components/unified-bot/HubBotAvatarDialog'
 import { UnifiedBotRow } from '@/components/unified-bot/UnifiedBotRow'
 import { desktopCopy, useDesktopLocale } from '@/lib/desktopCopy'
@@ -66,6 +66,7 @@ import { RoomSidebarItem } from '@/rooms/RoomSidebarList'
 import { useRooms } from '@/rooms/roomStore'
 import { NEW_ROOM_ID } from '@/rooms/roomExport'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
+import { openLocalBot } from '@/services/openLocalBot'
 import { usePeerSelection } from '@/services/peerSelection'
 import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import type { Bot, BotGroup } from '@/types'
@@ -297,19 +298,8 @@ const BotRow = memo(function BotRow({
   const last = useBotStore((s) => layout === 'expanded' && !typing && !activity?.busy
     ? lastMessage(s.messages[bot.id]) : undefined)
   const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
-  const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
-  const hubConnected = useHubConnectionStore(
-    (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
-  )
-  const openDirectDm = useHubConnectionStore((s) => s.openDirectDm)
 
-  const canonicalHubBot = resolveCanonicalLocalDmTarget({
-    mappedRouteKey,
-    hubAccountId: hubScope?.accountId,
-    hubBots: hubScope?.bots,
-    hubConnected
-  })
   const matchedHubBot = mappedRouteKey
     ? hubScope?.bots.find((b) => b.routeKey === mappedRouteKey && b.enabled && b.route.accountId === hubScope.accountId)
     : undefined
@@ -337,73 +327,6 @@ const BotRow = memo(function BotRow({
       !s.canvasOpen &&
       !s.liveRunsOpen
   )
-  const selectBot = useBotStore((s) => s.selectBot)
-  const mountedRef = useRef(true)
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-  const clickSeqRef = useRef(0)
-  const handleSelect = (botId: string) => {
-    // Single-source-of-truth canonical DM (`RHEA-788`): whenever the Hub is connected and this
-    // local Bot is synced in the current account's directory on a direct-DM supported platform
-    // (`grok`, `meta-muse`, `gemini-web`), always route to the single canonical Hub DM.
-    if (canonicalHubBot && hubScope) {
-      const expectedScopeKey = makeHubScopeKey(hubScope.hubId, hubScope.accountId)
-      const initialHubConvId = hubScope.activeConversationId ?? null
-      const reqSeq = ++clickSeqRef.current
-      usePeerSelection.getState().clear()
-      useBotStore.setState({
-        selectedBotId: botId,
-        settingsOpen: false,
-        canvasOpen: false,
-        liveRunsOpen: false,
-        webSessionOpen: false,
-        webSessionTargetUrl: null
-      })
-      setActiveSurface('hub-conversation')
-      void openDirectDm({
-        targetRoute: canonicalHubBot.route,
-        targetRouteKey: canonicalHubBot.routeKey
-      }).then((res) => {
-        const curBot = useBotStore.getState()
-        const curHub = useHubConnectionStore.getState()
-        const curPeer = usePeerSelection.getState()
-        const overlayActive =
-          curBot.settingsOpen ||
-          curBot.canvasOpen ||
-          curBot.liveRunsOpen ||
-          curBot.webSessionOpen ||
-          curPeer.creatingRoom ||
-          Boolean(curPeer.selectedRoomId) ||
-          Boolean(curPeer.selectedPeerId)
-        const outcome = resolveCanonicalDmNavigationOutcome({
-          ok: res.ok,
-          mounted: mountedRef.current,
-          isLatestRequest: clickSeqRef.current === reqSeq,
-          expectedScopeKey,
-          currentScopeKey: curHub.getActiveScopeKey(),
-          expectedLocalBotId: botId,
-          currentLocalBotId: curBot.selectedBotId,
-          initialHubConvId,
-          currentHubConvId: curHub.getActiveScopedData()?.activeConversationId ?? null,
-          hasOtherInFlightOpen: curHub.openingDirectDm,
-          overlayActive
-        })
-        if (outcome === 'hub-conversation') {
-          useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
-        } else if (outcome === 'bot') {
-          useUnifiedSurfaceStore.getState().setActiveSurface('bot')
-          selectBot(botId)
-        }
-      })
-      return
-    }
-    setActiveSurface('bot')
-    selectBot(botId)
-  }
   // Shown only while pins are shared, where a pin that is not on the Hub would be a surprise.
   void useBotPinsVersion()
   const { target } = useBotGroups()
@@ -412,7 +335,7 @@ const BotRow = memo(function BotRow({
     : bot.pinned && !bot.pinOnAccount ? 'device' as const : undefined
   return (
     <BotListItem bot={bot} layout={layout} pinState={pinState} status={status} last={last} typing={typing}
-      activity={activity} selected={selected} onSelect={handleSelect} />
+      activity={activity} selected={selected} onSelect={(botId) => void openLocalBot(botId, mappedRouteKey)} />
   )
 })
 

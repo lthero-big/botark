@@ -11,6 +11,12 @@ import { roomDisplayTitle } from './roomTitle'
 import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { usePeerRoomPrefs } from '@/components/peers/peerRoomPrefs'
 import { BotList } from '@/components/sidebar/BotList'
+import { openLocalBot } from '@/services/openLocalBot'
+
+vi.mock('@/services/openLocalBot', async (original) => ({
+  ...(await original<typeof import('@/services/openLocalBot')>()),
+  openLocalBot: vi.fn(async () => true)
+}))
 
 vi.hoisted(() => {
   class FakeEvent {
@@ -437,6 +443,27 @@ describe('coordinator room title localization', () => {
     })
     expect(container.textContent).toContain('Muse · 管理者管理')
     expect(container.textContent).not.toContain('Muse · 管理员调度')
+  })
+
+  it('opens a Bot from CommandPalette the way the sidebar does, but a message hit in its local chat', async () => {
+    const bot = { ...museBot, groupId: 'g-work' }
+    vi.stubGlobal('requestAnimationFrame', (run: () => void) => { run(); return 0 })
+    vi.stubGlobal('dispatchEvent', () => true)
+    window.dispatchEvent ??= () => true
+    useBotStore.setState({
+      bots: [bot], paletteOpen: true, paletteKey: 1, paletteQuery: '', selectedBotId: null,
+      messages: { [bot.id]: [{ id: 'm-local', role: 'bot', text: 'local-only needle', createdAt: 1 }] } as never
+    })
+    root = createRoot(container as unknown as Element)
+    await act(async () => root!.render(createElement(CommandPalette)))
+    const row = (key: string) => allNodes(container).find((node) => node.attributes?.id === `palette-${key}`)!
+    await fire(row(`bot:${bot.id}`), 'click')
+    expect(openLocalBot).toHaveBeenCalledExactlyOnceWith(bot.id)
+
+    await act(async () => useBotStore.setState({ paletteOpen: true, paletteKey: 2, paletteQuery: 'needle' }))
+    await fire(row(`msg:${bot.id}:m-local`), 'click')
+    expect(openLocalBot).toHaveBeenCalledTimes(1)
+    expect(useBotStore.getState().selectedBotId).toBe(bot.id)
   })
 
   it('lists local and PeerSync rooms in the unified workspace order in CommandPalette', async () => {

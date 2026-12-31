@@ -9,7 +9,10 @@ import { usePeerSyncState } from '@/services/peerSyncBridge'
 import { useBotStore } from '@/store/botStore'
 import { usePrefsStore } from '@/store/prefsStore'
 import type { Bot } from '@/types'
+import { openLocalBot } from './openLocalBot'
 import { notifyBotReply, startDesktopNotifications } from './desktopNotifications'
+
+vi.mock('@/services/openLocalBot', () => ({ openLocalBot: vi.fn(async () => true) }))
 
 const originalLocale = usePrefsStore.getState().locale
 const originalRooms = useRooms.getState()
@@ -305,6 +308,16 @@ describe('desktop notification service', () => {
     }
     expect(useBotStore.getState().canvasOpen).toBe(true)
     expect(usePeerSelection.getState().selectedRoomId).toBeNull()
+  })
+
+  it('opens a Bot the way the sidebar does when its notification is clicked', () => {
+    useBotStore.setState({ bots: [makeBot('bot-1', 'Muse')] })
+    unsubscribe = startDesktopNotifications()
+    for (const listener of clickListeners) {
+      listener({ kind: 'reply', botId: 'bot-1' })
+      listener({ kind: 'reply', botId: 'deleted-bot' })
+    }
+    expect(openLocalBot).toHaveBeenCalledExactlyOnceWith('bot-1')
   })
 
   it('routes non-approval room clicks to local collaboration rooms or known PeerSync rooms', () => {

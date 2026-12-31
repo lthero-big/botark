@@ -25,6 +25,7 @@ import {
   canRetryCollabRun,
   isCollabRunResultUnknown,
   isFriendCollabRunActive,
+  isHubConsultTopic,
   type FriendCollabRun,
   type FriendCollabRunState,
   type FriendCollabThread,
@@ -807,7 +808,7 @@ export function CollabHistoryDrawer({
 
   const convThreads = useMemo(() => {
     const all = scoped?.collabThreads ?? []
-    return all.filter((t) => t.sourceConversationId === sourceConversationId)
+    return all.filter((t) => t.sourceConversationId === sourceConversationId && !isHubConsultTopic(t.topicKey))
   }, [scoped?.collabThreads, sourceConversationId])
 
   const filteredThreads = useMemo(() => {

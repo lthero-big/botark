@@ -11,6 +11,8 @@ import { cn } from '@/lib/cn'
 import { useOverlayLock } from '@/lib/overlay'
 import { botMatches } from '@/lib/selectors'
 import { buildSearchSnippet, searchRoomMessages } from '@/lib/conversationSearch'
+import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
+import { openLocalBot, openLocalMessages } from '@/services/openLocalBot'
 import { focusRoomMessage } from '@/rooms/roomFocus'
 import { shortcutLabel } from '@/lib/shortcuts'
 import { RoomAvatarCluster } from '@/rooms/RoomAvatarCluster'
@@ -106,8 +108,9 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
   const sections = useMemo(() => {
     const out: Array<[string, Row[]]> = []
     const openBot = (id: string) => () => {
-      selectBot(id)
-      window.dispatchEvent(new Event('bothub:focus-composer'))
+      void openLocalBot(id).then((opened) => {
+        if (opened) window.dispatchEvent(new Event('bothub:focus-composer'))
+      })
     }
 
     const workspaceRows: Row[] = []
@@ -242,9 +245,8 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
             subtitle: highlight(buildSearchSnippet(message.text, wanted), wanted),
             lead: <BotAvatar emoji={bot.emoji} seed={bot.id} avatar={bot.avatar} avatarShape={bot.avatarShape} avatarColor={bot.avatarColor} platformId={bot.platformId} size="xs" />,
             run: () => {
-              selectBot(bot.id)
-              const { webSessionOpen, closeWebSession } = useBotStore.getState()
-              if (webSessionOpen) closeWebSession()
+              // These are messages of the local chat; the synced one does not hold them.
+              openLocalMessages(bot.id)
               focusChatMessage(bot.id, message.id)
             }
           })
@@ -260,6 +262,7 @@ function PaletteBody({ onClose }: { onClose: () => void }) {
         subtitle: <>{highlight(sender, wanted)} · {highlight(snippet, wanted)}</>,
         lead: <RoomAvatarCluster members={room.members.slice(0, 2)} size="xs" />,
         run: () => {
+          useUnifiedSurfaceStore.getState().setActiveSurface('bot')
           selectBot(room.id)
           const { webSessionOpen, closeWebSession } = useBotStore.getState()
           if (webSessionOpen) closeWebSession()

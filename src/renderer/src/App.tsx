@@ -1,5 +1,6 @@
 import { useLocalDirectory } from '@/services/useLocalDirectory'
-import { buildLocalRouteMapping, resolveCanonicalDmNavigationOutcome, resolveCanonicalLocalDmTarget, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
+import { promoteLocalBot, resetPromotion } from '@/services/openLocalBot'
+import { buildLocalRouteMapping, resolveCanonicalLocalDmTarget, resolveLocalBotForHubRoute } from '@/lib/botRouteMapping'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { mountWebE2eHarness } from './lib/webE2eHarnessGate'
 import { desktopCopy } from '@/lib/desktopCopy'
@@ -116,6 +117,7 @@ export default function App() {
 
   // Unified Central Hub sync state (synchronization layer inside the single BotArk AppShell)
   const activeSurface = useUnifiedSurfaceStore((s) => s.activeSurface)
+  const localChatBotId = useUnifiedSurfaceStore((s) => s.localChatBotId)
   const setActiveSurface = useUnifiedSurfaceStore((s) => s.setActiveSurface)
   const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
   const hubProfiles = useHubConnectionStore((s) => s.profiles)
@@ -187,22 +189,14 @@ export default function App() {
   // so new messages never fork into legacy local provider sessions (`legacyLocalMessages`).
   const hubConnected =
     wsStatus === 'connected' && activeHubProfile?.connectionState === 'connected'
-  const mountedRef = useRef(true)
-  useEffect(() => {
-    mountedRef.current = true
-    return () => {
-      mountedRef.current = false
-    }
-  }, [])
-  const promotionSeqRef = useRef(0)
-  const lastPromotedCanonicalKeyRef = useRef<string | null>(null)
   useEffect(() => {
     if (!hubConnected || !activeHubScope) {
-      lastPromotedCanonicalKeyRef.current = null
+      resetPromotion()
       return
     }
     if (
       activeSurface !== 'bot' ||
+      localChatBotId === selectedBotId ||
       settingsOpen ||
       canvasOpen ||
       liveRunsOpen ||
@@ -225,57 +219,12 @@ export default function App() {
       hubBots: activeHubScope.bots,
       hubConnected
     })
-    if (!canonicalTarget) return
-    const scopeKey = `${activeHubScope.hubId}::${activeHubScope.accountId}`
-    const promotionKey = `${scopeKey}::${localBot.id}::${canonicalTarget.routeKey}`
-    if (lastPromotedCanonicalKeyRef.current === promotionKey) return
-    lastPromotedCanonicalKeyRef.current = promotionKey
-
-    const reqSeq = ++promotionSeqRef.current
-    const expectedBotId = localBot.id
-    const initialHubConvId = activeHubScope.activeConversationId ?? null
-    setActiveSurface('hub-conversation')
-    void useHubConnectionStore
-      .getState()
-      .openDirectDm({
-        targetRoute: canonicalTarget.route,
-        targetRouteKey: canonicalTarget.routeKey
-      })
-      .then((res) => {
-        const curBot = useBotStore.getState()
-        const curHub = useHubConnectionStore.getState()
-        const curPeer = usePeerSelection.getState()
-        const overlayActive =
-          curBot.settingsOpen ||
-          curBot.canvasOpen ||
-          curBot.liveRunsOpen ||
-          curBot.webSessionOpen ||
-          curPeer.creatingRoom ||
-          Boolean(curPeer.selectedRoomId) ||
-          Boolean(curPeer.selectedPeerId)
-        const outcome = resolveCanonicalDmNavigationOutcome({
-          ok: res.ok,
-          mounted: mountedRef.current,
-          isLatestRequest: promotionSeqRef.current === reqSeq,
-          expectedScopeKey: scopeKey,
-          currentScopeKey: curHub.getActiveScopeKey(),
-          expectedLocalBotId: expectedBotId,
-          currentLocalBotId: curBot.selectedBotId,
-          initialHubConvId,
-          currentHubConvId: curHub.getActiveScopedData()?.activeConversationId ?? null,
-          hasOtherInFlightOpen: curHub.openingDirectDm,
-          overlayActive
-        })
-        if (outcome === 'hub-conversation') {
-          useUnifiedSurfaceStore.getState().setActiveSurface('hub-conversation')
-        } else if (outcome === 'bot') {
-          useUnifiedSurfaceStore.getState().setActiveSurface('bot')
-        }
-      })
+    if (canonicalTarget) promoteLocalBot(localBot.id, canonicalTarget)
   }, [
     hubConnected,
     activeHubScope,
     activeSurface,
+    localChatBotId,
     settingsOpen,
     canvasOpen,
     liveRunsOpen,
@@ -287,9 +236,15 @@ export default function App() {
     pendingPermalinkJump,
     selectedBotId,
     bots,
-    localBotIdToRouteKey,
-    setActiveSurface
+    localBotIdToRouteKey
   ])
+
+  // The user left the local chat they had chosen to read, so it is an ordinary chat again.
+  useEffect(() => {
+    if (localChatBotId && (localChatBotId !== selectedBotId || selectedPeerId || selectedPeerRoomId || creatingPeerRoom)) {
+      setActiveSurface(activeSurface)
+    }
+  }, [localChatBotId, selectedBotId, selectedPeerId, selectedPeerRoomId, creatingPeerRoom, activeSurface, setActiveSurface])
 
   // When a Hub DM Bot is open, resolve a real Bot descriptor deterministically via
   // `localBotId ↔ routeKey` mapping (NEVER falling back to `displayName` matching — RHEA-768 P0-4).

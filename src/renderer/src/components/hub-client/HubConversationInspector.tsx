@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import type { PlatformId } from '@adapters/types'
 import { resolveBotAvailability, resolveHubBotAvailability } from '@shared/hub/botAvailability'
-import { isFriendCollabRunActive } from '@shared/hub/friendCollab'
+import { isFriendCollabRunActive, isHubConsultTopic } from '@shared/hub/friendCollab'
 import { buildBotRouteKey } from '@shared/richMessage'
 import { PaneHeader } from '@/components/layout/PaneHeader'
 import { formatHeartbeatAge, formatNodePlatformLabel } from '@/components/add-bot/CloudConnectorPanel'
@@ -93,7 +93,7 @@ export function HubConversationInspector() {
   const collabEnabled = scoped?.collabSupported !== false
   const conversationCollabThreads = useMemo(() => {
     if (!activeConvId || !scoped || !collabEnabled) return []
-    return (scoped.collabThreads ?? []).filter((t) => t.sourceConversationId === activeConvId)
+    return (scoped.collabThreads ?? []).filter((t) => t.sourceConversationId === activeConvId && !isHubConsultTopic(t.topicKey))
   }, [activeConvId, scoped, collabEnabled])
   const activeCollabRunCount = useMemo(() => {
     if (!activeConvId || !scoped || !collabEnabled) return 0

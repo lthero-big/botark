@@ -498,7 +498,7 @@ impl HubEngine {
         let now = now_ms();
         let mut flights = self.connector_run_flights.lock().unwrap();
 
-        let entry = PersistedConnectorRunDedupEntry {
+        let mut entry = PersistedConnectorRunDedupEntry {
             dedup_key: ticket.slot.dedup_key.clone(),
             base_event_key: ticket.slot.base_event_key.clone(),
             tenant_id: ticket.slot.tenant_id.clone(),
@@ -529,6 +529,10 @@ impl HubEngine {
 
         {
             let mut inner = self.inner.write().unwrap();
+            // The card of this turn may have been deleted before its answer is stored here.
+            if Self::is_deleted_card_locked(&inner, &entry.tenant_id, &entry.conversation_id, message_id) {
+                entry.erase_answer();
+            }
             inner
                 .event_log
                 .connector_run_dedup_ledger
@@ -679,6 +683,7 @@ impl HubEngine {
                             owner_id: ctx.actor_id.clone(),
                             tenant_id: ctx.tenant_id.clone(),
                             conversation_id: conversation_id.to_string(),
+                            card_id: entry.message_id.clone(),
                         });
                 }
             }

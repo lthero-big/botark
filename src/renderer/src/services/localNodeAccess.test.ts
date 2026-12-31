@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { DesktopExecutionNodeBridge, DesktopExecutionNodeConfigInput } from '@shared/desktopServerBridge'
 import type { HubBotDirectoryItem, HubAccountCollaborationPolicy, HubExecutionNodeStatus } from '@shared/hub/types'
 import { workspaceDirectory, relayReady, directoryLabel } from '@/lib/workspaceDirectory'
-import { syncLocalNode, pruneLocalNode, type LocalGrant } from './localNodeAccess'
+import { localRoutes, platformCapabilities, syncLocalNode, pruneLocalNode, type LocalGrant } from './localNodeAccess'
 import { revokeLocalBots, manageWorkspace, listWorkspaces } from './hubClient'
 import { buildGroupMentionCandidates } from '@/components/hub-client/groupMentionUtils'
 import { resolveDiscoverableFriends } from '@/lib/botFriendNetwork'
@@ -102,6 +102,9 @@ it('isolated desktop syncs nine routes, limits relay, reconciles login and never
   const sync = (publish: boolean) => syncLocalNode(bridge, auth, hubId, accountId, 'device', grants, () => true,
     publish ? { publish } : { publish, directory })
   await sync(true)
+  // Each platform says what it is good for; "text" would tell another Bot nothing.
+  expect(directory.slice(0, 3).map(b => b.capabilities?.[0])).toEqual(['search', 'writing', 'search'])
+  expect(directory.every(b => !(b.capabilities as string[]).includes('text'))).toBe(true)
   expect(workspaceDirectory(directory, policy, hubId, accountId, tenantId)).toHaveLength(9)
   expect(workspaceDirectory(directory, { ...policy, accountId: 'bob' }, hubId, 'bob', tenantId)).toHaveLength(0)
   expect(node.catalogBotKeys).toHaveLength(9)
@@ -142,4 +145,27 @@ it('uses membership invitation endpoints and replay headers, with activation sep
   await manageWorkspace(auth, { kind: 'leave', workspaceId: 'ws_lab' })
   expect(fetch.mock.calls.map(([url]) => url.split('/workspaces')[1])).toEqual(['','','/ws_lab/invites','/invites/invite/accept','/ws_lab/leave'])
   expect(JSON.parse(String(fetch.mock.calls[3]![1].body))).toEqual({ activate: false })
+})
+
+it('replaces only the legacy "text" tag of an already registered Bot', async () => {
+  const auth = { accessToken: 'qa', endpointUrl: 'https://qa.invalid', clockOffsetMs: 0 }
+  const grant: LocalGrant = { providerId: 'gemini-web', displayName: 'Demo', botId: 'b', localAccountId: 'l', connectorState: 'ready' }
+  const { nodeId, routes } = await localRoutes('hub', 'acct', 'device', [grant])
+  const node = { hubId: 'hub', accountId: 'acct', nodeId, status: 'online', exposedBotKeys: [routes[0]!.routeKey] }
+  const bridge = { getStatus: async () => node, configure: async () => node } as unknown as DesktopExecutionNodeBridge
+  const patched = async (capabilities: string[]) => {
+    const bodies: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(String(init.body)))
+      return Response.json({ ok: true })
+    }))
+    const bot = { routeKey: routes[0]!.routeKey, route: { hubId: 'hub', accountId: 'acct', providerId: 'gemini-web', botId: routes[0]!.botId },
+      providerId: 'gemini-web', enabled: true, locality: 'desktop_local_node', executionNodeId: nodeId, connectorState: 'ready',
+      displayName: 'Demo', capabilities } as unknown as HubBotDirectoryItem
+    await syncLocalNode(bridge, auth, 'hub', 'acct', 'device', [grant], () => true, { publish: false, directory: [bot] })
+    return bodies
+  }
+  expect(await patched(['text'])).toEqual([{ capabilities: platformCapabilities('gemini-web') }])
+  expect(await patched(['design'])).toEqual([])
+  expect(await patched([])).toEqual([])
 })

@@ -80,6 +80,10 @@ describe('parseHubConsultation', () => {
   })
 
   it.each([
+    ['TARGET_LIMIT_EXCEEDED', '未咨询'],
+    ['TARGET_NOT_REQUESTED', '未咨询'],
+    ['TARGET_UNCLEAR', '未咨询'],
+    ['PRIOR_TARGET_UNAVAILABLE', '未改发'],
     ['DIRECT_DM_ONLY', '不支持代为咨询'],
     ['DELEGATION_DISABLED', '未开启自动协作'],
     ['PROVIDER_AUTH_EXPIRED', '需要重新登录'],

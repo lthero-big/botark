@@ -1466,7 +1466,8 @@ async fn test_streaming_progress_preview_throttling_timeout_and_accepted_fence()
         json!({
             "phase": "streaming",
             "progressPhase": "generating",
-            "progressPreview": long_preview
+            "progressPreview": long_preview,
+            "previewGuard": "mode-v1"
         }),
     )
     .await;
@@ -1510,7 +1511,8 @@ async fn test_streaming_progress_preview_throttling_timeout_and_accepted_fence()
         json!({
             "phase": "streaming",
             "progressPhase": "generating",
-            "progressPreview": "Rapid chunk within 500ms window"
+            "progressPreview": "Rapid chunk within 500ms window",
+            "previewGuard": "mode-v1"
         }),
     )
     .await;

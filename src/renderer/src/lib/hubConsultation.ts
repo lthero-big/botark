@@ -70,6 +70,14 @@ function rejection(code: string | undefined): Outcome {
   switch (code) {
     case 'TARGET_NOT_AUTHORIZED':
       return { label: '未授权', detail: '不在当前已授权的好友中，没有发送请求。' }
+    case 'TARGET_LIMIT_EXCEEDED':
+      return { label: '未咨询', detail: '每条消息默认只咨询 1 个 Bot，没有向它发送请求。要同时问多个，请发送“/compare 名称1, 名称2：问题”。' }
+    case 'TARGET_NOT_REQUESTED':
+      return { label: '未咨询', detail: '不是你点名的 Bot，没有向它发送请求。' }
+    case 'TARGET_UNCLEAR':
+      return { label: '未咨询', detail: '不能确定要问哪一个 Bot，没有发送请求。请只写一个名称，或用“/compare 名称1, 名称2：问题”。' }
+    case 'PRIOR_TARGET_UNAVAILABLE':
+      return { label: '未改发', detail: '之前咨询的目标已不可用，没有改发给其他 Bot。' }
     case 'BOT_REVOKED':
     case 'BOT_DISABLED':
     case 'CONNECTOR_REVOKED':

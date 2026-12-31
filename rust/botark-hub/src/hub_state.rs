@@ -55,7 +55,7 @@ pub(crate) mod grok_collab;
 pub mod message_refs;
 mod quote;
 pub(crate) mod relay;
-pub(crate) mod relay_consult;
+pub(crate) mod consult;
 pub mod user_fields;
 pub(crate) mod workspaces;
 
@@ -657,12 +657,10 @@ pub struct HubEngine {
     relay: std::sync::Mutex<HashMap<String, relay::Job>>,
     pub(crate) relay_attachment_grants: std::sync::Mutex<HashMap<String, relay::RelayAttachmentGrant>>,
     pub(crate) relay_progress_throttle: std::sync::Mutex<HashMap<String, i64>>,
-    /// Consultations accepted under the state lock, started by the HTTP handler right after.
-    pending_relay_consults: std::sync::Mutex<Vec<relay_consult::PendingRelayConsult>>,
     relay_claim_tickets: std::sync::atomic::AtomicU64,
     /// Per tenant and node: the ticket of its newest valid claim request.
     relay_claim_slots: std::sync::Mutex<HashMap<(String, String), Arc<std::sync::Mutex<u64>>>>,
-    /// Per tenant: how many consultations may really run at once, whatever started them.
+    /// Per tenant: how many bots consultations may be asking at once.
     consult_slots: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
     pub friend_mcp_tokens: crate::friend_mcp::FriendMcpTokenRegistry,
     pub grok_routine: Arc<crate::grok_routine::GrokRoutineBridge>,
@@ -758,7 +756,12 @@ impl HubEngine {
         if reconciled > 0 {
             storage.save_event_log(&event_log)?;
         }
-        let content_slots = storage.load_content_slots()?.unwrap_or_default();
+        let mut content_slots = storage.load_content_slots()?.unwrap_or_default();
+        if consult::reconcile_on_startup(&mut event_log, &mut content_slots.slots, startup_now) > 0 {
+            storage.save_content_slots(&content_slots)?;
+            storage.save_event_log(&event_log)?;
+        }
+        Self::finish_deletes(storage.as_ref(), &mut event_log, &mut content_slots)?;
         let mut security_state = storage
             .load_security_state()?
             .unwrap_or_else(|| SecurityStateSnapshot::new_with_secret(random_base64url(32)));
@@ -880,7 +883,6 @@ impl HubEngine {
             relay: Default::default(),
             relay_attachment_grants: Default::default(),
             relay_progress_throttle: Default::default(),
-            pending_relay_consults: Default::default(),
             relay_claim_tickets: Default::default(),
             relay_claim_slots: Default::default(),
             consult_slots: Default::default(),
@@ -1026,6 +1028,7 @@ impl HubEngine {
             "cross_conversation_references_v1".to_string(),
             user_fields::BOT_USER_FIELDS_CAPABILITY.to_string(),
             bot_groups::BOT_GROUP_SYNC_CAPABILITY.to_string(),
+            consult::CAPABILITY.to_string(),
         ];
         if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
             capabilities.push("auth-cookie-refresh-v1".to_string());
@@ -5534,11 +5537,32 @@ impl HubEngine {
         content_slot_id: Option<String>,
         payload: serde_json::Map<String, Value>,
     ) -> HubEvent {
-        inner.event_log.latest_log_seq += 1;
+        Self::append_event(
+            &mut inner.event_log, tenant_id, conversation_id, conversation_seq, event_type, actor_id, device_id,
+            occurred_at_ms, idempotency_key, visibility, content_slot_id, payload,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_event(
+        log: &mut EventLogSnapshot,
+        tenant_id: &str,
+        conversation_id: &str,
+        conversation_seq: u64,
+        event_type: &str,
+        actor_id: &str,
+        device_id: &str,
+        occurred_at_ms: i64,
+        idempotency_key: Option<String>,
+        visibility: MessageVisibility,
+        content_slot_id: Option<String>,
+        payload: serde_json::Map<String, Value>,
+    ) -> HubEvent {
+        log.latest_log_seq += 1;
         let event = HubEvent {
             event_id: format!("evt_{}", generate_uuid_v7(occurred_at_ms)),
             tenant_id: tenant_id.to_string(),
-            log_seq: inner.event_log.latest_log_seq,
+            log_seq: log.latest_log_seq,
             conversation_id: conversation_id.to_string(),
             conversation_seq,
             event_type: event_type.to_string(),
@@ -5550,7 +5574,7 @@ impl HubEngine {
             content_slot_id,
             payload,
         };
-        inner.event_log.events.push(event.clone());
+        log.events.push(event.clone());
         event
     }
 
@@ -5602,7 +5626,12 @@ impl HubEngine {
             version: rec.version,
             status: rec.status.clone(),
             visibility: rec.visibility.clone(),
-            metadata: rec.metadata.clone(),
+            // Of a deleted card only the marker is left, whatever its slots still hold.
+            metadata: if consult::is_card(rec) && rec.status == "active" {
+                consult::shown_metadata(&inner.content_slots.slots, &rec.current_content_slot_id, rec.metadata.clone())
+            } else {
+                rec.metadata.clone()
+            },
             created_at_ms: rec.created_at_ms,
             updated_at_ms: rec.updated_at_ms,
             deleted_at_ms: rec.deleted_at_ms,
@@ -5801,6 +5830,9 @@ impl HubEngine {
                     .cloned()
                     .unwrap_or_default();
                 safe_payload.insert("text".to_string(), Value::String(text));
+                if let Some(meta) = consult::shown_metadata(&inner.content_slots.slots, slot_id, None) {
+                    safe_payload.insert("metadata".to_string(), meta);
+                }
             }
         }
         ProjectedHubEvent {
@@ -6984,6 +7016,7 @@ impl HubEngine {
             None,
             OfflineQueuePolicy::FailClosed,
             None,
+            None,
         )
     }
 
@@ -7018,6 +7051,7 @@ impl HubEngine {
             idempotency_key,
             None,
             OfflineQueuePolicy::FailClosed,
+            None,
             None,
         )
     }
@@ -7089,6 +7123,7 @@ impl HubEngine {
             None,
             OfflineQueuePolicy::FailClosed,
             None,
+            None,
         )
     }
 
@@ -7110,6 +7145,7 @@ impl HubEngine {
         idempotency_key: Option<&str>,
         offline_queue_policy: OfflineQueuePolicy,
         offline_queue_ttl_ms: Option<i64>,
+        consult_intent: Option<String>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         self.post_message_with_id_internal(
             ctx,
@@ -7128,6 +7164,7 @@ impl HubEngine {
             None,
             offline_queue_policy,
             offline_queue_ttl_ms,
+            consult_intent,
         )
     }
 
@@ -7182,6 +7219,7 @@ impl HubEngine {
             Some(bot_author),
             OfflineQueuePolicy::FailClosed,
             None,
+            None,
         )
     }
 
@@ -7204,6 +7242,7 @@ impl HubEngine {
         bot_author: Option<&InternalBotAuthor>,
         offline_queue_policy: OfflineQueuePolicy,
         offline_queue_ttl_ms: Option<i64>,
+        consult_intent: Option<String>,
     ) -> HubResult<(HubMessage, bool, Option<Vec<HubBotRouteReceipt>>)> {
         let mut clean_references: Vec<MessageReference> = match references_opt {
             Some(ref raw_refs) if !raw_refs.is_empty() => {
@@ -7273,6 +7312,9 @@ impl HubEngine {
         let (caller_kind, caller_display_name, caller_route) = {
             Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
             if bot_author.is_none() {
+                if metadata.is_some_and(|m| m.get(consult::META).is_some()) {
+                    return Err(HubError::forbidden("Only the Hub writes consultation cards"));
+                }
                 if let Some(meta_kind) = metadata
                     .and_then(|v| v.as_object())
                     .and_then(|m| m.get("kind"))
@@ -7386,22 +7428,24 @@ impl HubEngine {
             }
             None => None,
         };
-        let payload_hash = sha256_hex(
-            &json!({
-                "tenantId": ctx.tenant_id,
-                "conversationId": conversation_id,
-                "text": text,
-                "authorId": effective_author_id,
-                "authorKind": effective_author_kind,
-                "threadId": thread_id,
-                "parentMessageId": parent_message_id,
-                "replyToMessageId": reply_to_message_id,
-                "mentions": mentions,
-                "attachmentIds": clean_attachment_ids,
-                "references": clean_references
-            })
-            .to_string(),
-        );
+        let mut bound_payload = json!({
+            "tenantId": ctx.tenant_id,
+            "conversationId": conversation_id,
+            "text": text,
+            "authorId": effective_author_id,
+            "authorKind": effective_author_kind,
+            "threadId": thread_id,
+            "parentMessageId": parent_message_id,
+            "replyToMessageId": reply_to_message_id,
+            "mentions": mentions,
+            "attachmentIds": clean_attachment_ids,
+            "references": clean_references
+        });
+        // Only when set, so that keys stored before an upgrade keep their hash.
+        if let Some(intent) = &consult_intent {
+            bound_payload["consultIntent"] = json!(intent);
+        }
+        let payload_hash = sha256_hex(&bound_payload.to_string());
         if let Some(cached) = Self::lookup_idempotency(&inner, ledger_key.as_deref(), &payload_hash, now)? {
             if let Ok(mut msg) = serde_json::from_value::<HubMessage>(cached) {
                 if msg.references.iter().any(MessageReference::is_selection) {
@@ -7579,6 +7623,9 @@ impl HubEngine {
                         && existing.thread_id == thread_id
                         && existing.parent_message_id == parent_message_id
                         && existing.reply_to_message_id == reply_to_message_id
+                        && existing.consult_intent == consult_intent
+                        && existing.attachments.len() == clean_attachment_ids.len()
+                        && existing.attachments.iter().all(|a| clean_attachment_ids.contains(&a.attachment_id))
                         && existing.references.len() == clean_references.len()
                         && existing.references.iter().zip(&clean_references)
                             .all(|(stored, retry)| stored.matches_retry(retry));
@@ -7761,7 +7808,6 @@ impl HubEngine {
                             offline_queue_policy,
                             effective_offline_ttl_ms,
                             now,
-                            None,
                             Some((message_id.as_str(), ctx.actor_id.as_str(), text)),
                         ) {
                             Ok((job, ev_opt)) => {
@@ -7882,6 +7928,7 @@ impl HubEngine {
             external_ref: None,
             attachments: bound_attachments,
             references: clean_references,
+            consult_intent,
         };
 
         let cached = Self::hydrate_message(&inner, &record);
@@ -8176,6 +8223,11 @@ impl HubEngine {
                     "Only author or owner/admin may edit this message",
                 ));
             }
+            if bot_author.is_none()
+                && (consult::is_card(rec) || metadata.is_some_and(|m| m.get(consult::META).is_some()))
+            {
+                return Err(HubError::forbidden("Only the Hub writes consultation cards"));
+            }
             if rec.status == "deleted" {
                 return Err(HubError::with_details(
                     "DELETED_CONFLICT",
@@ -8352,42 +8404,89 @@ impl HubEngine {
                 ));
             }
             if rec.status == "deleted" {
-                return Ok((Self::hydrate_message(&inner, rec), true));
+                let hydrated = Self::hydrate_message(&inner, rec);
+                // Something may be left of it, or have come in since.
+                match consult::consult_id_of(rec).map(String::from) {
+                    Some(id) => self.erase_consult_locked(&mut inner, &ctx.tenant_id, &id)?,
+                    None => self.finish_deletes_locked(&mut inner, &ctx.tenant_id, message_id)?,
+                }
+                return Ok((hydrated, true));
             }
         }
 
-        // Physically shred all revision slots + attachment slots + encrypted attachment blobs!
+        self.commit_deletion_locked(&mut inner, |log| {
+            self.mark_message_deleted(log, ctx, conversation_id, msg_idx, reason, idempotency_key, now)
+        })?;
+
+        let hydrated = Self::hydrate_message(&inner, &inner.event_log.messages_by_conversation[&key][msg_idx]);
+        Self::push_audit(
+            &mut inner,
+            "message.deleted",
+            "allow",
+            Some(&ctx.tenant_id),
+            Some(&ctx.actor_id),
+            Some(&ctx.device_id),
+            Some(conversation_id),
+            Some("message"),
+            Some(message_id),
+            Some("CONTENT_SHREDDED"),
+        );
+        let finished = self.finish_deletes_locked(&mut inner, &ctx.tenant_id, message_id);
+        self.persist_security_state(&mut inner)?;
+        finished?;
+        Ok((hydrated, false))
+    }
+
+    /// Everything a deletion changes in the log. It touches nothing else, see `commit_deletion_locked`.
+    #[allow(clippy::too_many_arguments)]
+    fn mark_message_deleted(
+        &self,
+        log: &mut EventLogSnapshot,
+        ctx: &RequestContext,
+        conversation_id: &str,
+        msg_idx: usize,
+        reason: Option<&str>,
+        idempotency_key: Option<&str>,
+        now: i64,
+    ) -> (PendingDelete, Option<HubEvent>) {
+        let key = conv_composite_key(&ctx.tenant_id, conversation_id);
         let (mut slot_ids, msg_id_owned, vis) = {
-            let rec = &inner.event_log.messages_by_conversation[&key][msg_idx];
+            let rec = &log.messages_by_conversation[&key][msg_idx];
             let mut ids: Vec<String> = rec
                 .revisions
                 .iter()
                 .map(|r| r.content_slot_id.clone())
                 .collect();
             ids.push(rec.current_content_slot_id.clone());
+            if consult::is_card(rec) {
+                ids.extend(ids.clone().iter().map(|id| consult::card_slot(id)));
+            }
             (ids, rec.message_id.clone(), rec.visibility.clone())
         };
-        let mut blob_ids_to_shred: Vec<String> = Vec::new();
-        for att in &mut inner.event_log.attachments {
-            if att.tenant_id == ctx.tenant_id && att.parent_message_id == msg_id_owned {
-                slot_ids.push(att.content_slot_id.clone());
-                att.status = Some("shredded".to_string());
-                blob_ids_to_shred.push(att.attachment_id.clone());
+        let consult_id =
+            consult::consult_id_of(&log.messages_by_conversation[&key][msg_idx]).map(String::from);
+        let mut left =
+            PendingDelete { tenant_id: ctx.tenant_id.clone(), id: msg_id_owned.clone(), ..Default::default() };
+        if let Some(id) = &consult_id {
+            consult::erase_runs(log, &ctx.tenant_id, id, now, &mut left);
+            // A suggestion is also the stored answer of the turn that made it.
+            for e in log.connector_run_dedup_ledger.values_mut().filter(|e| {
+                e.tenant_id == ctx.tenant_id && e.message_id.as_ref() == Some(&msg_id_owned)
+            }) {
+                e.erase_answer();
             }
         }
-        for slot in slot_ids {
-            inner.content_slots.slots.remove(&slot);
+        for att in &mut log.attachments {
+            if att.tenant_id == ctx.tenant_id && att.parent_message_id == msg_id_owned && !consult::is_shredded(att) {
+                slot_ids.push(att.content_slot_id.clone());
+                att.status = Some("shredded".to_string());
+                left.attachment_ids.push(att.attachment_id.clone());
+            }
         }
-        for att_id in &blob_ids_to_shred {
-            let _ = self.storage.delete_attachment_blob(att_id);
-        }
-        if !blob_ids_to_shred.is_empty() {
-            self.invalidate_relay_grants_for_attachments(&ctx.tenant_id, &blob_ids_to_shred);
-        }
+        left.slot_ids.append(&mut slot_ids);
 
         let seq = {
-            let conv = inner
-                .event_log
+            let conv = log
                 .conversations
                 .iter_mut()
                 .find(|c| c.tenant_id == ctx.tenant_id && c.conversation_id == conversation_id)
@@ -8398,14 +8497,14 @@ impl HubEngine {
         };
 
         let mut ev_payload = serde_json::Map::new();
-        ev_payload.insert("messageId".into(), json!(message_id));
+        ev_payload.insert("messageId".into(), json!(msg_id_owned));
         ev_payload.insert("deletedBy".into(), json!(ctx.actor_id));
         if let Some(r) = reason {
             ev_payload.insert("reason".into(), json!(r));
         }
 
-        let event = Self::append_event_locked(
-            &mut inner,
+        let event = Self::append_event(
+            log,
             &ctx.tenant_id,
             conversation_id,
             seq,
@@ -8419,19 +8518,20 @@ impl HubEngine {
             ev_payload,
         );
 
-        let rec_clone = {
-            let rec = &mut inner.event_log.messages_by_conversation.get_mut(&key).unwrap()[msg_idx];
+        {
+            let rec = &mut log.messages_by_conversation.get_mut(&key).unwrap()[msg_idx];
             rec.status = "deleted".to_string();
             rec.deleted_at_ms = Some(now);
             rec.deleted_by = Some(ctx.actor_id.clone());
             rec.updated_at_ms = now;
             rec.references.clear();
+            if consult_id.is_some() {
+                rec.attachments.clear();
+            }
             rec.audit.last_event_id = event.event_id.clone();
             rec.audit.deleted_audit_reason = reason.map(String::from);
-            rec.clone()
-        };
-        for msg in inner
-            .event_log
+        }
+        for msg in log
             .messages_by_conversation
             .values_mut()
             .flatten()
@@ -8448,7 +8548,7 @@ impl HubEngine {
                 }
             }
         }
-        for ev in &mut inner.event_log.events {
+        for ev in &mut log.events {
             if ev.tenant_id == ctx.tenant_id
                 && ev.conversation_id == conversation_id
                 && ev.event_type == "message.created"
@@ -8459,24 +8559,80 @@ impl HubEngine {
             }
         }
 
-        let hydrated = Self::hydrate_message(&inner, &rec_clone);
-        Self::push_audit(
-            &mut inner,
-            "message.deleted",
-            "allow",
-            Some(&ctx.tenant_id),
-            Some(&ctx.actor_id),
-            Some(&ctx.device_id),
-            Some(conversation_id),
-            Some("message"),
-            Some(message_id),
-            Some("CONTENT_SHREDDED"),
-        );
-        self.broadcast_event_locked(&inner, &event);
-        self.persist_content_slots(&inner)?;
-        self.persist_event_log(&inner)?;
-        self.persist_security_state(&mut inner)?;
-        Ok((hydrated, false))
+        (left, Some(event))
+    }
+
+    /// The only way to delete content. Saving the changed log, with the list of what is left to
+    /// erase, is the commit. Before it nothing but the log is touched, and if it fails the log is
+    /// put back: the content is then whole in memory and on the disk, whatever is written next.
+    /// After it nothing can read the content, and `finish_deletes` erases it from the disk.
+    fn commit_deletion_locked(
+        &self,
+        inner: &mut HubInner,
+        change: impl FnOnce(&mut EventLogSnapshot) -> (PendingDelete, Option<HubEvent>),
+    ) -> HubResult<()> {
+        let before = inner.event_log.clone();
+        let (left, event) = change(&mut inner.event_log);
+        inner.event_log.pending_deletes.push(left.clone());
+        if let Err(e) = self.persist_event_log(inner) {
+            inner.event_log = before;
+            return Err(e);
+        }
+        for slot in &left.slot_ids {
+            inner.content_slots.slots.remove(slot);
+        }
+        inner.run_chunks.retain(|_, c| c.tenant_id != left.tenant_id || c.card_id.as_ref() != Some(&left.id));
+        self.invalidate_relay_grants_for_attachments(&left.tenant_id, &left.attachment_ids);
+        if let Some(event) = event {
+            self.broadcast_event_locked(inner, &event);
+        }
+        Ok(())
+    }
+
+    fn is_delete_pending(inner: &HubInner, tenant: &str, id: &str) -> bool {
+        inner.event_log.pending_deletes.iter().any(|p| p.tenant_id == tenant && p.id == id)
+    }
+
+    /// Fails while something of deletion `id` is left. Others that are left do not make it fail.
+    fn finish_deletes_locked(&self, inner: &mut HubInner, tenant: &str, id: &str) -> HubResult<()> {
+        if !Self::is_delete_pending(inner, tenant, id) {
+            return Ok(());
+        }
+        Self::finish_deletes(self.storage.as_ref(), &mut inner.event_log, &mut inner.content_slots)?;
+        if Self::is_delete_pending(inner, tenant, id) {
+            return Err(HubError::internal(
+                "The message is deleted, but a file of it could not be erased yet. Delete it again to retry",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Erases what committed deletions left behind. `log` with its list is on the disk already.
+    /// Whatever cannot be erased stays on the list.
+    fn finish_deletes(
+        storage: &dyn StorageBackend,
+        log: &mut EventLogSnapshot,
+        slots: &mut ContentSlotsSnapshot,
+    ) -> HubResult<()> {
+        if log.pending_deletes.is_empty() {
+            return Ok(());
+        }
+        for slot in log.pending_deletes.iter().flat_map(|p| &p.slot_ids) {
+            slots.slots.remove(slot);
+        }
+        storage.save_content_slots(slots)?;
+        let before = log.pending_deletes.clone();
+        for p in &mut log.pending_deletes {
+            p.slot_ids.clear();
+            p.attachment_ids.retain(|id| {
+                storage
+                    .delete_attachment_blob(id)
+                    .inspect_err(|e| tracing::error!(code = %e.code, "failed to erase a deleted file, will retry"))
+                    .is_err()
+            });
+        }
+        log.pending_deletes.retain(|p| !p.attachment_ids.is_empty());
+        storage.save_event_log(log).inspect_err(|_| log.pending_deletes = before)
     }
 
     pub fn search_messages(
@@ -15931,6 +16087,9 @@ impl HubEngine {
                         HubError::not_found(format!("sourceMessageId not found: {}", src_mid))
                     })?;
                 let hydrated = Self::hydrate_message(&inner, msg_rec);
+                if msg_rec.consult_intent.is_some() || consult::is_command(&hydrated.text) {
+                    return Err(consult::not_for_the_bot());
+                }
                 let p = prompt_opt
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -16060,7 +16219,6 @@ impl HubEngine {
                     offline_queue_policy,
                     effective_offline_ttl_ms,
                     now,
-                    None,
                     None,
                 )?;
                 if job.state == GroupRelayJobState::QueuedOffline {
@@ -21479,15 +21637,21 @@ impl HubEngine {
 
         let now = now_ms();
         let mut inner = self.inner.write().unwrap();
-        if Self::consult_parent_stopped_locked(
+        if !self.consult_may_send_locked(
             &inner,
-            &ctx.tenant_id,
+            ctx,
+            source_conversation_id,
             idempotency_key,
-            correlation_id,
+            consult::Outgoing {
+                target_route_key: &target_route.route_key(),
+                question: clean_q,
+                attachment_ids: authorized_attachment_ids.iter().map(String::as_str).collect(),
+                extras: excerpts.len() + authorized_excerpt_ids.len() + authorized_artifact_ids.len(),
+            },
         ) {
             return Err(HubError::conflict(
-                "PARENT_TURN_STOPPED",
-                "The direct DM turn that asked for this consultation is no longer active",
+                "CONSULT_NOT_ACTIVE",
+                "This consultation was not approved for this target and question, or has ended",
             ));
         }
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, false)?;
@@ -21539,6 +21703,9 @@ impl HubEngine {
             )?;
 
         let requested_topic = normalize_collab_topic_key(topic_key_opt)?;
+        if consult::topic_is_reserved(&requested_topic, idempotency_key) {
+            return Err(HubError::invalid_input("This topicKey is reserved for consultations run by the Hub"));
+        }
         let (_, dedup_key) = compute_collab_dedup_key(
             &ctx.tenant_id,
             source_conversation_id,
@@ -21907,6 +22074,13 @@ impl HubEngine {
             (run, internal)
         };
 
+        // A new key would step around the card and its confirmation.
+        if consult::is_consult_run(&orig_run) {
+            return Err(HubError::conflict(
+                "CONSULT_NOT_RETRYABLE",
+                "A consultation run by the Hub is asked again with a new message, not with a retry",
+            ));
+        }
         if orig_run.state == FriendCollabRunState::RevokedCancelled {
             return Err(HubError::new(
                 "COLLAB_PERMISSION_REVOKED",
@@ -22154,6 +22328,7 @@ impl HubEngine {
             external_ref: None,
             attachments: Vec::new(),
             references: Vec::new(),
+            consult_intent: None,
         };
         let key = conv_composite_key(tenant_id, backing_conversation_id);
         inner
@@ -22212,24 +22387,6 @@ impl HubEngine {
         if run_snap.state.is_terminal() {
             return Ok(None);
         }
-        if let Some(job_id) = Self::consult_parent_stopped_locked(
-            &inner,
-            &ctx.tenant_id,
-            &run_snap.idempotency_key,
-            &run_snap.correlation_id,
-        )
-        .then(|| relay_consult::parent_job_id(&run_snap))
-        .flatten()
-        {
-            let mut undo = relay::RelayUndo::begin(&inner);
-            let (events, stopped) =
-                Self::stop_consult_runs_locked(&mut inner, &mut undo, job_id, now);
-            self.commit_relay_locked(&mut inner, undo, &events)?;
-            drop(inner);
-            self.signal_consult_runs_stopped(&ctx.tenant_id, &stopped);
-            return Ok(None);
-        }
-
         let thread_snap = inner
             .event_log
             .collab_threads
@@ -22265,7 +22422,26 @@ impl HubEngine {
         let valid_boundary = perm_ok
             .as_ref()
             .is_ok_and(|p| p.permission_boundary_hash == thread_snap.permission_boundary_hash)
-            && thread_snap.status == FriendCollabThreadStatus::Active;
+            && thread_snap.status == FriendCollabThreadStatus::Active
+            && self.consult_may_send_locked(
+                &inner,
+                ctx,
+                &run_snap.source_conversation_id,
+                &run_snap.idempotency_key,
+                consult::Outgoing {
+                    target_route_key: &run_snap.target_route_key,
+                    question: &run_snap.core_question,
+                    // The files that were really read for this send, not the ones that were asked for.
+                    attachment_ids: run_snap
+                        .forwarded_attachments
+                        .iter()
+                        .map(|a| a.attachment_id.as_deref().unwrap_or(""))
+                        .collect(),
+                    extras: inner.event_log.collab_run_internals.get(run_id).map_or(1, |m| {
+                        m.excerpts.len() + m.authorized_excerpt_ids.len() + m.authorized_artifact_ids.len()
+                    }),
+                },
+            );
 
         if !valid_boundary {
             let run = &mut inner.event_log.collab_runs[idx];

@@ -23,6 +23,7 @@ import {
   type PostExecutionNodeStatusParams,
   type PostExecutionNodeStatusResult
 } from './hubTransport'
+import { firstCharacters } from './previewText'
 import type { DesktopServerProfileStore } from './serverProfileStore'
 
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000
@@ -962,7 +963,7 @@ export class LocalRelayWorker {
         }
         const safePreview =
           typeof progressPreview === 'string' && progressPreview.trim() && !containsLocalSecret(progressPreview)
-            ? progressPreview.trim().slice(0, MAX_PROGRESS_PREVIEW_CHARS)
+            ? firstCharacters(progressPreview.trim(), MAX_PROGRESS_PREVIEW_CHARS)
             : undefined
         const body: Record<string, unknown> = {
           phase,

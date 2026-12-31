@@ -4,7 +4,7 @@ import {
   supportsLocalAutoCollabRelay,
   supportsLocalIsolatedFreshSession
 } from '@shared/hub/botAvailability'
-import { formatBotRouteKey, type HubBotDirectoryItem, type HubPlatformId } from '@shared/hub/types'
+import { formatBotRouteKey, type BotCapabilityTag, type HubBotDirectoryItem, type HubPlatformId } from '@shared/hub/types'
 import { resolveLocalAccountStatus } from '@shared/hub/localAccountStatus'
 import type { Bot, BotAccount } from '@/types'
 import { registerLocalBots, patchLocalBot, tombstoneLocalBot, type HubAuthParams } from './hubClient'
@@ -16,6 +16,20 @@ export interface LocalGrant {
   providerId: HubPlatformId
   selectedAgentId?: string
   connectorState: NonNullable<HubBotDirectoryItem['connectorState']>
+}
+
+/** What each platform is good for, so another Bot can choose whom to ask. Never holds the user's own notes. */
+export function platformCapabilities(providerId: HubPlatformId): readonly BotCapabilityTag[] {
+  switch (providerId) {
+    case 'gemini-web':
+      return ['search', 'reasoning', 'multimodal', 'writing']
+    case 'grok':
+      return ['search', 'reasoning', 'execution']
+    case 'meta-muse':
+      return ['writing', 'multimodal', 'execution']
+    default:
+      return ['writing']
+  }
 }
 
 export function resolveConnectorStateFromLocalAccount(
@@ -82,7 +96,7 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
       connectorState: grant.connectorState,
       enabled: true,
       acceptsDelegation: supportsLocalAutoCollabRelay(grant.providerId),
-      capabilities: ['text']
+      capabilities: platformCapabilities(grant.providerId)
     })))
     entries = result.bots
     if (result.failedCount || !routes.every(r => entries.some(b => b.routeKey === r.routeKey &&
@@ -173,6 +187,10 @@ export async function syncLocalNode(bridge: DesktopExecutionNodeBridge, auth: Hu
       const patch: Parameters<typeof patchLocalBot>[2] = {}
       if (bot.connectorState !== grant.connectorState) {
         patch.connectorState = grant.connectorState
+      }
+      // Older desktops registered every Bot as just "text". Tags anyone chose are left alone.
+      if (bot.capabilities?.length === 1 && (bot.capabilities[0] as string) === 'text') {
+        patch.capabilities = platformCapabilities(grant.providerId)
       }
       if (mode.syncMetadata) {
         if (grant.displayName && bot.displayName !== grant.displayName) {

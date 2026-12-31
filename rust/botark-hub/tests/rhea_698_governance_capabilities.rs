@@ -1417,6 +1417,7 @@ async fn export_acl_redaction_content_disposition_injection_and_2mib_cap() {
                 external_ref: None,
                 attachments: vec![],
                 references: vec![],
+                consult_intent: None,
             });
     }
 
