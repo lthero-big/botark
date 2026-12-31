@@ -36,7 +36,7 @@ class FakeHub {
   /** A hit that belongs to no single entry. */
   secretOutside = false
   /** Answers instead of the Hub, by path. */
-  refusals = new Map<string, { status: number; code: string }>()
+  refusals = new Map<string, { status: number; code?: string; body?: Body }>()
   sentTo: { path: string; endpoint: string; body: Body }[] = []
   before?: (path: string) => void
   dropAfter?: string
@@ -50,14 +50,14 @@ class FakeHub {
     this.log.push(short)
     this.sentTo.push({ path, endpoint: options.endpointUrl, body: (options.jsonBody ?? {}) as Body })
     const refusal = this.refusals.get(path)
-    if (refusal) return this.answer(refusal.status, { ok: false, error: { code: refusal.code } })
+    if (refusal) return this.answer(refusal.status, refusal.body ?? { ok: false, error: { code: refusal.code } })
     if (path === '/manage/withdraw') {
       const { hubId, ticket } = options.jsonBody as Body
       if (hubId !== HUB || !String(ticket).startsWith('SECRET-TICKET-mac-')) return this.answer(403, { ok: false, code: 'manage_withdraw_invalid' })
       const device = ticket.replace('SECRET-TICKET-', '')
       this.tokens.delete(device.replace('mac', 'token'))
       for (const [key, { by }] of this.scopes) if (by === device) { this.scopes.delete(key); this.copies.delete(key) }
-      return this.ok()
+      return this.ok({ withdrawn: true })
     }
     const token = String((options.headers as Body)['Authorization'] ?? '').replace('Bearer ', '')
     if (!this.tokens.has(token)) return this.answer(401, { ok: false, code: 'UNAUTHORIZED' })
@@ -95,7 +95,10 @@ class FakeHub {
     if (path === '/manage/status') return this.ok(this.status)
     if (path === '/manage/grants' && body['scopes']) {
       for (const scope of body['scopes'] as Scope[]) {
-        const known = this.scopes.get(this.key(scope))
+        const found = this.scopes.get(this.key(scope))
+        // Another login starts over with a new epoch, and the old copy is gone.
+        const known = found?.by === device ? found : undefined
+        if (!known) this.copies.delete(this.key(scope))
         this.scopes.set(this.key(scope), {
           scope, by: device, epoch: known?.epoch ?? `e${++this.next}`, grantees: body['grantees'].map((g: Body) => g['deviceId'])
         })
@@ -104,15 +107,16 @@ class FakeHub {
     }
     if (path === '/manage/grants') {
       return this.ok({
-        scopes: [...this.scopes.values()].map(({ scope, epoch, grantees }) => ({
-          scope, epoch, isSource: true, grantees: grantees.map((deviceId) => ({ deviceId, action: 'read' }))
+        // Only the login that shares it learns the epoch.
+        scopes: [...this.scopes.values()].map(({ scope, epoch, grantees, by }) => ({
+          scope, epoch: by === device ? epoch : null, isSource: by === device, grantees: grantees.map((deviceId) => ({ deviceId, action: 'read' }))
         }))
       })
     }
     if (path === '/manage/disable') {
       if (body['kind'] === 'scope') this.drop((scope) => this.key(scope) === this.key(body['scope']))
       else this.drop((scope) => scope.platformAccount === body['platformAccount'])
-      return this.ok()
+      return this.ok({ disabled: true })
     }
     if (path === '/manage/refresh/claim') return this.ok({ refreshes: this.refreshes.splice(0) })
     if (path === '/manage/refresh/failed') {
@@ -122,14 +126,15 @@ class FakeHub {
     if (path === '/manage/digests') {
       return this.ok({ results: body['items'].map((item: Body) => {
         const scope = this.scopes.get(this.key(item['scope']))
-        if (scope?.epoch !== item['epoch']) return 'not_authorized'
+        if (scope?.epoch !== item['epoch'] || scope?.by !== device) return 'not_authorized'
         const copy = this.copies.get(this.key(item['scope']))
         return copy !== undefined && createHash('sha256').update(copy).digest('hex') === item['sha256'] ? 'current' : 'needed'
       }) })
     }
     if (path === '/manage/uploads') {
       const scope = body['scope'] as Scope
-      if (this.scopes.get(this.key(scope))?.epoch !== body['epoch']) return this.answer(403, { ok: false, code: 'manage_not_authorized' })
+      const row = this.scopes.get(this.key(scope))
+      if (row?.epoch !== body['epoch'] || row?.by !== device) return this.answer(403, { ok: false, code: 'manage_not_authorized' })
       const same = [...this.uploads].find(([, u]) => u.body['sha256'] === body['sha256'] && u.body['snapshotSeq'] === body['snapshotSeq'])
       const id = same?.[0] ?? (++this.next).toString(16).padStart(32, '0')
       if (!same) this.uploads.set(id, { scope, body, parts: new Map() })
@@ -156,10 +161,12 @@ class FakeHub {
 let dir: string
 let hub: FakeHub
 let now: number
+let account: string
 let session: Partial<DecryptedDesktopSessionSecret> | null
 let identity: string | undefined
 let binding: LocalExecutionBinding | undefined
 let whileReading: (() => void) | undefined
+let reads: number
 let endpointUrl: string
 /** Encrypts for real, and can be locked like the one of the system. */
 let keychain: { key: Buffer; locked: boolean }
@@ -183,11 +190,12 @@ function create(isMac = true): ManageSyncService {
       readSessionSecretForMain: async () => (keychain.locked ? null : session) as DecryptedDesktopSessionSecret | null
     },
     isMac,
-    node: () => (session ? { hubId: HUB, accountId: ACCOUNT, nodeId: NODE } : undefined),
+    node: () => (session ? { hubId: HUB, accountId: account, nodeId: NODE } : undefined),
     timestampMs: () => now,
     binding: () => binding,
     identity: async () => identity,
     readList: async (kind) => {
+      reads++
       const list = lists[kind]
       whileReading?.()
       return list
@@ -246,9 +254,11 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'manage-sync-'))
   hub = new FakeHub()
   now = 1_800_000_000_000
+  account = ACCOUNT
   session = login(1)
   identity = 'user-a'
   whileReading = undefined
+  reads = 0
   endpointUrl = 'https://hub.example.test'
   keychain = { key: randomBytes(32), locked: false }
   binding = { routeKey: BOT, localAccountId: REF.localAccountId, selectedAgentId: REF.agentId }
@@ -421,6 +431,22 @@ describe('withdrawing', () => {
     expect((await service.getState(REF)).pendingRevocation).toBe(false)
   })
 
+  it('sends nothing more once the Hub no longer offers a ticket, but can still withdraw', async () => {
+    await share()
+    delete hub.status['withdrawTicket']
+    await restart()
+    lists.tasks = task('later')
+    now += UPLOAD_COOLDOWN_MS
+    hub.refreshes = [{ epoch: 'e1', requestedBy: 'web-1' }]
+    hub.log = []
+    await reconnect()
+    await heartbeat(true)
+    expect(hub.log.filter((path) => /claim|digests|uploads/.test(path))).toEqual([])
+    expect(await service.getState(REF)).toMatchObject({ shared: true, block: 'unavailable' })
+    expect(await service.disable(REF)).toEqual({ ok: true })
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+  })
+
   it('stops an upload that is under way', async () => {
     await share()
     lists.tasks = task('too late')
@@ -514,6 +540,23 @@ describe('a preview', () => {
     expect(hub.scopes.size).toBe(0)
   })
 
+  it.each<[string, () => void]>([
+    ['another Grok account was linked', () => { binding = { ...binding!, localAccountId: 'other@example.test' } }],
+    ['another agent was linked', () => { binding = { ...binding!, selectedAgentId: 'agent-2' } }],
+    ['Grok was logged out', () => { identity = undefined }],
+    ['the Hub login ended', () => { session = null }],
+    ['another Hub account logged in', () => { account = 'acct-2' }]
+  ])('reads nothing at all for a window left over after %s', async (_name, change) => {
+    await heartbeat()
+    await previewId()
+    change()
+    reads = 0
+    const preview = await service.preview(REF)
+    expect(reads).toBe(0)
+    expect(preview).toEqual({ tasks: { state: 'read_failed' }, automations: { state: 'read_failed' } })
+    expect(JSON.stringify(preview)).not.toContain('Water the plants')
+  })
+
   it('does not count if the user changes while the Hub is being asked', async () => {
     await heartbeat()
     const id = await previewId()
@@ -540,7 +583,7 @@ describe('changing the devices', () => {
     expect(hub.content('tasks')).toMatchObject({ items: [{ title: 'Water the plants' }] })
     hub.refusals.clear()
     await reconnect()
-    expect(await service.getState(REF)).toMatchObject({ shared: true, grantees: ['web-1'] })
+    expect(await service.getState(REF)).toMatchObject({ shared: true, grantees: ['web-1'], incomplete: true })
     expect(hub.content('tasks')).toMatchObject({ items: [{ title: 'meanwhile' }] })
   })
 
@@ -554,6 +597,30 @@ describe('changing the devices', () => {
     expect(viewers()).toEqual(['web-2', 'web-2'])
     expect(await service.getState(REF)).toMatchObject({ shared: true, grantees: ['web-2'] })
     expect(state.read().shares[0]!.changing).toBeUndefined()
+    expect(await service.getState(REF)).not.toHaveProperty('incomplete')
+  })
+
+  it.each([
+    ['one device that stays', ['web-1', 'web-2'], ['web-2', 'web-3'], ['web-2']],
+    ['nobody', ['web-1'], ['web-2'], []]
+  ])('asks to repeat a change that the Hub could only begin, leaving %s', async (_name, before, wanted, left) => {
+    await heartbeat()
+    expect(await service.allow(REF, before, await previewId())).toEqual({ ok: true })
+    await settle()
+    const id = await previewId()
+    hub.dropAfter = '/manage/grants'
+    expect(await service.allow(REF, wanted, id)).toEqual({ ok: false, code: 'failed' })
+    // As after a power cut there: the old device is out, the new one not in yet.
+    for (const row of hub.scopes.values()) row.grantees = [...left]
+    await restart()
+    lists.tasks = task('later')
+    await reconnect()
+    expect(await service.getState(REF)).toMatchObject({ shared: true, grantees: left, incomplete: true })
+    expect(hub.content('tasks')!['items'][0].title).toBe(left.length ? 'later' : 'Water the plants')
+
+    expect(await service.allow(REF, wanted, await previewId())).toEqual({ ok: true })
+    expect(await service.getState(REF)).not.toHaveProperty('incomplete')
+    expect(viewers()).toEqual([wanted.join(), wanted.join()])
   })
 
   it('takes a first permission back when its answer was lost', async () => {
@@ -698,6 +765,52 @@ describe('logging out', () => {
     await settle()
     expect(hub.log).toContain('/manage/withdraw')
     expect(state.read().logouts).toHaveLength(left)
+    // Whatever was said about the ticket, nobody has confirmed a withdrawal.
+    expect(state.read().revokes).toHaveLength(2)
+  })
+
+  const vague: [string, { status: number; code?: string; body?: Body }][] = [
+    ['an empty 204', { status: 204, body: {} }],
+    ['an empty object', { status: 200, body: {} }],
+    ['ok without saying what', { status: 200, body: { ok: true } }],
+    ['a refusal', { status: 503, code: 'busy' }]
+  ]
+  it.each(vague)('does not take %s for a withdrawal', async (_name, answer) => {
+    await share()
+    hub.online = false
+    await logout()
+    hub.online = true
+    hub.refusals.set('/manage/withdraw', answer)
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(state.read()).toMatchObject({ logouts: [{ deviceId: 'mac-1' }], revokes: [{}, {}] })
+    expect(hub.copies.size).toBe(2)
+  })
+
+  it.each(vague)('with a void ticket, waits for each withdrawal to be confirmed, not for %s', async (_name, answer) => {
+    await share()
+    hub.online = false
+    await logout()
+    hub.refusals.set('/manage/withdraw', { status: 403, code: 'manage_withdraw_invalid' })
+    hub.refusals.set('/manage/disable', answer)
+    hub.tokens.add('token-2')
+    session = login(2)
+    hub.refreshes = [{ epoch: 'e1', requestedBy: 'web-1' }]
+    hub.log = []
+    hub.online = true
+    await heartbeat('lost')
+    await heartbeat(true)
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [{}, {}] })
+    expect(await service.allow(REF, ['web-1'], await previewId())).toEqual({ ok: false, code: 'failed' })
+    await settle()
+    expect(new Set(hub.log)).toEqual(new Set(['/manage/withdraw', '/manage/disable']))
+    expect([hub.scopes.size, hub.copies.size]).toEqual([2, 2])
+    expect((await service.getState(REF)).pendingRevocation).toBe(true)
+
+    hub.refusals.delete('/manage/disable')
+    await reconnect()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+    expect(state.read().revokes).toEqual([])
   })
 
   it('allows and sends nothing for a new login before the old one is withdrawn', async () => {

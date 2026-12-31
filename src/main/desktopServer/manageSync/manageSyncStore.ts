@@ -29,8 +29,13 @@ export interface ManageShare {
   readonly recoveryGeneration: string
   /** As last confirmed by the Hub. */
   readonly grantees: readonly string[]
-  /** The Hub was asked to change it and has not answered. Nothing is uploaded until that is clear. */
-  readonly changing?: true
+  /**
+   * The devices the Hub was asked to allow, sorted, while its answer is missing. Nothing is
+   * uploaded until that is clear.
+   */
+  readonly changing?: readonly string[]
+  /** The Hub ended up with other devices than asked for. The user has to choose again. */
+  readonly incomplete?: true
 }
 
 export type ManageRevokeRequest =

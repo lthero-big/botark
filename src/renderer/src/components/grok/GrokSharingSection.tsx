@@ -119,14 +119,17 @@ function ShareDialog({ shareRef, sharing, state, onClose }: {
 
   const list = Array.isArray(devices) ? (devices as readonly HubManagedDevice[]) : []
   const selected = list.filter((device) => chosen.has(device.deviceId)).map((device) => device.deviceId)
-  const readable = preview?.tasks.state === 'ok' && preview.automations.state === 'ok'
   const previewId = preview?.previewId
   const allow = async (): Promise<void> => {
     if (!previewId) return
     setBusy(true)
     const result = await sharing.allow(shareRef, selected, previewId).catch(() => ({ ok: false, code: 'failed' }) as const)
     setBusy(false)
-    const text = resultText(result)
+    const text = !result.ok && result.code === 'failed' && state.shared
+      ? desktopCopy(
+          '更改没有完成，部分设备可能已经不能查看。请重新预览后再试。',
+          'The change was not completed, and some devices may already have lost access. Preview again and retry.')
+      : resultText(result)
     setError(text)
     if (!text) onClose()
   }
@@ -197,7 +200,6 @@ function ShareDialog({ shareRef, sharing, state, onClose }: {
               </div>
             )
           })}
-          {readable && !previewId && <p className="mb-1.5 text-status-error">{shareBlockText('offline')}</p>}
           {preview && !busy && (!previewId || error) && (
             <Button size="sm" onClick={load}>{desktopCopy('重新预览', 'Preview again')}</Button>
           )}
@@ -263,7 +265,7 @@ export function SharingView({ state, busy, failed, onChoose, onStop, children }:
   onStop: () => void
   children?: React.ReactNode
 }) {
-  const { block, shared, pendingRevocation, grantees, lastRead, lastSyncAtMs } = state
+  const { block, shared, incomplete, pendingRevocation, grantees, lastRead, lastSyncAtMs } = state
   return (
     <Section title={desktopCopy('在其他设备上查看', 'Look from other devices')}>
       <div className="flex flex-col gap-2 text-[12px] leading-relaxed" data-testid="grok-sharing">
@@ -283,6 +285,20 @@ export function SharingView({ state, busy, failed, onChoose, onStop, children }:
             {desktopCopy(
               '已停止同步。服务器上的副本会在这台 Mac 连上服务器后删除，在那之前其他设备仍可能看到。',
               'Syncing has stopped. The copies on the server are deleted once this Mac reaches it. Until then other devices may still see them.')}
+          </p>
+        )}
+        {shared && incomplete && (
+          <p role="status" className="text-status-attention">
+            {desktopCopy(
+              '上次更改设备没有完成，现在只允许上面这些数量的设备。请点“更改设备”重新选择。',
+              'The last change of devices was not completed; only the number above is allowed now. Choose the devices again.')}
+          </p>
+        )}
+        {shared && block === 'unavailable' && (
+          <p role="status" className="text-status-attention">
+            {desktopCopy(
+              '服务器暂不支持这个功能，已暂停同步。仍可以停用并清除副本。',
+              'The server does not support this at the moment, so syncing is paused. You can still stop and delete the copies.')}
           </p>
         )}
         {block && block !== 'unavailable' && (

@@ -282,7 +282,7 @@ export class ManageSyncService {
         const signal = AbortSignal.timeout(10_000)
         const told = await Promise.all([...owing].map(async (key) => {
           const ticket = tickets.find((t) => accountKey(t) === key)
-          return ticket !== undefined && await this.withdraw(ticket, signal, true)
+          return ticket !== undefined && await this.withdraw(ticket, signal, true) === 'ended'
         }))
         if (!told.every(Boolean)) throw error
       }
@@ -324,6 +324,7 @@ export class ManageSyncService {
     const base = {
       shared: Boolean(share),
       grantees: share?.grantees ?? [],
+      ...(share?.incomplete ? { incomplete: true } : {}),
       pendingRevocation: this.pending(ref),
       ...(read?.syncedAtMs ? { lastSyncAtMs: read.syncedAtMs } : {}),
       ...(read ? { lastRead: read.state } : {})
@@ -341,15 +342,16 @@ export class ManageSyncService {
     const key = this.previewKey(ref)
     const revision = this.revision
     this.previews.delete(key)
+    const refused: ManageSharePreview = { tasks: { state: 'read_failed' }, automations: { state: 'read_failed' } }
+    // A window left over from another user, login or agent gets nothing, not even a look.
     const before = await this.source(ref)
+    if (!before) return refused
     const tasks = await this.read('tasks', ref, signal)
     const automations = await this.read('automations', ref, signal)
     const after = await this.source(ref)
-    if (revision !== this.revision || JSON.stringify(before) !== JSON.stringify(after)) {
-      // Possibly the lists of two different users.
-      return { tasks: { state: 'read_failed' }, automations: { state: 'read_failed' } }
-    }
-    if (!after || tasks.state !== 'ok' || automations.state !== 'ok') return { tasks, automations }
+    // Possibly the lists of two different users.
+    if (!after || revision !== this.revision || JSON.stringify(before) !== JSON.stringify(after)) return refused
+    if (tasks.state !== 'ok' || automations.state !== 'ok') return { tasks, automations }
     const previewId = newManageId()
     this.previews.set(key, { id: previewId, source: after })
     return { previewId, tasks, automations }
@@ -399,7 +401,7 @@ export class ManageSyncService {
           identity,
           recoveryGeneration: String(status['recoveryGeneration'] ?? ''),
           grantees: known?.grantees ?? [],
-          changing: true
+          changing: devices
         }
         // Here first: whatever the Hub may already have accepted when something fails can then
         // be compared or withdrawn, also after a crash.
@@ -649,7 +651,11 @@ export class ManageSyncService {
     } catch {
       throw new ManageHubError(signal?.aborted ? 'aborted' : 'network_error')
     }
-    if (response.statusCode >= 200 && response.statusCode < 300 && response.body['ok'] !== false) return response.body
+    if (response.statusCode >= 200 && response.statusCode < 300 && response.body['ok'] !== false) {
+      if (response.body['ok'] === true) return response.body
+      // Empty or from something in between: it does not say that anything was done.
+      throw new ManageHubError('unconfirmed')
+    }
     const nested = asObj(response.body['error'])
     const code = response.body['code'] ?? nested?.['code']
     const retry = (asObj(response.body['details']) ?? asObj(nested?.['details']))?.['retryAfterMs']
@@ -664,6 +670,12 @@ export class ManageSyncService {
     c: Connection, method: 'GET' | 'POST', path: string, body?: Record<string, unknown> | Buffer
   ): Promise<Record<string, unknown>> {
     return this.request(c.endpoint, c.hubId, c.secret.accessToken, method, path, body, c.signal)
+  }
+
+  /** Returns only if the Hub said in so many words that it is withdrawn. */
+  private async disableOnHub(connection: Connection, request: ManageRevokeRequest): Promise<void> {
+    const { disabled } = await this.call(connection, 'POST', '/manage/disable', { ...request })
+    if (disabled !== true) throw new ManageHubError('unconfirmed')
   }
 
   private async block(connection: Connection): Promise<ManageShareBlock | undefined> {
@@ -718,18 +730,24 @@ export class ManageSyncService {
     }
   }
 
-  /** True once the Hub has said that this login is over. Everything else means: not known. */
-  private async withdraw(stored: StoredTicket, signal: AbortSignal, whileLoggedIn = false): Promise<boolean> {
+  /**
+   * `ended`: the Hub has said that the login and all it shared are gone. `void`: it cannot use the
+   * ticket and has withdrawn nothing. `unknown`: anything else, so it has to be asked again.
+   */
+  private async withdraw(
+    stored: StoredTicket, signal: AbortSignal, whileLoggedIn = false
+  ): Promise<'ended' | 'void' | 'unknown'> {
     try {
       const { hubId, accountId, deviceId, endpoint, ticket } = await openTicket(stored.sealed, this.deps.open)
-      if (hubId !== stored.hubId || accountId !== stored.accountId || deviceId !== stored.deviceId) return false
+      if (hubId !== stored.hubId || accountId !== stored.accountId || deviceId !== stored.deviceId) return 'unknown'
       // Asked only now that the keychain is known to answer: a login that merely could not be read
       // must not be ended.
-      if (!whileLoggedIn && await this.isLoggedIn(stored)) return false
-      await this.request(endpoint, hubId, undefined, 'POST', '/manage/withdraw', { hubId, ticket }, signal)
-      return true
+      if (!whileLoggedIn && await this.isLoggedIn(stored)) return 'unknown'
+      const answer = await this.request(endpoint, hubId, undefined, 'POST', '/manage/withdraw', { hubId, ticket }, signal)
+      return answer['withdrawn'] === true ? 'ended' : 'unknown'
     } catch (error) {
-      return error instanceof ManageHubError && error.status === 403 && error.code === 'manage_withdraw_invalid'
+      const useless = error instanceof ManageHubError && error.status === 403 && error.code === 'manage_withdraw_invalid'
+      return useless ? 'void' : 'unknown'
     }
   }
 
@@ -774,12 +792,19 @@ export class ManageSyncService {
         // The logout was not carried out after all, for example because the app was closed. The
         // login itself submits what is waiting.
         this.deps.state.update(({ logouts }) => ({ logouts: logouts.filter((l) => !same(l)) }))
-      } else if (await this.withdraw(logout, signal)) {
-        // With the login, everything it had allowed has ended.
-        this.deps.state.update(({ logouts, revokes }) => ({
-          logouts: logouts.filter((l) => !same(l)), revokes: revokes.filter((r) => !same(r))
-        }))
-      } else waiting = true
+        continue
+      }
+      const result = await this.withdraw(logout, signal)
+      if (result === 'unknown') {
+        waiting = true
+        continue
+      }
+      // With the login, everything it had allowed has ended. A void ticket has ended nothing: its
+      // withdrawals stay, and the next login of the account has to get each one confirmed.
+      this.deps.state.update(({ logouts, revokes }) => ({
+        logouts: logouts.filter((l) => !same(l)),
+        revokes: result === 'ended' ? revokes.filter((r) => !same(r)) : revokes
+      }))
     }
     if (waiting) this.wakeIn(Math.min(RETRY_MS * 2 ** this.logoutTries++, MAX_LOGOUT_RETRY_MS))
     else this.logoutTries = 0
@@ -805,7 +830,7 @@ export class ManageSyncService {
     for (;;) {
       const revoke = this.deps.state.read().revokes.find((r) => sameAccount(r, connection))
       if (!revoke) break
-      await this.call(connection, 'POST', '/manage/disable', { ...revoke.request } satisfies ManageRevokeRequest)
+      await this.disableOnHub(connection, revoke.request)
       this.deps.state.update(({ revokes }) => ({ revokes: revokes.filter((r) => r.id !== revoke.id) }))
     }
     // All that an earlier login had allowed was among them, so its logout is settled as well.
@@ -818,12 +843,14 @@ export class ManageSyncService {
   /** What may be uploaded: allowed on this Mac and, at this moment, on the Hub. */
   private async fetchAllowed(connection: Connection): Promise<Map<string, HubScope> | undefined> {
     const status = await this.call(connection, 'GET', '/manage/status')
-    if (status['open'] !== true || status['macLogin'] !== true) return undefined
+    // Also for what is shared already: without the ticket a later logout could not be made up for.
+    if (status['open'] !== true || status['macLogin'] !== true || status['withdrawTicket'] !== true) return undefined
     const { scopes } = await this.call(connection, 'GET', '/manage/grants')
+    if (!Array.isArray(scopes)) throw new ManageHubError('unconfirmed')
     const mine = this.shares().filter((share) => accountKey(share) === accountKey(connection))
     const allowed = new Map<string, HubScope>()
     const strangers: ManageRevokeRequest[] = []
-    for (const row of (Array.isArray(scopes) ? scopes : []).map(asObj)) {
+    for (const row of scopes.map(asObj)) {
       const scope = asObj(row?.['scope']) as ManageScope | null
       if (!row || !scope || row['isSource'] !== true || typeof row['epoch'] !== 'string') continue
       const share = mine.find((s) => s.bot === scope.bot && s.nodeId === scope.nodeId &&
@@ -837,7 +864,7 @@ export class ManageSyncService {
       allowed.set(this.slotKey(share, scope.dataType), { scope, epoch: row['epoch'], grantees })
     }
     // This Mac has the last word: what it does not know about must not stay allowed.
-    for (const request of strangers) await this.call(connection, 'POST', '/manage/disable', { ...request })
+    for (const request of strangers) await this.disableOnHub(connection, request)
     const keys = (share: ManageShare): string[] => MANAGE_DATA_TYPES.map((type) => this.slotKey(share, type))
     const viewers = (share: ManageShare): string[] => keys(share).map((key) =>
       JSON.stringify([...new Set(allowed.get(key)?.grantees)].sort()))
@@ -856,11 +883,17 @@ export class ManageSyncService {
       this.deps.state.update((state) => ({
         shares: state.shares.flatMap((share) => {
           const grantees = confirmed.get(share)
-          return ended.includes(share) ? [] : grantees ? [{ ...share, grantees, changing: undefined }] : [share]
+          if (ended.includes(share)) return []
+          if (!grantees) return [share]
+          // Cut off in between, the Hub has taken devices away but not added the new ones yet.
+          const incomplete = share.changing ? grantees.join() !== share.changing.join() : share.incomplete
+          return [{ ...share, grantees, changing: undefined, incomplete: incomplete ? true : undefined }]
         })
       }))
       this.forget(ended)
     }
+    // Allowed for nobody: there is no reason to send anything.
+    for (const [share, grantees] of confirmed) if (!grantees.length) for (const key of keys(share)) allowed.delete(key)
     if (broken.length) await this.drainRevokes(connection)
     return allowed
   }

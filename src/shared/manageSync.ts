@@ -183,6 +183,8 @@ export interface ManageShareState {
   readonly shared: boolean
   /** Device IDs that may look. */
   readonly grantees: readonly string[]
+  /** The last change of devices was cut off. `grantees` is what is allowed now. */
+  readonly incomplete?: boolean
   /** A withdrawal is saved here but the Hub has not confirmed it yet. */
   readonly pendingRevocation: boolean
   readonly lastSyncAtMs?: number

@@ -83,6 +83,14 @@ describe('sharing on the Mac', () => {
     expect(html({ block: 'relogin' })).toContain('请在 Mac 上重新登录 BotArk')
     expect(html({ block: 'relogin' })).toMatch(/<button[^>]*disabled=""/)
   })
+  it('asks to choose again after a change that was cut off, and keeps stopping possible without the server', () => {
+    const shown = html({ shared: true, incomplete: true, grantees: [] })
+    expect(shown).toContain('已允许 0 台设备')
+    expect(shown).toContain('上次更改设备没有完成')
+    expect(shown).toContain('更改设备…')
+    expect(html({ shared: true, block: 'unavailable' })).toContain('已暂停同步')
+    expect(html({ shared: true, block: 'unavailable' })).toContain('停用并清除副本')
+  })
   it('says that a withdrawal has not reached the server yet', () => {
     expect(html({ pendingRevocation: true })).toContain('在那之前其他设备仍可能看到')
   })
