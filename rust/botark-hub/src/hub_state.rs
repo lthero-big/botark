@@ -50,6 +50,7 @@ pub(crate) struct MainSessionRevocationStaged {
     pub pruned_node_keys: Vec<(usize, usize)>,
 }
 pub mod connector_dedup;
+pub mod manage;
 pub(crate) mod grok_collab;
 pub mod message_refs;
 mod quote;
@@ -459,6 +460,8 @@ pub enum WsOutgoingSignal {
         reason: String,
         frame_json: String,
     },
+    /// Sent only if the receiver still has the grant at that moment.
+    Manage(manage::ManageNotice),
 }
 
 #[derive(Debug, Clone)]
@@ -505,6 +508,8 @@ pub struct HubConfig {
     pub max_staged_bytes_per_account: usize,
     pub max_concurrent_attachment_uploads: usize,
     pub oauth: crate::oauth::OAuthConfig,
+    /// `None` keeps management off.
+    pub manage: Option<crate::manage::ManageConfig>,
 }
 
 impl Default for HubConfig {
@@ -545,6 +550,7 @@ impl Default for HubConfig {
             max_staged_bytes_per_account: DEFAULT_MAX_STAGED_BYTES_PER_ACCOUNT,
             max_concurrent_attachment_uploads: DEFAULT_MAX_CONCURRENT_ATTACHMENT_UPLOADS,
             oauth: crate::oauth::OAuthConfig::default(),
+            manage: None,
         }
     }
 }
@@ -677,6 +683,9 @@ pub struct HubEngine {
     pub(crate) invite_preview_limiter: std::sync::Mutex<RateLimiter>,
     pub(crate) invite_preview_audit_throttle: std::sync::Mutex<HashMap<String, i64>>,
     pub collab_cancel_tokens: RwLock<HashMap<String, ActiveCollabRunHandle>>,
+    /// Locked after `inner`, never before.
+    manage: Option<Mutex<crate::manage::ManageCore>>,
+    pub(crate) manage_signal: tokio::sync::Notify,
     pub inner: RwLock<HubInner>,
 }
 
@@ -852,7 +861,10 @@ impl HubEngine {
         let mut receipt_seal_key = Zeroizing::new([0u8; 32]);
         receipt_seal_key.copy_from_slice(&random_bytes(32));
 
+        let manage = Self::open_manage(&config, storage.backend_name());
         let hub = Arc::new(Self {
+            manage,
+            manage_signal: Default::default(),
             pre_auth_limiter: Mutex::new(pre_auth_limiter),
             health_policy: Mutex::new(users_state.registration_policy),
             relay_signals: Default::default(),
@@ -905,6 +917,7 @@ impl HubEngine {
             }),
         });
         let _ = hub.grok_routine.hub.set(Arc::downgrade(&hub));
+        hub.manage_tick();
         Ok(hub)
     }
 
@@ -937,7 +950,15 @@ impl HubEngine {
                 d.last_seen_at_ms = d.last_seen_at_ms.max(ts);
             }
         }
-        self.storage.save_security_state(&inner.security_state)
+        let fence = inner.security_state.manage_fence;
+        if let Some(open) = self.manage_open_fence() {
+            inner.security_state.manage_fence = open;
+        }
+        let saved = self.storage.save_security_state(&inner.security_state);
+        if saved.is_err() {
+            inner.security_state.manage_fence = fence;
+        }
+        saved
     }
 
     pub(crate) fn persist_users_state(&self, inner: &mut HubInner) -> HubResult<()> {
@@ -1008,6 +1029,9 @@ impl HubEngine {
         ];
         if self.config.cookie_refresh_mode == CookieRefreshMode::Enabled {
             capabilities.push("auth-cookie-refresh-v1".to_string());
+        }
+        if self.manage_enabled() {
+            capabilities.push(manage::MANAGE_CAPABILITY.to_string());
         }
         HubHandshakeInfo {
             hub_id: self.config.hub_id.clone(),
@@ -2405,6 +2429,8 @@ impl HubEngine {
             if !already_revoked {
                 self.relay_signal(&inner.security_state.devices[idx].tenant_id)
                     .notify_waiters();
+                // If this cannot be saved, management stays refused and saving is repeated.
+                let _ = self.manage_begin_device(&mut inner, &tenant_id, &device_id);
                 inner.security_state.devices[idx].revoked_at_ms = Some(now);
                 Self::disconnect_device_ws_locked(&mut inner, &tenant_id, &device_id, "device_revoked", now);
                 inner
@@ -2444,6 +2470,7 @@ impl HubEngine {
                 Some("REPLAY_DETECTED"),
             );
             let _ = self.persist_security_state(&mut inner);
+            let _ = self.manage_end(&mut inner);
             return Err(HubError::new(
                 "REPLAY_DETECTED",
                 "Authentication failed",
@@ -2826,6 +2853,8 @@ impl HubEngine {
         if inner.security_state.devices[idx].revoked_at_ms.is_none() {
             self.relay_signal(&inner.security_state.devices[idx].tenant_id)
                 .notify_waiters();
+            // The device is logged out even if this fails; `manage_end` below then reports it.
+            let _ = self.manage_begin_device(&mut inner, tenant_id, target_device_id);
             inner.security_state.devices[idx].revoked_at_ms = Some(now);
             Self::disconnect_device_ws_locked(
                 &mut inner,
@@ -2930,6 +2959,7 @@ impl HubEngine {
             self.persist_security_state(&mut inner)?;
         }
 
+        let manage_saved = self.manage_end(&mut inner);
         let view = DeviceGrantView::from(&inner.security_state.devices[idx]);
         drop(inner);
         self.abort_runs_for_device(tenant_id, target_device_id);
@@ -2948,6 +2978,7 @@ impl HubEngine {
             },
             |_thread| false,
         );
+        manage_saved?;
         Ok(view)
     }
 
@@ -3591,6 +3622,7 @@ impl HubEngine {
         if !already_revoked {
             self.relay_signal(&inner.security_state.devices[idx].tenant_id)
                 .notify_waiters();
+            let _ = self.manage_begin_device(inner, &tenant_id, &device_id);
             inner.security_state.devices[idx].revoked_at_ms = Some(now);
             Self::disconnect_device_ws_locked(inner, &tenant_id, &device_id, "device_revoked", now);
             inner
@@ -3630,6 +3662,7 @@ impl HubEngine {
             Some("REPLAY_DETECTED"),
         );
         let _ = self.persist_security_state(inner);
+        let _ = self.manage_end(inner);
         (tenant_id, owner_id, device_id)
     }
 
@@ -12347,6 +12380,10 @@ impl HubEngine {
             ),
         };
 
+        let leaves_source = existed && (node_rebound || !is_enabled);
+        if leaves_source {
+            let _ = self.manage_begin_bot(&mut inner, &ctx.tenant_id, &route_key);
+        }
         inner.evicted_config = Some(Vec::new());
         let pos = if let Some(pos) = existing_pos {
             inner.event_log.bots[pos] = record.clone();
@@ -12419,6 +12456,9 @@ impl HubEngine {
         }
         for cfg_rec in &staged_config_events {
             self.broadcast_config_event_locked(&inner, cfg_rec);
+        }
+        if leaves_source {
+            self.manage_end(&mut inner)?;
         }
         Ok((out, cfg_seq))
     }
@@ -13360,6 +13400,7 @@ impl HubEngine {
         }
         let now = now_ms();
 
+        let manage_saved;
         let (
             bot_out,
             already_revoked,
@@ -13452,6 +13493,8 @@ impl HubEngine {
             } else {
                 "collaborators"
             };
+            // The bot goes away even if this fails; `manage_end` below then reports it.
+            let _ = self.manage_begin_bot(&mut inner, &ctx.tenant_id, route_key);
             // P1-1: Atomically revoke main-session direct DM authorization before generic bot disable teardown.
             let main_revoke_staged = self.revoke_main_session_locked(
                 &mut inner,
@@ -13661,6 +13704,7 @@ impl HubEngine {
             );
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
+            manage_saved = self.manage_end(&mut inner);
             (
                 out,
                 already_revoked,
@@ -13682,6 +13726,7 @@ impl HubEngine {
                     thread.target_route_key == rk_owned || thread.caller_route_key == rk_owned
                 },
             )?;
+        manage_saved?;
 
         Ok(json!({
             "ok": true,
@@ -14525,20 +14570,27 @@ impl HubEngine {
                     .or(existing_relay_media_caps),
             };
 
+            let mut taken_over = false;
             if let Some(pos) = inner
                 .event_log
                 .execution_nodes
                 .iter()
                 .position(|n| n.tenant_id == ctx.tenant_id && n.node_id == nid)
             {
-                if inner.event_log.execution_nodes[pos].account_id != ctx.account_id
-                    || inner.event_log.execution_nodes[pos].owner_id != ctx.actor_id
-                    || (!inner.event_log.execution_nodes[pos].device_id.is_empty()
-                        && inner.event_log.execution_nodes[pos].device_id != ctx.device_id)
+                let old = &inner.event_log.execution_nodes[pos];
+                taken_over = !old.device_id.is_empty() && old.device_id != ctx.device_id;
+                if old.account_id != ctx.account_id
+                    || old.owner_id != ctx.actor_id
+                    || (taken_over && !self.manage_may_take_over(&inner, ctx, old, platform))
                 {
                     return Err(HubError::forbidden(
                         "Cannot update execution node owned by another account",
                     ));
+                }
+                if taken_over {
+                    // An expired login was never revoked: what it had shared goes away now.
+                    let old = old.device_id.clone();
+                    let _ = self.manage_begin_device(&mut inner, &ctx.tenant_id, &old);
                 }
                 inner.event_log.execution_nodes[pos] = rec.clone();
             } else {
@@ -14716,6 +14768,9 @@ impl HubEngine {
             );
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
+            if taken_over {
+                self.manage_end(&mut inner)?;
+            }
             self.relay_signal(&ctx.tenant_id).notify_waiters();
             // P0-1: Echo legacy main-only keys ONLY in the owner's heartbeat HTTP response
             // (persisted `execution_nodes` and WS/collaborator payloads remain strictly stripped).

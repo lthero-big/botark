@@ -11,6 +11,7 @@
 use botark_hub::crypto::decode_master_key;
 use botark_hub::delegation::DelegationEngine;
 use botark_hub::hub_state::{HubConfig, HubEngine, DEFAULT_ACCESS_TTL_MS};
+use botark_hub::manage::{admin, ManageConfig};
 use botark_hub::models::CookieRefreshMode;
 use botark_hub::security::BindPolicy;
 use botark_hub::server::{build_router, AppState, LocalListenPort};
@@ -98,6 +99,17 @@ enum Commands {
         username: Option<String>,
         #[arg(long)]
         email: Option<String>,
+    },
+    /// Operator commands for remote management. `reset`, `release-damaged` and `purge` need the
+    /// Hub to be stopped, `confirm-boot` has to run as root.
+    Manage {
+        #[arg(value_parser=["reset","confirm-boot","release-damaged","purge"])]
+        operation: String,
+        /// The same file the service uses
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
     /// Start the Rust Hub HTTP/WS server
     Serve {
@@ -312,6 +324,17 @@ async fn run() {
                 }
             }
         }
+        Some(Commands::Manage {
+            operation,
+            env_file,
+            data_dir,
+        }) => match run_manage(&operation, env_file, data_dir) {
+            Ok(message) => println!("{message}"),
+            Err(e) => {
+                eprintln!("[botark-hub manage] {e}");
+                std::process::exit(1);
+            }
+        },
         Some(Commands::Migrate {
             from_ts_dir,
             to_dir,
@@ -407,6 +430,48 @@ async fn run() {
             )
             .await;
         }
+    }
+}
+
+fn run_manage(
+    operation: &str,
+    env_file: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+) -> Result<String, String> {
+    let file_env = env_file
+        .as_deref()
+        .map(load_env_file)
+        .unwrap_or_default();
+    let key = env_or(&file_env, "BOTARK_HUB_MASTER_KEY").ok_or("Missing BOTARK_HUB_MASTER_KEY")?;
+    let hub_id = env_or(&file_env, "BOTARK_HUB_ID").unwrap_or_else(|| "hub-rust-lab".to_string());
+    let data_dir = data_dir
+        .or_else(|| env_or(&file_env, "BOTARK_HUB_DATA_DIR").map(PathBuf::from))
+        .ok_or("Missing BOTARK_HUB_DATA_DIR or --data-dir")?;
+    // The directories have to be cleared before a downgrade also when the feature is off.
+    let cfg = ManageConfig::from_lookup(data_dir.clone(), |k| match k {
+        "BOTARK_HUB_MANAGE_ENABLED" => Some("true".to_string()),
+        _ => env_or(&file_env, k),
+    })?
+    .ok_or("Management is not configured")?;
+    let fence = || -> Result<u64, String> {
+        let kind = env_or(&file_env, "BOTARK_HUB_STORAGE_BACKEND")
+            .unwrap_or_else(|| "encrypted-files".to_string());
+        let state = build_backend(&kind, &data_dir, &key, &hub_id)?.load_security_state();
+        Ok(state.map_err(|e| e.code)?.map_or(0, |s| s.manage_fence))
+    };
+    match operation {
+        "reset" => {
+            let kept = admin::reset(cfg, &key, &hub_id, fence()?)?;
+            Ok(format!(
+                "Reset done. Unfinished operations kept locked: {kept}. Start the Hub, then run \
+                 confirm-boot."
+            ))
+        }
+        "confirm-boot" => admin::confirm_boot(cfg, &key, &hub_id, fence()?)
+            .map(|_| "Management is open until the next reboot.".to_string()),
+        "release-damaged" => admin::release_damaged(cfg, &key, &hub_id)
+            .map(|n| format!("Damaged operations released: {n}")),
+        _ => admin::purge(cfg, &key, &hub_id).map(|_| "Management state removed.".to_string()),
     }
 }
 
@@ -553,6 +618,12 @@ async fn run_serve(
         std::process::exit(1);
     });
 
+    let manage = ManageConfig::from_lookup(data_dir.clone(), |k| env_or(&file_env, k))
+        .unwrap_or_else(|e| {
+            eprintln!("[botark-hub] FATAL: {e}");
+            std::process::exit(1);
+        });
+
     let config = HubConfig {
         bind_policy,
         trust_proxy,
@@ -578,6 +649,7 @@ async fn run_serve(
         public_origin,
         web_dist_dir,
         oauth,
+        manage,
         ..HubConfig::default()
     };
 
@@ -610,6 +682,17 @@ async fn run_serve(
                 std::process::exit(1);
             }
         }
+    }
+
+    if hub.manage_enabled() {
+        let hub = Arc::clone(&hub);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                let hub = Arc::clone(&hub);
+                let _ = tokio::task::spawn_blocking(move || hub.manage_tick()).await;
+            }
+        });
     }
 
     let state = AppState {

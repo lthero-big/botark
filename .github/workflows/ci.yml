@@ -581,10 +581,19 @@ jobs:
             ${{ runner.os }}-cargo-
       - name: Cargo test (--locked)
         working-directory: rust/botark-hub
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
       - name: Build botark-hub binary (--locked)
         working-directory: rust/botark-hub
         run: cargo build --locked --bin botark-hub
+      - name: Remote management load report (isolated process)
+        working-directory: rust/botark-hub
+        env:
+          BOTARK_MANAGE_LOAD_REPORT: ${{ runner.temp }}/manage-load.md
+        run: |
+          cargo test --locked --test rhea_1009_manage_load load_report -- --exact --ignored
+          tee -a "$GITHUB_STEP_SUMMARY" < "$BOTARK_MANAGE_LOAD_REPORT"
+      - name: Remote management gate against real systemd
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/rust-hub-compat/manage-sandbox-check.sh "$PWD/rust/botark-hub/target/debug/botark-hub"
       - name: Install OAuth wire test dependencies
         run: npm ci --ignore-scripts --no-audit
       - uses: actions/setup-java@v6

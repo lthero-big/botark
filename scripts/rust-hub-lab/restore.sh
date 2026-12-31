@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Encrypted legacy snapshot with optional replay-state.json restore & integrity verification for BotArk 152 Isolated Rust Hub Lab (RHEA-630).
 # Usage:
-#   restore.sh <archive.tar.gz> <target-data-dir> [--env-file <path>] [--hub-id <hubId>]
+#   restore.sh <archive.tar.gz> <target-data-dir> [--env-file <path>] [--hub-id <hubId>] [--isolated-target]
+# Restoring the data of a Hub that uses remote management always ends with a recovery reset (RHEA-1009).
+# --isolated-target says that no Hub will ever run on the target, as in rollback-drill.sh.
 # Hard guard: NEVER writes to `/srv/botark-hub-lab/**` (live TS lab is 100% read-only / untouched).
 set -euo pipefail
 umask 0077
@@ -15,8 +17,11 @@ ARCHIVE="$1"
 TARGET_DIR="$2"
 shift 2
 
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/manage-env.sh"
+
 ENV_FILE=""
 HUB_ID_ARG=""
+ISOLATED=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --env-file)
@@ -26,6 +31,10 @@ while [[ $# -gt 0 ]]; do
     --hub-id)
       HUB_ID_ARG="${2:-}"
       shift 2
+      ;;
+    --isolated-target)
+      ISOLATED=true
+      shift
       ;;
     *)
       echo "[rust-restore] Unknown option: $1" >&2
@@ -85,10 +94,50 @@ if [[ "$HAS_REPLAY" == false && -e "$TARGET_DIR/replay-state.json" ]]; then
   exit 1
 fi
 
+# Everything the reset needs is checked before the first file is replaced.
+LAB_DIR="$(dirname "$REAL_TARGET")"
+MANAGE_CONFIGURED="${BOTARK_HUB_MANAGE_DIR:-$(env_file_value "$ENV_FILE" BOTARK_HUB_MANAGE_DIR)}"
+load_manage_env "$ENV_FILE" "$LAB_DIR"
+RESET_MANAGE=false
+if [[ -d "$LAB_DIR/manage" ]]; then
+  RESET_MANAGE=true
+elif [[ "$ISOLATED" == false && -n "$MANAGE_CONFIGURED" && -d "$BOTARK_HUB_MANAGE_DIR" ]]; then
+  RESET_MANAGE=true
+fi
+if [[ "$RESET_MANAGE" == true ]]; then
+  HUB_BIN="${BOTARK_RUST_HUB_BIN:-$LAB_DIR/bin/botark-hub}"
+  if [[ "$ISOLATED" == true || ! -x "$HUB_BIN" || ! -d "$BOTARK_HUB_MANAGE_DIR" ||
+    ! -d "$BOTARK_HUB_MANAGE_ANCHOR_DIR" || ! -d "$BOTARK_HUB_MANAGE_RUNTIME_DIR" ]]; then
+    echo "[rust-restore] FATAL: this Hub uses remote management, but the recovery reset cannot run (binary, manage, anchor or runtime directory missing)" >&2
+    exit 1
+  fi
+  if [[ -z "$ENV_FILE" && -z "${BOTARK_HUB_MASTER_KEY:-}" ]]; then
+    echo "[rust-restore] FATAL: --env-file is required to reset remote management" >&2
+    exit 1
+  fi
+  if [[ -e "$BOTARK_HUB_MANAGE_DIR/serve.lock" ]] && ! flock -n "$BOTARK_HUB_MANAGE_DIR/serve.lock" true; then
+    echo "[rust-restore] FATAL: stop the Hub before restoring" >&2
+    exit 1
+  fi
+  # From here on management stays locked until the reset has finished, whatever happens.
+  touch "$BOTARK_HUB_MANAGE_DIR/restore-pending" "$BOTARK_HUB_MANAGE_ANCHOR_DIR/restore-pending"
+  sync "$BOTARK_HUB_MANAGE_DIR" "$BOTARK_HUB_MANAGE_ANCHOR_DIR"
+fi
+
+# The Hub may run as its own user, which owns the directory. A new one gets the owner of the
+# management state, or else of the directory around it, so that the Hub can still read its data.
+OWNER_REF="$TARGET_DIR"
+if [[ ! -d "$TARGET_DIR" ]]; then
+  OWNER_REF="$LAB_DIR"
+  [[ "$RESET_MANAGE" == false ]] || OWNER_REF="$BOTARK_HUB_MANAGE_DIR"
+fi
 mkdir -p "$TARGET_DIR"
 chmod 0700 "$TARGET_DIR"
 
 tar -xzf "$ARCHIVE" -C "$TARGET_DIR" --no-same-owner
+if [[ $EUID -eq 0 ]]; then
+  chown -R --reference="$OWNER_REF" "$TARGET_DIR"
+fi
 
 RESTORED_COUNT=0
 for fname in event-log.json content-slots.json security-state.json replay-state.json users-state.json connectors-vault.json; do
@@ -224,6 +273,15 @@ for (const fname of files) {
 }
 console.log('[rust-restore] decryption integrity verified:', JSON.stringify(summary))
 EOF
+fi
+
+if [[ "$RESET_MANAGE" == true ]]; then
+  RESET_ARGS=(manage reset --data-dir "$TARGET_DIR")
+  [[ -z "$ENV_FILE" ]] || RESET_ARGS+=(--env-file "$ENV_FILE")
+  if ! BOTARK_HUB_ID="${HUB_ID_ARG:-${BOTARK_HUB_ID:-}}" "$HUB_BIN" "${RESET_ARGS[@]}"; then
+    echo "[rust-restore] FATAL: data restored, but the recovery reset failed. Remote management stays locked; run manage-gate.sh reset" >&2
+    exit 1
+  fi
 fi
 
 echo "[rust-restore] OK target=${TARGET_DIR} restored_files=${RESTORED_COUNT}"
