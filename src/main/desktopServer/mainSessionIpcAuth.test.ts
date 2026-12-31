@@ -55,6 +55,7 @@ const HUB_ID = 'hub-ipc-p29'
 const ACCOUNT_ID = 'acct-ipc-p29'
 const ROUTE_KEY_1 = `${HUB_ID}::grok::${ACCOUNT_ID}::bot-1`
 const ROUTE_KEY_2 = `${HUB_ID}::grok::${ACCOUNT_ID}::bot-2`
+const ROUTE_KEY_DUAL = `${HUB_ID}::grok::${ACCOUNT_ID}::canon-agent-1`
 
 function makeHubBot(routeKey: string, authorized: boolean): HubBotDirectoryItem {
   const botId = routeKey.split('::')[3] ?? 'bot-1'
@@ -193,5 +194,106 @@ describe('desktopServerIpc main-session authoritative agent validation & revoke 
     expect(rec.needsHubRevokeRouteKeys).toContain(ROUTE_KEY_2)
     const remaining = (await list({}, { hubId: HUB_ID, accountId: ACCOUNT_ID })) as Array<{ routeKey: string }>
     expect(remaining.some((g) => g.routeKey === ROUTE_KEY_2)).toBe(false)
+  })
+
+  it('RHEA-963: dual-field Grok payload (id !== agentId) accepts canonical agentId, rejects row id fail-closed, preserves grant on reconcile, and matches GrokBotAdapter', async () => {
+    const begin = ipcHandlers.get(DESKTOP_EXECUTION_NODE_CHANNELS.beginMainSessionGrant)!
+    const confirm = ipcHandlers.get(DESKTOP_EXECUTION_NODE_CHANNELS.confirmMainSessionGrant)!
+    const reconcile = ipcHandlers.get(DESKTOP_EXECUTION_NODE_CHANNELS.reconcileMainSessionGrants)!
+    const list = ipcHandlers.get(DESKTOP_EXECUTION_NODE_CHANNELS.listMainSessionGrants)!
+
+    const dualFieldPayload = {
+      agents: [
+        {
+          id: 'row-uuid-1',
+          agentId: 'canon-agent-1',
+          legacyAgentId: 'canon-agent-1',
+          name: 'QA Probe Bot'
+        }
+      ]
+    }
+    mockListAgents.mockResolvedValueOnce(dualFieldPayload)
+
+    // 1. Cold cache: passing raw row UUID `id` MUST still fail closed (no dual-alias weakening!)
+    const rowIdRes = (await begin(
+      {},
+      {
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        routeKey: ROUTE_KEY_DUAL,
+        localAccountId: 'loc-grok-dual',
+        selectedAgentId: 'row-uuid-1'
+      }
+    )) as { ok: boolean; errorCode?: string }
+    expect(rowIdRes.ok).toBe(false)
+    expect(rowIdRes.errorCode).toBe('MAIN_SESSION_AGENT_MISMATCH')
+    expect(mockListAgents).toHaveBeenCalledTimes(1)
+
+    // Verify renderer GrokBotAdapter extracts the exact same canonical ID as main-process authoritative roster.
+    // Dynamic path keeps `tsconfig.node.json` decoupled from renderer DOM types while running real GrokBotAdapter code in Vitest.
+    const grokAdapterModulePath = '../../adapters/grokbot/GrokBotAdapter'
+    const { extractAgents } = (await import(grokAdapterModulePath)) as {
+      extractAgents: (payload: unknown) => Array<{ id: string }>
+    }
+    const adapterAgents = extractAgents(dualFieldPayload)
+    expect(adapterAgents).toHaveLength(1)
+    expect(adapterAgents[0]!.id).toBe('canon-agent-1')
+    expect(coordinator.hasAuthoritativeAgent('loc-grok-dual', adapterAgents[0]!.id)).toBe(true)
+    expect(coordinator.hasAuthoritativeAgent('loc-grok-dual', 'row-uuid-1')).toBe(false)
+
+    // 2. Canonical `agentId` succeeds and confirms cleanly.
+    const canonRes = (await begin(
+      {},
+      {
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        routeKey: ROUTE_KEY_DUAL,
+        localAccountId: 'loc-grok-dual',
+        selectedAgentId: adapterAgents[0]!.id
+      }
+    )) as { ok: boolean; grant?: { agentId: string; authVersion: number } }
+    expect(canonRes.ok).toBe(true)
+    expect(canonRes.grant?.agentId).toBe('canon-agent-1')
+    expect(
+      (await confirm(
+        {},
+        { hubId: HUB_ID, accountId: ACCOUNT_ID, routeKey: ROUTE_KEY_DUAL, authVersion: canonRes.grant!.authVersion }
+      )) as { ok: boolean }
+    ).toMatchObject({ ok: true })
+
+    // 3. Reconcile keeps the confirmed grant while canonical `canon-agent-1` remains authoritative.
+    const keptRec = (await reconcile(
+      {},
+      {
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        hubBots: [makeHubBot(ROUTE_KEY_DUAL, true)],
+        localBindings: [
+          { routeKey: ROUTE_KEY_DUAL, localAccountId: 'loc-grok-dual', selectedAgentId: 'canon-agent-1' }
+        ]
+      }
+    )) as { revokedRouteKeys: string[]; needsHubRevokeRouteKeys: string[] }
+    expect(keptRec.revokedRouteKeys).not.toContain(ROUTE_KEY_DUAL)
+    expect(keptRec.needsHubRevokeRouteKeys).not.toContain(ROUTE_KEY_DUAL)
+    const activeGrants = (await list({}, { hubId: HUB_ID, accountId: ACCOUNT_ID })) as Array<{ routeKey: string }>
+    expect(activeGrants.some((g) => g.routeKey === ROUTE_KEY_DUAL)).toBe(true)
+
+    // 4. Reconcile revokes only after canonical `canon-agent-1` is removed from authoritative roster.
+    coordinator.applyAuthoritativeRosterDelta('loc-grok-dual', 'DELETED', 'canon-agent-1')
+    const revokedRec = (await reconcile(
+      {},
+      {
+        hubId: HUB_ID,
+        accountId: ACCOUNT_ID,
+        hubBots: [makeHubBot(ROUTE_KEY_DUAL, true)],
+        localBindings: [
+          { routeKey: ROUTE_KEY_DUAL, localAccountId: 'loc-grok-dual', selectedAgentId: 'canon-agent-1' }
+        ]
+      }
+    )) as { revokedRouteKeys: string[]; needsHubRevokeRouteKeys: string[] }
+    expect(revokedRec.revokedRouteKeys).toContain(ROUTE_KEY_DUAL)
+    expect(revokedRec.needsHubRevokeRouteKeys).toContain(ROUTE_KEY_DUAL)
+    const afterDeleteGrants = (await list({}, { hubId: HUB_ID, accountId: ACCOUNT_ID })) as Array<{ routeKey: string }>
+    expect(afterDeleteGrants.some((g) => g.routeKey === ROUTE_KEY_DUAL)).toBe(false)
   })
 })

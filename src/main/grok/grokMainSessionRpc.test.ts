@@ -118,6 +118,7 @@ vi.mock('./grokWatchManager', () => ({
 
 import { runGrokRpc } from './grokRpc'
 import { registerGrokIpc } from './grokIpc'
+import { ensureGrokAccountWatch } from './grokWatchManager'
 
 function makeFakeSender(id: number): Electron.WebContents & EventEmitter {
   const emitter = new EventEmitter() as Electron.WebContents & EventEmitter
@@ -447,5 +448,84 @@ describe('runGrokRpc & grokIpc main-session lock, renewal, 401 retry & interrupt
     expect(hydrated.find((r) => r.id === 'u_relayed_99')?.relayedViaHub).toBe(true)
     expect(hydrated.find((r) => r.id === 'grok_a_relayed_99')?.relayedViaHub).toBe(true)
     expect(hydrated.find((r) => r.id === 'grok_a_official_post')?.relayedViaHub).toBeUndefined()
+  })
+
+  it('RHEA-963: dual-field listAgents aligns authoritative roster, watch subscription, P1-13 suppression, and exportRecipe on canonical agentId', async () => {
+    const dualFieldAgents = [
+      {
+        id: 'row-uuid-1',
+        agentId: 'canon-agent-1',
+        legacyAgentId: 'canon-agent-1',
+        name: 'QA Probe Bot',
+        description: 'Dual-field canonical agent metadata',
+        avatarShape: 'cube',
+        avatarColor: 'emerald',
+        harness: 'GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL'
+      }
+    ]
+    mockListAgents.mockResolvedValueOnce({ agents: dualFieldAgents })
+
+    const listRes = await runGrokRpc({ accountId: 'acc-dual', op: 'listAgents' }, undefined, { coordinator })
+    expect(listRes.ok).toBe(true)
+
+    // 1. Authoritative roster records canonical `canon-agent-1` ONLY (never row UUID `row-uuid-1`).
+    expect(coordinator.hasAuthoritativeAgent('acc-dual', 'canon-agent-1')).toBe(true)
+    expect(coordinator.hasAuthoritativeAgent('acc-dual', 'row-uuid-1')).toBe(false)
+
+    // 2. Watch subscription receives canonical `['canon-agent-1']`, matching P1-11/P1-13 key space.
+    expect(ensureGrokAccountWatch).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'acc-dual',
+        agentIds: ['canon-agent-1']
+      })
+    )
+
+    // 3. P1-13 suppression hits when watch emits under canonical `canon-agent-1` (zero key-space drift).
+    coordinator.registerRelayTurn({
+      localAccountId: 'acc-dual',
+      agentId: 'canon-agent-1',
+      grokMessageId: 'tNu_dual_1',
+      echoEntryId: 'u_dual_1',
+      requestId: 'tNu_dual_1'
+    })
+    const parsedAssistant = {
+      entryId: 'a_dual_1',
+      seq: '10',
+      updatedSeq: '10',
+      role: 'assistant' as const,
+      kind: 'send-message',
+      text: 'Hello from canonical watch',
+      createdAtMs: 1,
+      hasTimestamp: true,
+      isStreaming: false,
+      requestId: 'tNu_dual_1'
+    }
+    expect(
+      coordinator.shouldSuppressWatchAssistantEntry('acc-dual', 'canon-agent-1', parsedAssistant)
+    ).toBe(true)
+    expect(
+      coordinator.shouldSuppressWatchAssistantEntry('acc-dual', 'row-uuid-1', parsedAssistant)
+    ).toBe(false)
+
+    // 4. exportRecipe matches the real agent metadata by canonical `agentId` instead of falling back to stub.
+    mockListAgents.mockResolvedValueOnce({ agents: dualFieldAgents })
+    mockUnary.mockResolvedValue({})
+    const recipeRes = await runGrokRpc(
+      { accountId: 'acc-dual', op: 'exportRecipe', agentId: 'canon-agent-1' },
+      undefined,
+      { coordinator }
+    )
+    expect(recipeRes.ok).toBe(true)
+    if (!recipeRes.ok) return
+    const recipe = recipeRes.data as {
+      agent: { name: string; description: string; avatarShape: string; avatarColor: string; harness: string }
+    }
+    expect(recipe.agent).toEqual({
+      name: 'QA Probe Bot',
+      description: 'Dual-field canonical agent metadata',
+      avatarShape: 'cube',
+      avatarColor: 'emerald',
+      harness: 'GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL'
+    })
   })
 })

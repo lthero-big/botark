@@ -16,6 +16,7 @@
  */
 
 import { setTimeout as delay } from 'node:timers/promises'
+import { extractGrokAgentId } from '@shared/grokAgentId'
 import type { GrokMainEvent, MuseMediaPartView, MuseToolCallView } from '@shared/ipc'
 import type { GrokWatchTarget } from '../../adapters/grokbot/grokRequests'
 import { GrokConnectError, isGrokAuthError, type GrokConnectClient } from './connectClient'
@@ -870,8 +871,11 @@ class AccountWatchController implements GrokAccountWatchHandle {
     const rosterChanged = asObj(frame['roster_changed'] ?? frame['rosterChanged'])
     if (rosterChanged) {
       const kind = str(rosterChanged['kind'] ?? 'UPDATED')
-      const agentId = str(rosterChanged['agentId'] ?? rosterChanged['agent_id'])
       const agent = asObj(rosterChanged['agent']) ?? undefined
+      const directAgentId =
+        str(rosterChanged['agentId']).trim() ||
+        str(rosterChanged['agent_id']).trim()
+      const agentId = directAgentId || extractGrokAgentId(agent)
       if (agentId) {
         getGrokMainSessionCoordinator().applyAuthoritativeRosterDelta(this.accountId, kind, agentId)
       }

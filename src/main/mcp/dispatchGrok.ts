@@ -1,4 +1,5 @@
 import type { DispatchAgentTarget, DispatchGrokAgentOption } from '@shared/dispatchMcp'
+import { extractGrokAgentId } from '@shared/grokAgentId'
 import { runGrokRpc } from '../grok/grokRpc'
 import { extractAccountHandleFromJwt, listGrokAccountIds, loadGrokCredential } from '../grok/grokSandAuth'
 import { canonicalDispatchAgentId } from './dispatchServer'
@@ -40,7 +41,7 @@ export async function listGrokAgentsForAccounts(accountIds: string[] = listGrokA
     for (const row of rows as unknown[]) {
       const rec = asRecord(row)
       if (!rec) continue
-      const agentId = firstString(rec, ['agentId', 'agent_id', 'legacyAgentId', 'id'])
+      const agentId = extractGrokAgentId(rec)
       if (!agentId) continue
       options.push({
         accountId,
