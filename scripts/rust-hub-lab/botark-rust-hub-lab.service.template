@@ -5,6 +5,10 @@ After=network.target tailscaled.service
 
 [Service]
 Type=simple
+# Never root: the Hub must not be able to write its own management permit. Before installing this
+# template: useradd --system --no-create-home botark-hub, and chown data, logs and manage to it.
+User=botark-hub
+Group=botark-hub
 WorkingDirectory=/srv/botark-rust-hub-lab
 EnvironmentFile=/srv/botark-rust-hub-lab/env
 Environment=BOTARK_HUB_HOST=127.0.0.1
@@ -14,6 +18,13 @@ Environment=BOTARK_WEB_PORT=18852
 Environment=BOTARK_HUB_LAB_DIR=/srv/botark-rust-hub-lab
 Environment=BOTARK_HUB_DATA_DIR=/srv/botark-rust-hub-lab/data
 Environment=BOTARK_WEB_DIST=/srv/botark-rust-hub-lab/web-dist
+# Remote management (RHEA-1009) is off. Turning it on needs an approved deployment and
+# docs/architecture/rhea-1009-manage-gate-runbook.md.
+Environment=BOTARK_HUB_MANAGE_ENABLED=false
+Environment=BOTARK_HUB_MANAGE_DIR=/srv/botark-rust-hub-lab/manage
+Environment=BOTARK_HUB_MANAGE_ANCHOR_DIR=/var/lib/botark-rust-hub
+Environment=BOTARK_HUB_MANAGE_RUNTIME_DIR=/run/botark-rust-hub
+Environment=BOTARK_HUB_MANAGE_PERMIT_DIR=/run/botark-rust-hub-permit
 ExecStart=/srv/botark-rust-hub-lab/bin/botark-hub serve --host 127.0.0.1 --port 18851 --web-port 18852 --data-dir /srv/botark-rust-hub-lab/data --web-dist /srv/botark-rust-hub-lab/web-dist
 Restart=on-failure
 RestartSec=3
@@ -31,6 +42,19 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/srv/botark-rust-hub-lab
+# /var/lib/botark-rust-hub: newest grant version, kept apart from the data directory.
+StateDirectory=botark-rust-hub
+StateDirectoryMode=0700
+# /run/botark-rust-hub: watermark of this boot. Without Preserve every stop would delete it.
+RuntimeDirectory=botark-rust-hub
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+# /run/botark-rust-hub-permit is created by root through manage-gate.sh, never by this unit.
+ReadOnlyPaths=-/run/botark-rust-hub-permit
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+SystemCallFilter=~@mount
 
 StandardOutput=append:/srv/botark-rust-hub-lab/logs/rust-hub-lab.log
 StandardError=append:/srv/botark-rust-hub-lab/logs/rust-hub-lab.err.log

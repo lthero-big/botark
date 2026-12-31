@@ -101,7 +101,7 @@ if [[ -z "$ARCHIVE_PATH" || ! -f "$ARCHIVE_PATH" ]]; then
   exit 1
 fi
 
-RESTORE_EXTRA=()
+RESTORE_EXTRA=(--isolated-target)
 if [[ -n "$ENV_FILE" ]]; then
   RESTORE_EXTRA+=(--env-file "$ENV_FILE")
 fi
