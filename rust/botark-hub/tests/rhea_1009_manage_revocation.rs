@@ -23,9 +23,11 @@ enum Way {
     BotRevoked,
     BotsRevoked,
     BotDisabled,
+    BotPatchedOff,
     MacLogout,
     MacRevoked,
     MacTokenReused,
+    MacExpiredThenBack,
     PasswordChanged,
     ForcedLogout,
     UserDisabled,
@@ -74,6 +76,16 @@ impl Way {
                 lab.register_with(false).await;
                 (200, Value::Null)
             }
+            Way::BotPatchedOff => {
+                let path = format!("/directory/bots/{bot}");
+                let body = json!({ "enabled": false });
+                lab.call("PATCH", &lab.web, &path, body).await
+            }
+            Way::MacExpiredThenBack => {
+                expire(lab, &lab.mac);
+                let mac = lab.login("mac").await;
+                lab.post(&mac, "/nodes/status", node_report(NODE)).await
+            }
             Way::MacLogout => lab.post(&lab.mac, "/auth/logout", json!({})).await,
             Way::MacRevoked => {
                 let path = format!("/auth/devices/{}/revoke", lab.mac.device);
@@ -121,6 +133,29 @@ impl Way {
             Way::ForcedLogout | Way::UserDisabled | Way::UserPending
         )
     }
+}
+
+/// As if nobody had used this login for longer than its refresh token lives.
+fn expire(lab: &Lab, who: &Login) {
+    let hub = lab.hub();
+    let mut inner = hub.inner.write().unwrap();
+    let mut devices = inner.security_state.devices.iter_mut();
+    let d = devices.find(|d| d.device_id == who.device).unwrap();
+    d.access_expires_at_ms = 1;
+    d.refresh_expires_at_ms = 1;
+}
+
+/// Calls itself a Mac, whoever sends it.
+fn node_report(node: &str) -> Value {
+    json!({ "nodeId": node, "displayName": "Mac", "platform": "mac", "status": "online" })
+}
+
+fn node_device(lab: &Lab) -> String {
+    let hub = lab.hub();
+    let inner = hub.inner.read().unwrap();
+    let mut nodes = inner.event_log.execution_nodes.iter();
+    let device = nodes.find(|n| n.node_id == NODE).unwrap().device_id.clone();
+    device
 }
 
 /// A copy, a waiting operation and a complete upload that only needs its last step.
@@ -233,8 +268,9 @@ async fn check_crashes(way: Way) {
         let started = AtomicBool::new(false);
         lab.crash.when(move |k, s| {
             started.fetch_or(k == "grants", Ordering::SeqCst);
-            // Only the users file is also written before the revocation starts.
-            k == kind && s == stage && (k != "users" || started.load(Ordering::SeqCst))
+            // Some files are also written before the revocation starts, by a login for example.
+            let before = matches!(k, "users" | "security") && !started.load(Ordering::SeqCst);
+            k == kind && s == stage && !before
         });
         let (st, _) = way.go(&lab).await;
         assert!(
@@ -303,9 +339,11 @@ ways! { check:
     bot_revoked BotRevoked,
     bots_batch_revoked BotsRevoked,
     bot_registered_as_disabled BotDisabled,
+    bot_patched_as_disabled BotPatchedOff,
     mac_logout MacLogout,
     mac_revoked MacRevoked,
     mac_refresh_token_reused MacTokenReused,
+    mac_expired_then_logged_in_again MacExpiredThenBack,
     password_changed_keeping_this_device PasswordChanged,
     forced_logout ForcedLogout,
     user_disabled UserDisabled,
@@ -314,7 +352,10 @@ ways! { check:
 
 ways! { check_crashes:
     crash_disable_scope DisableScope,
+    crash_bot_patched_as_disabled BotPatchedOff,
     crash_mac_logout MacLogout,
+    crash_mac_refresh_token_reused MacTokenReused,
+    crash_mac_expired_then_logged_in_again MacExpiredThenBack,
     crash_password_changed PasswordChanged,
     crash_user_disabled UserDisabled,
 }
@@ -579,6 +620,96 @@ async fn only_the_mac_can_give_access() {
     lab.assert_unreadable(&lab.web, &scope).await;
     lab.hub().manage_tick();
     assert_gone(&lab, &scope).await;
+}
+
+/// Once the login of the Mac has ended, no other kind of device gets its place by calling itself a
+/// Mac. A real one does, and starts with nothing.
+#[tokio::test]
+async fn only_a_mac_login_takes_the_node_over() {
+    for expired in [false, true] {
+        let (mut lab, scope, upload) = prepared().await;
+        let mut others = vec![lab.web.clone(), lab.phone.clone()];
+        for platform in ["ios", "cli", "windows", "linux"] {
+            others.push(lab.login(platform).await);
+        }
+        let old = lab.mac.clone();
+        if expired {
+            expire(&lab, &old);
+        } else {
+            let (st, v) = lab.post(&old, "/auth/logout", json!({})).await;
+            assert_eq!(st, 200, "{v}");
+            assert_gone(&lab, &scope).await;
+        }
+        let grants = |scope: &Value| {
+            let to = json!([{ "deviceId": lab.web.device, "actions": ["read"] }]);
+            json!({ "scope": scope, "grantees": to })
+        };
+        for (i, who) in others.iter().enumerate() {
+            let (st, v) = lab.post(who, "/nodes/status", node_report(NODE)).await;
+            assert_eq!(st, 403, "{v}");
+            let (st, v) = lab.post(who, "/manage/grants", grants(&scope)).await;
+            assert_eq!((st, code(&v)), (403, "manage_source_only"));
+            // The chat still accepts a node of its own, which is no source either.
+            let own = format!("node-r1009-other-{i}");
+            let (st, v) = lab.post(who, "/nodes/status", node_report(&own)).await;
+            assert_eq!(st, 200, "{v}");
+            let mut elsewhere = scope.clone();
+            elsewhere["nodeId"] = json!(own);
+            let (st, v) = lab.post(who, "/manage/grants", grants(&elsewhere)).await;
+            assert_eq!((st, code(&v)), (403, "manage_source_only"));
+            let (st, v) = lab
+                .post(who, "/manage/ops/claim", json!({ "nodeId": own }))
+                .await;
+            assert_eq!((st, code(&v)), (403, "manage_source_only"));
+        }
+        assert_eq!(node_device(&lab), old.device);
+        if expired {
+            // A Mac that is only away stays the source.
+            lab.assert_readable(&lab.web, &scope, b"first").await;
+        }
+
+        // Back on the Mac. No `manage_tick` here: it has to be gone when the report is answered.
+        let mut socket = lab.socket(&lab.web).await;
+        lab.mac = lab.login("mac").await;
+        lab.report_node(&lab.mac).await;
+        assert_eq!(node_device(&lab), lab.mac.device);
+        assert_gone(&lab, &scope).await;
+        assert_eq!(op_state(&lab), "canceled");
+        assert!(lab.commit(&upload).await.0 >= 400);
+        if expired {
+            assert!(socket.wait_for("manage.revoked").await);
+        }
+        lab.share(&scope, b"second").await;
+        lab.assert_readable(&lab.web, &scope, b"second").await;
+    }
+}
+
+/// Switching a bot off and on again, faster than the cleanup every minute, brings nothing back.
+#[tokio::test]
+async fn bot_switched_off_and_on_again() {
+    let (lab, scope, upload) = prepared().await;
+    let old = lab.hub().manage_inspect(|c| c.scopes()[0].epoch.clone());
+    let path = format!("/directory/bots/{}", lab.bots[0]);
+    for enabled in [false, true] {
+        let body = json!({ "enabled": enabled });
+        let (st, v) = lab.call("PATCH", &lab.mac, &path, body).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["bot"]["enabled"], enabled, "{v}");
+        assert_gone(&lab, &scope).await;
+    }
+    assert_eq!(op_state(&lab), "canceled");
+    assert!(lab.commit(&upload).await.0 >= 400);
+    let (st, v) = lab
+        .submit(&lab.web, "op-revocation-0002", &lab.bots[0], "task-2")
+        .await;
+    assert_eq!((st, code(&v)), (403, "manage_not_authorized"));
+
+    // Only the Mac brings it back, under a new epoch and with new content.
+    let epoch = lab.allow(&scope).await;
+    assert_ne!(Some(&epoch), old.as_ref());
+    lab.assert_unreadable(&lab.web, &scope).await;
+    lab.publish(&scope, &epoch, 3, b"third").await;
+    lab.assert_readable(&lab.web, &scope, b"third").await;
 }
 
 /// Off means off: no routes, no capability, no directories.
