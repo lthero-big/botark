@@ -1,6 +1,6 @@
 import { act, createElement, type ReactElement } from 'react'
 import { createRoot } from 'react-dom/client'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clickNode, findAll, findByTestId, testDoc } from '@/components/chat/_stage4aTestDom'
 import { FakeEvent } from '@/components/hub/_testDom'
 import { findEditableHubBot } from '@/components/info/InfoPanel'
@@ -9,6 +9,7 @@ import { clearHubBotAppearanceForTests, getSavedHubBotAppearance, setHubBotAppea
 import { createTestHub, localBot, signOut, trackAsyncWork, ACCOUNT, HUB, SCOPE } from '@/services/_botSettingsTestHub'
 import { useAccountSyncSettingsStore } from '@/services/accountSyncSettings'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { BotDetailDrawer } from './BotDetailDrawer'
 import { HubBotAvatarDialog } from './HubBotAvatarDialog'
 import { HubBotSettingsEditor } from './HubBotSettingsEditor'
@@ -28,6 +29,7 @@ vi.mock('@/components/ui/GrokBotMark', async (importOriginal) => ({
 }))
 
 const cleanups: (() => void)[] = []
+const originalLocale = usePrefsStore.getState().locale
 function render(element: ReactElement) {
   const host = testDoc.createElement('div')
   testDoc.body.appendChild(host)
@@ -36,12 +38,16 @@ function render(element: ReactElement) {
   cleanups.push(() => act(() => root.unmount()))
   return host
 }
+beforeEach(() => {
+  usePrefsStore.setState({ locale: 'zh' })
+})
 afterEach(() => {
   while (cleanups.length) cleanups.pop()!()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   clearHubBotAppearanceForTests()
   useAccountSyncSettingsStore.setState({ byScope: {} })
+  usePrefsStore.setState({ locale: originalLocale })
 })
 
 const drawer = (hubBot: Parameters<typeof BotDetailDrawer>[0]['hubBot'], extra = {}) =>
@@ -93,7 +99,7 @@ describe('Bot details', () => {
     expect(host.textContent).toContain(item.routeKey)
 
     connect([{ ...connector, config: {} }])
-    expect(overview(render(drawer(item)))).toContain('模型默认模型')
+    expect(overview(render(drawer(item)))).toContain('模型未提供')
     // Another account's Bot with the same ID, and one without a connector: nothing is claimed.
     connect([{ ...connector, accountId: 'someone-else' }])
     expect(overview(render(drawer(item)))).not.toContain('模型')

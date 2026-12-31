@@ -95,6 +95,7 @@ import { BotAvailabilityBadge } from '@/components/hub-client/BotAvailabilityBad
 import { BotAvatar } from '@/components/ui/Avatar'
 import { BotAvatarEditorDialog } from '@/components/ui/BotAvatarEditorDialog'
 import { HubBotAvatarDialog } from '@/components/unified-bot/HubBotAvatarDialog'
+import { BotDetailOverview } from '@/components/unified-bot/BotDetailDrawer'
 import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
@@ -525,6 +526,9 @@ function OpenInfoPanel({
   const openHubOpsDrawer = useUnifiedSurfaceStore((s) => s.openHubOpsDrawer)
   const hubProfile = useHubConnectionStore((s) => s.getActiveProfile())
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const hubConnected = useHubConnectionStore(
+    (s) => s.wsStatus === 'connected' && s.getActiveProfile()?.connectionState === 'connected'
+  )
   const matchedHubBot = findMatchedHubBot(bot, hubScope, overrideRouteKey)
   const hideDesktopLocalControls = shouldHideDesktopLocalInfoControls({
     matchedHubLocality: matchedHubBot?.locality,
@@ -579,7 +583,31 @@ function OpenInfoPanel({
 
         <div key={`${bot.id}:${activeTab}`} className="animate-veil-in">
           {hideDesktopLocalControls ? (
-            <Section title={desktopCopy('执行位置与同步', 'Execution & Sync')}>
+            <>
+              <Section title={desktopCopy('Bot 信息', 'Bot info')}>
+                <div className="space-y-2" data-testid="info-panel-bot-details">
+                  <BotDetailOverview
+                    hubBot={matchedHubBot}
+                    platformId={bot.platformId}
+                    nodes={hubScope?.nodes ?? []}
+                    connected={hubConnected}
+                    testId="info-panel-bot-overview"
+                    className="divide-y divide-line/70 text-[12px]"
+                  />
+                  {!matchedHubBot && (
+                    <p
+                      data-testid="info-panel-directory-unavailable"
+                      className="text-[11px] leading-relaxed text-ink-muted"
+                    >
+                      {desktopCopy(
+                        '暂未同步到该 Bot 的目录信息，无法显示模型、执行节点与可见范围。',
+                        'Directory metadata for this Bot is not synced yet, so model, execution node, and visibility details are unavailable.'
+                      )}
+                    </p>
+                  )}
+                </div>
+              </Section>
+              <Section title={desktopCopy('执行位置与同步', 'Execution & Sync')}>
               <div className="space-y-2.5 text-[12px]" data-testid="info-panel-remote-summary">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-ink-muted">{desktopCopy('执行状态', 'Availability')}</span>
@@ -669,6 +697,7 @@ function OpenInfoPanel({
                 )}
               </div>
             </Section>
+            </>
           ) : activeTab === 'overview' ? (
             <>
               <Section title={desktopCopy("协作调度", "Collaboration")}>
