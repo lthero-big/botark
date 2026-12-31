@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { parseGrokList, readGrokList } from './grokLists'
-import { buildGrokManageWrite, parseGrokManageRequest, resolveGrokManageTarget } from './grokManage'
+import { WRITE_PAGE_KEYS, buildGrokManageWrite, parseGrokManageRequest, resolveGrokManageTarget } from './grokManage'
 
 describe('Grok list reading', () => {
   it('separates failure, unknown format and a really empty list', async () => {
@@ -71,6 +71,22 @@ it('accepts paging fields that agree the list is complete', () => {
   }
   expect(parseGrokList('tasks', { tasks: [{ taskId: 't', title: 'T' }], totalCount: 2 })).toMatchObject({ state: 'ok', incomplete: true })
   expect(parseGrokList('tasks', { totalCount: 2 })).toEqual({ state: 'format_unknown' })
+})
+
+it('checks the value of every field name a write accepts', () => {
+  const resolve = (extra: object) => resolveGrokManageTarget('task', { tasks: [{ taskId: 't', done: false }], ...extra }, 'agent', 't')
+  for (const key of WRITE_PAGE_KEYS) {
+    expect(resolve({ [key]: 'x' }), key).toEqual({ ok: false, code: 'list_incomplete' })
+    expect(resolve({ pagination: { [key]: 'x' } }), key).toEqual({ ok: false, code: 'list_incomplete' })
+    const complete = [{}, false, '', 1, 0].filter((value) => resolve({ [key]: value }).ok)
+    expect(complete, key).toHaveLength(1)
+  }
+})
+
+it('leaves the display as tolerant as before of names a write refuses', () => {
+  for (const extra of [{ hasPreview: false }, { customCursor: '' }, { unheardOf: 1 }]) {
+    expect(parseGrokList('tasks', { tasks: [{ taskId: 't', title: 'T' }], ...extra })).toMatchObject({ state: 'ok', incomplete: false })
+  }
 })
 
 it('refuses two spellings of the nested record, and offers no write for them', () => {

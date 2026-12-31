@@ -230,6 +230,8 @@ export function grokManageRows(category: GrokManageCategory, raw: unknown): Reco
   return rows.every((row) => row !== null) ? (rows as Record<string, unknown>[]) : null
 }
 
+// These patterns are deliberately loose: they decide what the display calls
+// incomplete. Writes also require exact names, see `WRITE_PAGE_KEYS`.
 const PAGE_BOX = /^(?:pagination|paging|page_?info)$/i
 const PAGE_FLAG = /^(?:has_?(?:more|next|prev)\w*|(?:is_?)?truncated)$/i
 /** Any cursor or token, current or next: we never send one, so a value means the rows are one page of several. */
@@ -265,6 +267,29 @@ export function grokListIsIncomplete(raw: unknown, rowCount: number, inPageBox =
     if (ROW_TOTAL.test(key)) return wholeNumber(value) !== rowCount
     if (PAGE_TOTAL.test(key)) return wholeNumber(value) !== 1 && !(rowCount === 0 && wholeNumber(value) === 0)
     return wholeNumber(value) !== 0
+  })
+}
+
+const WRITE_PAGE_BOXES: ReadonlySet<string> = new Set(['pagination', 'paging', 'pageInfo', 'page_info'])
+/** Exact names a write accepts beside its list or inside a paging object. Every other name refuses the write. */
+export const WRITE_PAGE_KEYS: ReadonlySet<string> = new Set([
+  ...WRITE_PAGE_BOXES,
+  'hasMore', 'has_more', 'hasNext', 'has_next', 'hasNextPage', 'has_next_page', 'hasPreviousPage', 'has_previous_page',
+  'truncated', 'isTruncated', 'is_truncated',
+  'cursor', 'nextCursor', 'next_cursor', 'endCursor', 'end_cursor',
+  'pageToken', 'page_token', 'nextToken', 'next_token', 'nextPageToken', 'next_page_token',
+  'total', 'totalCount', 'total_count', 'totalSize', 'total_size', 'count',
+  'totalPages', 'total_pages', 'pageCount', 'page_count',
+  'offset'
+])
+
+/** Whether every field, at any paging level, has an exactly known name. The values are checked separately. */
+function hasOnlyWritePageKeys(source: Record<string, unknown>, listKey?: string): boolean {
+  return Object.entries(source).every(([key, value]) => {
+    if (key === listKey) return true
+    if (!WRITE_PAGE_KEYS.has(key)) return false
+    const box = WRITE_PAGE_BOXES.has(key) ? asObj(value) : null
+    return !box || hasOnlyWritePageKeys(box)
   })
 }
 
@@ -363,8 +388,7 @@ export function resolveGrokManageTarget(
   const rows = grokManageRows(category, raw)
   if (!rows) return { ok: false, code: 'list_format_unknown' }
   // For a write, a field we do not know beside the list may be a paging signal too.
-  const known = Object.keys(asObj(raw)!).every((key) => key === LIST_KEY[category] || isGrokPageKey(key))
-  if (!known || grokListIsIncomplete(raw, rows.length)) return { ok: false, code: 'list_incomplete' }
+  if (!hasOnlyWritePageKeys(asObj(raw)!, LIST_KEY[category]) || grokListIsIncomplete(raw, rows.length)) return { ok: false, code: 'list_incomplete' }
   const matches = rows.map((row) => parseGrokManageRow(category, row, agentId)).filter((row) => row.mentioned.includes(targetId))
   if (matches.length === 0) return { ok: false, code: 'target_not_found' }
   if (matches.length > 1) return { ok: false, code: 'target_ambiguous' }

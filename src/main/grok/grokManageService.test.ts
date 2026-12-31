@@ -393,7 +393,11 @@ describe('refused before sending: zero writes', () => {
     { hasMorePages: true }, { has_more_results: true },
     { pagination: { remaining: 3 } }, { pageInfo: { currentPage: 2 } }, { paging: { unheardOf: null } },
     { pagination: { pageInfo: { unheardOf: false } } },
-    { remainingItems: 3 }, { page: 2 }, { unheardOf: 'x' }
+    { remainingItems: 3 }, { page: 2 }, { unheardOf: 'x' },
+    // Harmless values under names that only resemble a known field.
+    { hasPreview: false }, { pagination: { hasPreview: false } }, { customCursor: '' },
+    { pagination: { customCursor: '' } }, { pagination: { pageInfo: { hasPreview: false } } }, { hasMoreover: false }, { hasNextSteps: false },
+    { customPageToken: '' }, { nextOffset: null }, { HasMore: false }, { TOTAL: 1 }, { PageInfo: {} }, { totalRows: 1 }
   ])('single open task with paging that does not prove the list complete: %j', async (extra) => {
     account().tasks = [{ taskId: 'task-1', done: false }]
     fake.state.listExtra = extra
