@@ -649,6 +649,9 @@ pub struct PersistedDelegationApproval {
 pub struct SecurityStateSnapshot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub replay_split: bool,
+    /// Counts management revocations. An older copy of this file is recognised by it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub manage_fence: u64,
     pub schema_version: u32,
     pub cursor_secret_base64_url: String,
     #[serde(default)]
@@ -675,11 +678,16 @@ pub struct SecurityStateSnapshot {
     pub oauth_link_tickets: Vec<PersistedOAuthLinkTicket>,
 }
 
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
 impl SecurityStateSnapshot {
     pub fn new_with_secret(secret_b64url: String) -> Self {
         Self {
             schema_version: 1,
             replay_split: false,
+            manage_fence: 0,
             cursor_secret_base64_url: secret_b64url,
             devices: Vec::new(),
             pairing_challenges: Vec::new(),

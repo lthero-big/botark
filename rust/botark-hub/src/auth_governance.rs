@@ -716,8 +716,21 @@ impl HubEngine {
         if !role_changed && !status_changed {
             audit(i, action, t, Some(actor), Some(id), None);
         }
+        if kick {
+            // Management access goes first: if that cannot be saved, the user is not changed.
+            let user = crate::manage::RevokeSpec::User {
+                tenant: t.to_owned(),
+                owner: id.to_owned(),
+            };
+            if let Err(e) = self.manage_begin(i, vec![user]) {
+                i.users_state = before;
+                return Err(e);
+            }
+        }
         if let Err(e) = self.persist_users_state(i) {
             i.users_state = before;
+            // What was withdrawn stays withdrawn.
+            let _ = self.manage_end(i);
             return Err(e);
         }
         if kick {
@@ -735,6 +748,7 @@ impl HubEngine {
             )
         }
         self.persist_security_state(i)?;
+        self.manage_end(i)?;
         Ok(json!({"ok":true,"user":view}))
     }
     pub fn change_password(&self, c: &RequestContext, b: &Value) -> HubResult<Value> {

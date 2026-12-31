@@ -529,6 +529,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/hub/v1/grok-routines/callback-credentials/{token_id}/revoke",
             post(handle_grok_routine_revoke_callback_cred),
         )
+        // Remote management (RHEA-1009), off unless configured
+        .merge(if state.hub.manage_enabled() {
+            crate::manage_http::routes()
+        } else {
+            Router::new()
+        })
         // Fallback: same-origin static `--web-dist` SPA or diagnostic status page / 404 JSON
         .fallback(handle_fallback)
         .with_state(state.clone());
@@ -739,7 +745,7 @@ fn extract_client_ip(headers: &HeaderMap, peer: IpAddr, trust_proxy: bool) -> St
     peer.to_string()
 }
 
-fn json_ok(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_ok(status: StatusCode, body: Value) -> Response {
     let payload = serde_json::to_string(&body).unwrap_or_else(|_| "{}".to_string());
     let mut resp = (status, payload).into_response();
     let h = resp.headers_mut();
@@ -770,7 +776,7 @@ fn parse_bearer_token(headers: &HeaderMap) -> HubResult<String> {
     Ok(tok.to_string())
 }
 
-fn auth_device(
+pub(crate) fn auth_device(
     hub: &HubEngine,
     headers: &HeaderMap,
     scope: &str,
@@ -779,7 +785,7 @@ fn auth_device(
     hub.authenticate_device_token(&tok, Some(scope))
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
@@ -2580,12 +2586,24 @@ async fn run_ws_connection(
         send_ws_subscribe(&state.hub, &ws_id, &ctx, &conv_id, initial_cursor.as_deref(), &tx);
     }
 
+    let hub = Arc::clone(&state.hub);
     let send_task = tokio::spawn(async move {
         while let Some(sig) = rx.recv().await {
             match sig {
                 WsOutgoingSignal::Text(txt) => {
                     if ws_sink.send(WsMessage::Text(txt.into())).await.is_err() {
                         break;
+                    }
+                }
+                WsOutgoingSignal::Manage(notice) => {
+                    let hub = Arc::clone(&hub);
+                    let checked = tokio::task::spawn_blocking(move || {
+                        hub.manage_notice_allowed(&notice).then_some(notice.frame)
+                    });
+                    if let Ok(Some(frame)) = checked.await {
+                        if ws_sink.send(WsMessage::Text(frame.into())).await.is_err() {
+                            break;
+                        }
                     }
                 }
                 WsOutgoingSignal::RevokeAndClose {
