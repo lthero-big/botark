@@ -204,7 +204,9 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
   })
 
   it('renders actionable Chinese guidance for RELAY_SESSION_NOT_OWNED and GROK_ISOLATED_SESSION_UNAVAILABLE and ignores raw secrets', () => {
-    const { hubId, accountId, convId } = seedHubDmState({
+    const baseMs = Date.now()
+
+    seedHubDmState({
       relayJobs: [
         {
           jobId: 'grj_owned_1',
@@ -215,8 +217,21 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
           jobPurpose: 'direct_dm',
           errorCode: 'NODE_EXECUTION_FAILED',
           errorMessage: 'RELAY_SESSION_NOT_OWNED',
-          createdAtMs: Date.now()
-        },
+          createdAtMs: baseMs - 3000
+        }
+      ]
+    })
+    const ownedMount = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const ownedCard = findByTestId(ownedMount.container, 'direct-dm-relay-job-grj_owned_1')
+    expect(ownedCard).toBeTruthy()
+    expect(ownedCard!.textContent).toContain('本机没有此会话的续聊记录，为保护原有对话已停止发送；目前无法在此会话中自动恢复')
+    expect(ownedCard!.textContent).not.toContain('新建私聊')
+    expect(ownedCard!.textContent).not.toContain('重连')
+    expect(ownedCard!.textContent).not.toContain('本轮执行未完成')
+    expect(ownedCard!.textContent).not.toContain('RELAY_SESSION_NOT_OWNED')
+
+    seedHubDmState({
+      relayJobs: [
         {
           jobId: 'grj_iso_2',
           conversationId: 'conv_r899_grok_dm',
@@ -226,8 +241,19 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
           jobPurpose: 'direct_dm',
           errorCode: 'NODE_EXECUTION_FAILED',
           errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE',
-          createdAtMs: Date.now()
-        },
+          createdAtMs: baseMs - 2000
+        }
+      ]
+    })
+    const isoMount = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const isoCard = findByTestId(isoMount.container, 'direct-dm-relay-job-grj_iso_2')
+    expect(isoCard).toBeTruthy()
+    expect(isoCard!.textContent).toContain('未能创建独立的 Grok 隔离会话')
+    expect(isoCard!.textContent).not.toContain('本轮执行未完成')
+    expect(isoCard!.textContent).not.toContain('GROK_ISOLATED_SESSION_UNAVAILABLE')
+
+    const { hubId, accountId, convId } = seedHubDmState({
+      relayJobs: [
         {
           jobId: 'grj_raw_3',
           conversationId: 'conv_r899_grok_dm',
@@ -237,26 +263,13 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
           jobPurpose: 'direct_dm',
           errorCode: 'NODE_EXECUTION_FAILED',
           errorMessage: 'Bearer sk-should-never-render /Users/secret/path',
-          createdAtMs: Date.now()
+          createdAtMs: baseMs - 1000
         }
       ]
     })
-
     const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
-
-    const ownedCard = findByTestId(container, 'direct-dm-relay-job-grj_owned_1')
-    expect(ownedCard!.textContent).toContain('本机没有此会话的续聊记录，为保护原有对话已停止发送；目前无法在此会话中自动恢复')
-    expect(ownedCard!.textContent).not.toContain('新建私聊')
-    expect(ownedCard!.textContent).not.toContain('重连')
-    expect(ownedCard!.textContent).not.toContain('本轮执行未完成')
-    expect(ownedCard!.textContent).not.toContain('RELAY_SESSION_NOT_OWNED')
-
-    const isoCard = findByTestId(container, 'direct-dm-relay-job-grj_iso_2')
-    expect(isoCard!.textContent).toContain('未能创建独立的 Grok 隔离会话')
-    expect(isoCard!.textContent).not.toContain('本轮执行未完成')
-    expect(isoCard!.textContent).not.toContain('GROK_ISOLATED_SESSION_UNAVAILABLE')
-
     const rawCard = findByTestId(container, 'direct-dm-relay-job-grj_raw_3')
+    expect(rawCard).toBeTruthy()
     expect(rawCard!.textContent).toContain('本轮执行未完成')
     expect(rawCard!.textContent).not.toContain('sk-should-never-render')
     expect(rawCard!.textContent).not.toContain('/Users/secret/path')
@@ -272,7 +285,7 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
           visibleSeq: 1,
           type: 'group_relay.job_updated',
           actorId: 'u-owner',
-          occurredAtMs: Date.now(),
+          occurredAtMs: baseMs,
           payload: {
             jobId: 'grj_ws_live_4',
             conversationId: convId,
@@ -281,7 +294,9 @@ describe('RHEA-899: direct DM relay error copy, sanitized reason passthrough & h
             state: 'failed',
             jobPurpose: 'direct_dm',
             errorCode: 'NODE_EXECUTION_FAILED',
-            errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE'
+            errorMessage: 'GROK_ISOLATED_SESSION_UNAVAILABLE',
+            createdAtMs: baseMs,
+            updatedAtMs: baseMs
           }
         }
       })

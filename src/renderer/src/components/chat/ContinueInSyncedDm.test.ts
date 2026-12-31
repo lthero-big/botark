@@ -104,6 +104,7 @@ beforeEach(async () => {
       )
     }
     if (url.includes('ticket')) return Promise.resolve(json({ ok: true, ticket: 'x' }))
+    if (url.endsWith('/relay-jobs')) return Promise.resolve(json({ ok: true, jobs: [] }))
     acks.push(url)
     return Promise.resolve(json({ ok: true }))
   })
@@ -281,5 +282,149 @@ describe('ContinueInSyncedDm (RHEA-860)', () => {
       expect(surface()).toBe('hub-conversation')
       act(() => useUnifiedSurfaceStore.setState({ activeSurface: 'bot' }))
     }
+  })
+
+  it('RHEA-999 R2-P1: stale in-flight message link B cannot cancel a later ContinueInSyncedDm C in either resolution order, and newer navigation while C waits still cancels C', async () => {
+    const contextResolvers: Record<string, () => void> = {}
+    const relayJobUrls: string[] = []
+    const baseFetch = vi.mocked(globalThis.fetch).getMockImplementation()!
+    vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+      const url = String(input)
+      if (url.endsWith('/relay-jobs')) {
+        relayJobUrls.push(url)
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, jobs: [] }), { status: 200 }))
+      }
+      const ctxMatch = /\/conversations\/([^/]+)\/messages\/([^/]+)\/context/.exec(url)
+      if (ctxMatch) {
+        const [, convId, msgId] = ctxMatch
+        return new Promise<Response>((resolve) => {
+          contextResolvers[convId!] = () =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ok: true,
+                  hubId,
+                  conversationId: convId,
+                  conversationTitle: `Conv ${convId}`,
+                  conversationKind: 'dm',
+                  targetMessageId: msgId,
+                  targetSeq: 1,
+                  targetDeleted: false,
+                  messages: [
+                    {
+                      tenantId: 't',
+                      messageId: msgId,
+                      conversationId: convId,
+                      seq: 1,
+                      authorId: 'u',
+                      authorKind: 'human',
+                      authorDisplayName: 'Owner',
+                      authorDeviceId: 'd',
+                      text: `msg ${msgId}`,
+                      version: 1,
+                      status: 'active',
+                      createdAtMs: now,
+                      updatedAtMs: now
+                    }
+                  ],
+                  window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 1, hasBefore: false, hasAfter: false }
+                }),
+                { status: 200 }
+              )
+            )
+        })
+      }
+      return baseFetch(input, init)
+    })
+
+    // 1. Both B-first (while C snapshot is pending) and C-first settle on C and subscribe C
+    for (const order of ['b_first', 'c_first'] as const) {
+      sent = []
+      relayJobUrls.length = 0
+      act(() => {
+        useHubConnectionStore.setState((s) => ({
+          scopedData: {
+            ...s.scopedData,
+            [A]: {
+              ...s.scopedData[A]!,
+              activeConversationId: null,
+              previews: s.scopedData[A]!.previews.map((p) =>
+                p.conversationId === 'conv-synced' ? { ...p, unreadCount: 3 } : p
+              )
+            }
+          }
+        }))
+        useUnifiedSurfaceStore.setState({ activeSurface: 'bot' })
+      })
+
+      const baseDirect = direct.length
+      const loadB = hub().loadMessageContext('conv-stale-b', 'm-b')
+      await vi.waitFor(() => expect(contextResolvers['conv-stale-b']).toBeTypeOf('function'))
+
+      await click(baseDirect + 1)
+      await answer(baseDirect, 'conv-synced')
+      expect(snapshots.map((s) => s.convId)).toEqual(['conv-synced'])
+
+      if (order === 'b_first') {
+        contextResolvers['conv-stale-b']!()
+        delete contextResolvers['conv-stale-b']
+        const resB = await loadB
+        expect(resB.ok).toBe(false)
+        await answerSnapshots()
+      } else {
+        await answerSnapshots()
+        contextResolvers['conv-stale-b']!()
+        delete contextResolvers['conv-stale-b']
+        const resB = await loadB
+        expect(resB.ok).toBe(false)
+      }
+
+      expect(active(A)).toBe('conv-synced')
+      expect(surface()).toBe('hub-conversation')
+      expect(subscribed()).toContain('conv-synced')
+      expect(unread()).toBe(0)
+      expect(relayJobUrls.some((u) => u.includes('/conv-stale-b/relay-jobs'))).toBe(false)
+      expect(relayJobUrls.filter((u) => u.includes('/conv-synced/relay-jobs'))).toHaveLength(1)
+    }
+
+    // 2. While C's snapshot is waiting, a newer explicit message jump D cancels C so C does not steal focus
+    sent = []
+    relayJobUrls.length = 0
+    act(() => {
+      useHubConnectionStore.setState((s) => ({
+        scopedData: {
+          ...s.scopedData,
+          [A]: {
+            ...s.scopedData[A]!,
+            activeConversationId: null,
+            previews: s.scopedData[A]!.previews.map((p) =>
+              p.conversationId === 'conv-synced' ? { ...p, unreadCount: 3 } : p
+            )
+          }
+        }
+      }))
+      useUnifiedSurfaceStore.setState({ activeSurface: 'bot' })
+    })
+
+    const baseDirect2 = direct.length
+    await click(baseDirect2 + 1)
+    await answer(baseDirect2, 'conv-synced')
+    expect(snapshots.map((s) => s.convId)).toEqual(['conv-synced'])
+
+    // User initiates a newer message link D while C is waiting for its snapshot
+    const loadD = hub().loadMessageContext('conv-newer-d', 'm-d')
+    await vi.waitFor(() => expect(contextResolvers['conv-newer-d']).toBeTypeOf('function'))
+
+    // Even if C's snapshot finishes BEFORE D resolves, C must NOT activate or steal focus
+    await answerSnapshots()
+    expect(active(A)).toBeNull()
+    expect(surface()).toBe('bot')
+    expect(subscribed()).not.toContain('conv-synced')
+
+    contextResolvers['conv-newer-d']!()
+    delete contextResolvers['conv-newer-d']
+    const resD = await loadD
+    expect(resD.ok).toBe(true)
+    expect(active(A)).toBe('conv-newer-d')
   })
 })

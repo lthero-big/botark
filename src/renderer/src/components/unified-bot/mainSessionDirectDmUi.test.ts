@@ -11,6 +11,7 @@ import { InspectorProtocolCard } from '@/components/info/SecurityVaultCard'
 import { syncLocalNode } from '@/services/localNodeAccess'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import { BotDetailDrawer } from './BotDetailDrawer'
 
 const HUB_ID = 'hub-synth'
@@ -63,6 +64,7 @@ const ONLINE_NODE: HubExecutionNodeStatus = {
 }
 
 const mounted: Array<{ unmount(): void }> = []
+const originalLocale = usePrefsStore.getState().locale
 
 function mount(el: ReturnType<typeof createElement>) {
   const host = testDoc.createElement('div')
@@ -150,6 +152,7 @@ function seedHubState(bot: HubBotDirectoryItem, nodes: HubExecutionNodeStatus[] 
 afterEach(() => {
   while (mounted.length) mounted.pop()!.unmount()
   delete (globalThis.window as { botark?: unknown } | undefined)?.botark
+  usePrefsStore.setState({ locale: originalLocale })
 })
 
 describe('Scheme B PR-2 UI, canonical convergence & native thread link regression (RHEA-937)', () => {
@@ -192,6 +195,7 @@ describe('Scheme B PR-2 UI, canonical convergence & native thread link regressio
   })
 
   it('Desktop BotDetailDrawer shows inline confirmation (all 3 disclosures), preserves native thread link, and supports revoke', () => {
+    usePrefsStore.setState({ locale: 'zh' })
     const bot = makeGrokHubBot({ mainSessionDirectDmAuthorized: false })
     seedHubState(bot)
     ;(globalThis.window as { botark?: unknown }).botark = {
@@ -251,6 +255,7 @@ describe('Scheme B PR-2 UI, canonical convergence & native thread link regressio
   })
 
   it('Web BotDetailDrawer CANNOT enable main-session auth (hints Mac) but CAN revoke when enabled, keeping native thread link', () => {
+    usePrefsStore.setState({ locale: 'zh' })
     // 1. Web + OFF -> no enable button, shows Mac hint
     const offBot = makeGrokHubBot({ mainSessionDirectDmAuthorized: false })
     seedHubState(offBot)

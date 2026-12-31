@@ -2087,10 +2087,15 @@ export interface HubRelayJobReceipt {
   readonly jobId: string
   readonly relayJobId?: string
   readonly targetRouteKey?: string
+  readonly targetDisplayName?: string
   readonly status?: string
   readonly state?: string
   readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly sessionKind?: 'named' | 'main'
   readonly expiresAtMs?: number
+  readonly deadlineAtMs?: number
+  readonly createdAtMs?: number
+  readonly updatedAtMs?: number
   readonly errorCode?: string
   readonly errorMessage?: string
 }
@@ -2160,9 +2165,22 @@ export interface HubConversationRelayJobRecord {
   readonly jobId: string
   readonly conversationId?: string
   readonly sourceMessageId?: string
+  readonly replyMessageId?: string
   readonly targetRouteKey?: string
+  readonly targetDisplayName?: string
   readonly state: string
+  readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly sessionKind?: 'named' | 'main'
+  readonly platformApprovalRef?: string
+  readonly acceptedAtMs?: number
   readonly expiresAtMs?: number
+  readonly deadlineAtMs?: number
+  readonly leaseExpiresAtMs?: number
+  readonly createdAtMs?: number
+  readonly updatedAtMs?: number
+  readonly completedAtMs?: number
+  readonly errorCode?: string
+  readonly errorMessage?: string
   readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
 }
 
@@ -2170,7 +2188,7 @@ export async function fetchHubConversationRelayJobs(
   auth: HubAuthParams,
   conversationId: string
 ): Promise<readonly HubConversationRelayJobRecord[]> {
-  const response = await requestAuthedJson<{ ok?: boolean; jobs?: HubConversationRelayJobRecord[] }>(
+  const response = await requestAuthedJson<{ ok?: boolean; jobs?: unknown }>(
     auth,
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay-jobs`,
     {
@@ -2181,7 +2199,29 @@ export async function fetchHubConversationRelayJobs(
       }
     }
   )
-  return Array.isArray(response?.jobs) ? response.jobs : []
+  if (!response || typeof response !== 'object' || !Array.isArray(response.jobs)) {
+    throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态响应格式异常')
+  }
+  for (const item of response.jobs) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      typeof (item as { jobId?: unknown }).jobId !== 'string' ||
+      !(item as { jobId: string }).jobId.trim() ||
+      typeof (item as { state?: unknown }).state !== 'string' ||
+      !(item as { state: string }).state.trim()
+    ) {
+      throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态条目格式异常')
+    }
+    const itemConvId = (item as { conversationId?: unknown }).conversationId
+    if (
+      itemConvId !== undefined &&
+      (typeof itemConvId !== 'string' || itemConvId.trim() !== conversationId)
+    ) {
+      throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态会话标识不匹配')
+    }
+  }
+  return response.jobs as HubConversationRelayJobRecord[]
 }
 
 export async function cancelHubRelayJob(

@@ -493,7 +493,7 @@ export default function App() {
           messageId: res.targetMessageId,
           origin: target.origin
         })
-      } else {
+      } else if (res.code !== 'CONTEXT_LOAD_SUPERSEDED') {
         closeHubOpsDrawer()
         showHubNotice('warning', res.error)
       }
