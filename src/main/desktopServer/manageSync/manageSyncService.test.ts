@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -105,7 +106,9 @@ class FakeHub {
     if (path === '/manage/digests') {
       return this.ok({ results: body['items'].map((item: Body) => {
         const scope = this.scopes.get(this.key(item['scope']))
-        return scope?.epoch === item['epoch'] ? 'needed' : 'not_authorized'
+        if (scope?.epoch !== item['epoch']) return 'not_authorized'
+        const copy = this.copies.get(this.key(item['scope']))
+        return copy !== undefined && createHash('sha256').update(copy).digest('hex') === item['sha256'] ? 'current' : 'needed'
       }) })
     }
     if (path === '/manage/uploads') {
@@ -175,8 +178,8 @@ function create(isMac = true): ManageSyncService {
 async function settle(): Promise<void> {
   for (let i = 0; i < 400; i++) await Promise.resolve()
 }
-const heartbeat = async (flag: boolean | undefined | 'lost' = false): Promise<void> => {
-  service.noteFlag(HUB, ACCOUNT, flag)
+const heartbeat = async (...[flag]: [flag?: boolean | 'none' | 'lost']): Promise<void> => {
+  service.noteFlag(HUB, ACCOUNT, flag === 'none' ? undefined : flag ?? false)
   await settle()
 }
 async function share(): Promise<void> {
@@ -241,7 +244,7 @@ describe('allowing', () => {
   })
 
   it('does nothing with a Hub that does not offer it, or on another system', async () => {
-    await heartbeat(undefined)
+    await heartbeat('none')
     expect((await service.getState(REF)).block).toBe('unavailable')
     service.stop()
     service = create(false)
