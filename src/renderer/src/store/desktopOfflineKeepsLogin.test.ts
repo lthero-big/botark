@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
 import type { DesktopServerProfilesBridge } from '@shared/desktopServerBridge'
 import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { desktopAuthFailure } from '@/services/hubClient'
@@ -237,7 +237,7 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     ['remove', WITHDRAWAL_NOT_SAVED, WITHDRAWAL_NOT_SAVED], ['remove', 'EACCES', LOGIN_NOT_DELETED]
   ])('%s: everything stays, with the reason, until the main process has deleted the login (%s)', async (action, error, text) => {
     const { clearSession, remove } = setup(HOUR)
-    const failing = action === 'logout' ? clearSession : remove
+    const failing = (action === 'logout' ? clearSession : remove) as Mock<() => Promise<unknown>>
     failing.mockRejectedValueOnce(new Error(`Error invoking remote method 'x': Error: ${error}`))
     const act = () => action === 'logout'
       ? useHubConnectionStore.getState().logoutCurrentUser()
@@ -251,7 +251,7 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
 
     // Not cleared either while the answer is still on its way.
     let finish: () => void = () => undefined
-    failing.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ ok: true } as never) }))
+    failing.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve({ ok: true }) }))
     const again = act()
     await vi.waitFor(() => expect(failing).toHaveBeenCalledTimes(2))
     expect(useHubConnectionStore.getState().profiles[0]?.accounts).toHaveLength(1)
