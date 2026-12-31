@@ -1,5 +1,5 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { GrokManageCategory, GrokManageResult } from '@shared/grokManage'
 
 /**
@@ -34,6 +34,12 @@ export interface GrokManageRecord extends GrokManageTargetKey {
 export const GROK_JOURNAL_RETENTION_MS = 48 * 60 * 60 * 1000
 export const GROK_JOURNAL_MAX_PER_ACCOUNT = 2000
 
+export class GrokJournalFullError extends Error {
+  constructor() {
+    super('journal full')
+  }
+}
+
 const STATES = new Set(['started', 'aborted', 'succeeded', 'rejected', 'unknown'])
 
 function isRecord(value: unknown, operationId: string): value is GrokManageRecord {
@@ -53,6 +59,9 @@ export class GrokManageJournal {
   private load(): Map<string, GrokManageRecord> {
     if (this.records) return this.records
     mkdirSync(this.dir, { recursive: true, mode: 0o700 })
+    // A new directory survives power loss only once its parent is synced. Done on
+    // every load, so a failure here is retried rather than forgotten.
+    this.syncDir(dirname(this.dir))
     const records = new Map<string, GrokManageRecord>()
     for (const name of readdirSync(this.dir)) {
       // Records become visible by rename, so a leftover temp file was never relied on.
@@ -81,19 +90,25 @@ export class GrokManageJournal {
     const tmp = `${path}.tmp`
     const fd = openSync(tmp, 'w', 0o600)
     try {
-      writeSync(fd, JSON.stringify(record))
+      // One call may write only part of the buffer.
+      const bytes = Buffer.from(JSON.stringify(record), 'utf8')
+      for (let offset = 0; offset < bytes.length;) {
+        const written = writeSync(fd, bytes, offset, bytes.length - offset)
+        if (written <= 0) throw new Error('journal write made no progress')
+        offset += written
+      }
       fsyncSync(fd)
     } finally {
       closeSync(fd)
     }
     renameSync(tmp, path)
-    this.syncDir()
+    this.syncDir(this.dir)
   }
 
-  private syncDir(): void {
+  private syncDir(dir: string): void {
     // Windows cannot open a directory for fsync.
     if (process.platform === 'win32') return
-    const fd = openSync(this.dir, 'r')
+    const fd = openSync(dir, 'r')
     try {
       fsyncSync(fd)
     } finally {
@@ -128,10 +143,15 @@ export class GrokManageJournal {
     return count < GROK_JOURNAL_MAX_PER_ACCOUNT
   }
 
-  /** Synchronous and durable on return. Throws if the ID was used or the disk refuses. */
+  /**
+   * Synchronous and durable on return. Throws if the ID was used, the account's
+   * limit is reached or the disk refuses. The limit is checked here because other
+   * categories of the account write concurrently after their own `hasRoom`.
+   */
   start(record: Omit<GrokManageRecord, 'version' | 'state' | 'startedAtMs'>): void {
     const records = this.load()
     if (records.has(record.operationId)) throw new Error('operation already recorded')
+    if (!this.hasRoom(record.accountId)) throw new GrokJournalFullError()
     const started: GrokManageRecord = { ...record, version: 1, state: 'started', startedAtMs: this.now() }
     // Remember it even if the disk fails half-way: the ID must not be used twice.
     records.set(record.operationId, started)

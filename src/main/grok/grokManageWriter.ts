@@ -50,12 +50,11 @@ const CONNECT_CODES = new Set([
 
 /** Turn a PAC answer into a route. Only an exact `DIRECT` goes direct; anything unclear is null. */
 export function routeFromSystemProxy(answer: unknown): GrokWriteRoute | null {
+  if (answer === 'DIRECT') return { kind: 'direct' }
   if (typeof answer !== 'string') return null
-  const entries = answer.split(';').map((entry) => entry.trim()).filter(Boolean)
-  if (entries.length === 1 && entries[0]!.toUpperCase() === 'DIRECT') return { kind: 'direct' }
   // Use the first proxy only: falling through the list would be a second attempt,
   // and a trailing DIRECT must not turn a broken proxy into a direct connection.
-  const match = /^(PROXY|HTTP|HTTPS|SOCKS5)\s+(\S+)$/i.exec(entries[0] ?? '')
+  const match = /^(PROXY|HTTP|HTTPS|SOCKS5)\s+(\S+)$/i.exec(answer.split(';')[0]!.trim())
   if (!match) return null
   const scheme = { PROXY: 'http', HTTP: 'http', HTTPS: 'https', SOCKS5: 'socks5h' }[match[1]!.toUpperCase()]
   const url = normalizeProxyUrl(`${scheme}://${match[2]}`)

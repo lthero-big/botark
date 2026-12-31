@@ -141,12 +141,29 @@ const PARSERS: { [K in GrokListKind]: (raw: unknown) => (GrokListItems[K] | null
 export function parseGrokList<K extends GrokListKind>(kind: K, raw: unknown): GrokListResult<GrokListItems[K]> {
   const parsed = PARSERS[kind](raw)
   if (!parsed) return { state: 'format_unknown' }
-  if (parsed.length === 0) return grokListIsIncomplete(raw) ? { state: 'format_unknown' } : { state: 'empty' }
+  const unfinished = grokListIsIncomplete(raw, parsed.length)
+  if (parsed.length === 0) return unfinished ? { state: 'format_unknown' } : { state: 'empty' }
   const items = parsed.filter((item): item is NonNullable<typeof item> => item !== null) as GrokListItems[K][]
   // Rows exist but none is readable: saying "empty" would be false.
   if (items.length === 0) return { state: 'format_unknown' }
-  return { state: 'ok', items, incomplete: items.length < parsed.length || grokListIsIncomplete(raw) }
+  return { state: 'ok', items, incomplete: items.length < parsed.length || unfinished }
 }
+
+const LIST_METHODS = new Set(Object.values(GROK_LIST_METHODS).map((method) => method.toLowerCase()))
+
+/** Failures of these reads leave the main process as a `GrokListFailure` code only. */
+export function isGrokListMethod(method: unknown): boolean {
+  return typeof method === 'string' && LIST_METHODS.has(method.toLowerCase())
+}
+
+export type GrokListFailure =
+  | 'list_aborted'
+  | 'list_login_required'
+  | 'list_rate_limited'
+  | 'list_rejected'
+  | 'list_unavailable'
+  | 'list_bad_response'
+  | 'list_request_failed'
 
 /** Read and parse one list. The error itself is dropped here: it can carry response text. */
 export async function readGrokList<K extends GrokListKind>(

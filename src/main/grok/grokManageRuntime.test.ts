@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -9,6 +9,10 @@ vi.mock('electron', () => ({
   app: { getPath: () => h.dir },
   powerMonitor: { on: vi.fn() },
   session: { defaultSession: { resolveProxy: h.resolveProxy } },
+  safeStorage: {
+    isAsyncEncryptionAvailable: async () => true,
+    decryptStringAsync: async (buffer: Buffer) => ({ result: buffer.toString('utf8') })
+  },
   BrowserWindow: { getAllWindows: () => [] }
 }))
 vi.mock('./grokSandAuth', () => ({
@@ -20,7 +24,7 @@ vi.mock('./grokSandAuth', () => ({
   tokenExpMs: () => Date.now() + 3_600_000
 }))
 vi.mock('./grokMachineId', () => ({ getOrCreateGrokMachineId: () => 'machine' }))
-vi.mock('../muse/accountProxy', () => ({ loadAccountProxyUrl: async () => undefined }))
+vi.mock('../webContentsViewManager', () => ({ partitionForAccount: (id: string) => id }))
 vi.mock('./grokWatchManager', () => ({ ensureGrokAccountWatch: vi.fn(), getGrokAccountWatch: vi.fn(), stopGrokAccountWatch: vi.fn() }))
 vi.mock('./connectClient', async (original) => ({
   ...await original<typeof import('./connectClient')>(),
@@ -29,7 +33,9 @@ vi.mock('./connectClient', async (original) => ({
 
 h.dir = mkdtempSync(join(tmpdir(), 'grok-manage-runtime-'))
 import { GROK_MANAGE_SWITCH_FILE, grokManageWritesEnabled, handleGrokManage } from './grokManageRuntime'
+import { GrokManageWriter } from './grokManageWriter'
 import { runGrokRpc } from './grokRpc'
+import { loadAccountProxyUrl } from '../muse/accountProxy'
 
 afterAll(() => rmSync(h.dir, { recursive: true, force: true }))
 beforeEach(() => {
@@ -59,6 +65,73 @@ describe('managed write switch', () => {
     h.resolveProxy.mockResolvedValue('SOCKS 127.0.0.1:1')
     expect(await handleGrokManage(request)).toEqual({ outcome: 'not_sent', code: 'proxy_unresolved' })
     expect(h.unary.mock.calls.map((call) => call[0])).toEqual(['ListGrokBotAgentTasks'])
+  })
+})
+
+describe('account proxy store', () => {
+  const PROXY_FILE = 'muse-account-proxy.json'
+  const enc = (value: unknown) => ({ enc: Buffer.from(JSON.stringify(value)).toString('base64') })
+  const store = (text: string) => writeFileSync(join(h.dir, PROXY_FILE), text)
+  const send = vi.spyOn(GrokManageWriter.prototype, 'send')
+  let sequence = 0
+  const attempt = () => handleGrokManage({ ...request, operationId: `proxy-op-${++sequence}` })
+
+  beforeEach(() => {
+    for (const name of readdirSync(h.dir)) if (name.startsWith(PROXY_FILE)) rmSync(join(h.dir, name))
+    writeFileSync(join(h.dir, GROK_MANAGE_SWITCH_FILE), '{"writesEnabled":true}')
+    h.unary.mockResolvedValue({ tasks: [{ taskId: 't', done: false }] })
+    h.resolveProxy.mockResolvedValue('DIRECT')
+    send.mockResolvedValue({ phase: 'not_sent', code: 'connect_failed' })
+  })
+
+  it('uses the system route only when the account certainly has no proxy', async () => {
+    await attempt()
+    store(JSON.stringify({ other: enc({ mode: 'http', host: 'h', port: 1 }) }))
+    await attempt()
+    expect(send.mock.calls.map(([input]) => input.route)).toEqual([{ kind: 'direct' }, { kind: 'direct' }])
+  })
+  it('uses the configured proxy', async () => {
+    store(JSON.stringify({ a: enc({ mode: 'http', host: '127.0.0.1', port: 7890 }) }))
+    await attempt()
+    expect(send.mock.calls[0]![0].route).toEqual({ kind: 'proxy', url: 'http://127.0.0.1:7890' })
+    expect(h.resolveProxy).not.toHaveBeenCalled()
+  })
+  it.each([
+    ['broken JSON', '{"a":{"enc":"x"'],
+    ['empty file', ''],
+    ['wrong shape', '[]'],
+    ['null', 'null'],
+    ['entry without its secret', '{"a":{}}'],
+    ['null entry', '{"a":null}'],
+    ['undecodable entry', '{"a":{"enc":"AAAA"}}'],
+    ['entry that holds no proxy', JSON.stringify({ a: enc(null) })]
+  ])('refuses, without reading or sending: %s', async (_name, text) => {
+    store(text)
+    expect(await attempt()).toEqual({ outcome: 'not_sent', code: 'list_read_failed' })
+    expect(h.unary).not.toHaveBeenCalled()
+    expect(h.resolveProxy).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+  })
+  it('still refuses after another reader moved the corrupt store aside and it was recreated', async () => {
+    store('{broken')
+    expect(await loadAccountProxyUrl('a')).toBeUndefined()
+    expect(readdirSync(h.dir)).not.toContain(PROXY_FILE)
+    expect(await attempt()).toMatchObject({ outcome: 'not_sent' })
+    store(JSON.stringify({ other: enc({ mode: 'http', host: 'h', port: 1 }) }))
+    expect(await attempt()).toMatchObject({ outcome: 'not_sent' })
+    expect(send).not.toHaveBeenCalled()
+    // Saving this account's proxy again settles it.
+    store(JSON.stringify({ a: enc({ mode: 'http', host: '127.0.0.1', port: 7890 }) }))
+    await attempt()
+    expect(send).toHaveBeenCalledOnce()
+  })
+  it('refuses when the store breaks between the list read and the route', async () => {
+    h.unary.mockImplementation(async () => {
+      store('{broken')
+      return { tasks: [{ taskId: 't', done: false }] }
+    })
+    expect(await attempt()).toEqual({ outcome: 'not_sent', code: 'proxy_unresolved' })
+    expect(send).not.toHaveBeenCalled()
   })
 })
 

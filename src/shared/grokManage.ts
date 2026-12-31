@@ -230,20 +230,39 @@ export function grokManageRows(category: GrokManageCategory, raw: unknown): Reco
   return rows.every((row) => row !== null) ? (rows as Record<string, unknown>[]) : null
 }
 
+const PAGE_BOX = /^(?:pagination|paging|page_?info)$/i
+const PAGE_FLAG = /^(?:has_?(?:more|(?:next|prev|previous)(?:_?page)?)|(?:is_?)?truncated)$/i
+/** Any cursor or token, current or next: we never send one, so a value means the rows are one page of several. */
+const PAGE_CURSOR = /^(?:\w*(?:cursor|page_?token|continuation_?token)|next(?:_?(?:token|page|offset))?)$/i
+const ROW_TOTAL = /^(?:total(?:_?(?:count|size|items|results|rows|records))?|count)$/i
+const PAGE_TOTAL = /^(?:total_?pages|page_?count)$/i
+
 export function isGrokPageKey(key: string): boolean {
-  return /^(?:pagination|page_?info|next_?(?:page_?)?(?:token|cursor)|page_?token|cursor|has_?(?:more|next(?:_?page)?)|total_?(?:count|size)?|truncated)$/i.test(key)
+  return [PAGE_BOX, PAGE_FLAG, PAGE_CURSOR, ROW_TOTAL, PAGE_TOTAL].some((pattern) => pattern.test(key))
 }
 
-/** True if the response says, in any spelling we know, that more rows exist. */
-export function grokListIsIncomplete(raw: unknown): boolean {
-  const root = asObj(raw)
-  if (!root) return false
-  const page = asObj(root['pagination']) ?? asObj(root['pageInfo']) ?? asObj(root['page_info'])
-  return [root, page].some((source) => source && Object.entries(source).some(([key, value]) => {
-    if (/^(?:has_?(?:more|next(?:_?page)?)|truncated)$/i.test(key)) return value !== false && value != null
-    if (/^next_?(?:page_?)?(?:token|cursor)$/i.test(key)) return value !== '' && value != null
+/** Proto JSON writes 64-bit counts as strings. */
+function wholeNumber(value: unknown): number | undefined {
+  if (typeof value === 'string' && /^\d{1,15}$/.test(value)) return Number(value)
+  return typeof value === 'number' && Number.isInteger(value) ? value : undefined
+}
+
+/**
+ * True unless every paging signal in the response agrees that these `rowCount`
+ * rows are the whole list. A signal we cannot interpret counts as incomplete.
+ */
+export function grokListIsIncomplete(raw: unknown, rowCount: number): boolean {
+  const source = asObj(raw)
+  if (!source) return false
+  return Object.entries(source).some(([key, value]) => {
+    if (value == null) return false
+    if (PAGE_BOX.test(key)) return !asObj(value) || grokListIsIncomplete(value, rowCount)
+    if (PAGE_FLAG.test(key)) return value !== false
+    if (PAGE_CURSOR.test(key)) return value !== ''
+    if (ROW_TOTAL.test(key)) return wholeNumber(value) !== rowCount
+    if (PAGE_TOTAL.test(key)) return !((wholeNumber(value) ?? 2) <= 1)
     return false
-  }))
+  })
 }
 
 interface GrokManageRow {
@@ -277,31 +296,34 @@ function taskDoneFromStatus(value: unknown): boolean | null | undefined {
 
 export function parseGrokManageRow(category: GrokManageCategory, row: Record<string, unknown>, agentId?: string): GrokManageRow {
   let conflict = false
-  let nested: Record<string, unknown> | null = null
+  const nested: Record<string, unknown>[] = []
   if (category !== 'task') {
-    for (const key of ['recordJson', 'record_json']) {
-      const text = row[key]
-      if (text === undefined || text === '') continue
+    const texts = [row['recordJson'], row['record_json']].filter((text) => text !== undefined)
+    // Two spellings of one field in one row: we cannot tell which one the platform uses.
+    if (texts.length > 1) conflict = true
+    for (const text of texts) {
+      if (text === '') continue
+      let record: Record<string, unknown> | null = null
       try {
-        nested = typeof text === 'string' ? asObj(JSON.parse(text)) : null
+        record = typeof text === 'string' ? asObj(JSON.parse(text)) : null
       } catch {
-        nested = null
+        /* a conflict, below */
       }
-      if (!nested) conflict = true
+      if (record) nested.push(record)
+      else conflict = true
     }
   }
 
   const formal = FORMAL_ID[category].map((key) => row[key]).filter((value) => value !== undefined)
   const others = [
     ...OTHER_IDS[category].map((key) => row[key]),
-    ...(nested ? [...FORMAL_ID[category], ...OTHER_IDS[category]].map((key) => nested![key]) : [])
+    ...nested.flatMap((record) => [...FORMAL_ID[category], ...OTHER_IDS[category]].map((key) => record[key]))
   ].filter((value) => value !== undefined)
   const all = [...formal, ...others]
   const mentioned = [...new Set(all.map((value) => (typeof value === 'number' ? String(value) : value)).filter(isId))]
   if (all.some((value) => !isId(value)) || mentioned.length > 1) conflict = true
 
-  for (const source of [row, nested]) {
-    if (!source) continue
+  for (const source of [row, ...nested]) {
     for (const key of ['agentId', 'agent_id']) {
       if (agentId !== undefined && source[key] !== undefined && source[key] !== agentId) conflict = true
     }
@@ -320,8 +342,7 @@ export function parseGrokManageRow(category: GrokManageCategory, row: Record<str
     const merged = statuses.includes(null) ? { conflict: true } : agreed([flag.value, ...statuses])
     if (!flag.conflict && !merged.conflict) state = (merged as { value?: boolean }).value
   } else {
-    const flag = agreed([row, nested].flatMap((source) =>
-      source ? ['isEnabled', 'is_enabled', 'enabled'].map((key) => source[key]) : []))
+    const flag = agreed([row, ...nested].flatMap((source) => ['isEnabled', 'is_enabled', 'enabled'].map((key) => source[key])))
     if (!flag.conflict) state = flag.value
   }
 
@@ -338,7 +359,7 @@ export function resolveGrokManageTarget(
 ): GrokManageTarget {
   const rows = grokManageRows(category, raw)
   if (!rows) return { ok: false, code: 'list_format_unknown' }
-  if (grokListIsIncomplete(raw)) return { ok: false, code: 'list_incomplete' }
+  if (grokListIsIncomplete(raw, rows.length)) return { ok: false, code: 'list_incomplete' }
   const matches = rows.map((row) => parseGrokManageRow(category, row, agentId)).filter((row) => row.mentioned.includes(targetId))
   if (matches.length === 0) return { ok: false, code: 'target_not_found' }
   if (matches.length > 1) return { ok: false, code: 'target_ambiguous' }

@@ -28,7 +28,7 @@ const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 type Stop = 'cancel' | 'sign_out' | 'revoke'
 type When = 'final_check' | 'delivered'
 
-async function write(fake: FakeGrok, behavior: WriteBehavior, stop?: Stop, when?: When): Promise<{ result: GrokManageResponse; posts: number; separate: boolean }> {
+async function write(fake: FakeGrok, behavior: WriteBehavior, stop?: Stop, when?: When): Promise<{ result: GrokManageResponse; posts: number; reads: number; separate: boolean }> {
   fake.state.accounts.set('token', defaultAccount())
   fake.state.behavior = behavior
   fake.state.posts = 0
@@ -77,7 +77,7 @@ async function write(fake: FakeGrok, behavior: WriteBehavior, stop?: Stop, when?
       { signal: cancel.signal, authorized: () => allowed })
     await pause(80)
     const connections = fake.state.reads.map((read) => read.connection)
-    return { result, posts: fake.state.posts, separate: fake.state.writes.every((sent) => !connections.includes(sent.connection)) }
+    return { result, posts: fake.state.posts, reads: fake.state.reads.length, separate: fake.state.writes.every((sent) => !connections.includes(sent.connection)) }
   } finally {
     await readAgent.destroy()
     rmSync(dir, { recursive: true, force: true })
@@ -138,6 +138,9 @@ async function main(): Promise<object> {
       check(`${route.name}: ${stop} before delivery sends nothing`, early.result.outcome === 'not_sent' && early.posts === 0)
       const late = await write(fake, 'hang', stop, 'delivered')
       check(`${route.name}: ${stop} after delivery is unknown`, late.result.outcome === 'unknown' && late.posts === 1)
+      const answered = await write(fake, 'ok', stop, 'delivered')
+      check(`${route.name}: ${stop} after delivery is unknown despite a normal 200, and nothing is read again`,
+        answered.result.outcome === 'unknown' && 'releasableAtMs' in answered.result && answered.posts === 1 && answered.reads === 1)
     }
   }
   await session.defaultSession.setProxy({ mode: 'direct' })

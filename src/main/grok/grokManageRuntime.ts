@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { app, powerMonitor, session } from 'electron'
 import type { GrokManageResponse } from '@shared/grokManage'
-import { loadAccountProxyUrl } from '../muse/accountProxy'
+import { loadAccountProxyUrlStrict } from '../muse/accountProxy'
 import { normalizeProxyUrl } from '../proxyUrl'
 import { buildGrokConnectHeaders, GROK_API_BASE } from './connectClient'
 import { GrokManageJournal } from './grokManageJournal'
@@ -70,13 +70,15 @@ function getService(): GrokManageService<Credential> {
       }
     }),
     readList: async (accountId, call, signal) => {
+      // The normal client goes direct when the proxy store is corrupt; stop before that.
+      await loadAccountProxyUrlStrict(accountId)
       const response = await runGrokRpc({ accountId, op: 'call', method: call.method, params: { ...call.body } }, signal)
-      // Drop the response's message and body here; they can quote platform text.
+      // A failure already holds only a fixed code (`failListRead`).
       if (!response.ok) throw new Error('list_read_failed')
       return response.data
     },
     resolveRoute: async (accountId, url) => {
-      const configured = await loadAccountProxyUrl(accountId)
+      const configured = await loadAccountProxyUrlStrict(accountId)
       if (configured !== undefined) {
         const proxy = normalizeProxyUrl(configured)
         return proxy ? { kind: 'proxy', url: proxy } : null

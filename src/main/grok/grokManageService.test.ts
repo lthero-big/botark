@@ -1,5 +1,6 @@
 import diagnostics from 'node:diagnostics_channel'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { connect, createServer, type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TLSSocket } from 'node:tls'
@@ -14,6 +15,26 @@ import { GrokConnectClient } from './connectClient'
 import { GrokManageJournal, GROK_JOURNAL_MAX_PER_ACCOUNT, type GrokManageRecord } from './grokManageJournal'
 import { GrokManageService, GROK_MANAGE_RELEASE_AFTER_MS, type GrokManageCredential, type GrokManageDeps } from './grokManageService'
 import { GrokManageWriter, routeFromSystemProxy, type GrokManageWriteInput } from './grokManageWriter'
+
+/** Lets a test make the disk write short or fail; otherwise the real functions run. */
+const disk = vi.hoisted(() => ({
+  writeSync: undefined as ((real: (...args: unknown[]) => number, args: unknown[]) => number) | undefined,
+  fsyncSync: undefined as (() => void) | undefined,
+  openedForSync: [] as string[]
+}))
+vi.mock('node:fs', async (original) => {
+  const real = await original<typeof import('node:fs')>()
+  const writeSync = real.writeSync as unknown as (...args: unknown[]) => number
+  return {
+    ...real,
+    writeSync: (...args: unknown[]) => (disk.writeSync ? disk.writeSync(writeSync, args) : writeSync(...args)),
+    fsyncSync: (fd: number) => { disk.fsyncSync?.(); real.fsyncSync(fd) },
+    openSync: (path: string, flags: string, mode?: number) => {
+      if (flags === 'r') disk.openedForSync.push(path)
+      return real.openSync(path, flags, mode)
+    }
+  }
+})
 
 let fake: FakeGrok
 let dir: string
@@ -33,6 +54,7 @@ beforeEach(async () => {
 })
 
 afterEach(async () => {
+  Object.assign(disk, { writeSync: undefined, fsyncSync: undefined, openedForSync: [] })
   for (const spy of consoleSpies.splice(0)) spy.mockRestore()
   for (const cleanup of cleanups.splice(0)) await cleanup()
   await readAgent.destroy()
@@ -340,6 +362,66 @@ describe('refused before sending: zero writes', () => {
     expect(refreshCredential).toHaveBeenCalledOnce()
     expect(fake.state.writes[0]!.account).toBe('token-a')
   })
+  it('only one page of the list, however the response says so', async () => {
+    account().tasks = [{ taskId: 'task-1', done: false }]
+    for (const extra of [
+      { totalCount: 2 }, { total_count: '2' }, { total: 0 }, { totalSize: 'many' }, { cursor: 'x' }, { page_token: 'x' }, { endCursor: 'x' },
+      { nextOffset: 1 }, { totalPages: 2 }, { pagination: 'x' }, { pagination: {}, page_info: { hasMore: true } }, { pageInfo: { totalCount: 2 } },
+      { pagination: { pageInfo: { nextCursor: 'x' } } }
+    ]) {
+      fake.state.listExtra = extra
+      await refused(taskWrite(), 'list_incomplete')
+    }
+  })
+  it('both spellings of the nested record in one row', async () => {
+    const row = account().automations[0]!
+    for (const [recordJson, record_json] of [['auto-other', 'auto-1'], ['auto-1', 'auto-other'], ['auto-1', 'auto-1']]) {
+      row['recordJson'] = JSON.stringify({ id: recordJson })
+      row['record_json'] = JSON.stringify({ id: record_json })
+      await refused(toggle('automation', 'auto-1', false), 'target_id_conflict')
+    }
+  })
+  it('login has less than a minute left once connected', async () => {
+    // A real two-second connect: the relay holds the TCP connection before TLS can start.
+    const relay = createServer((socket) => {
+      setTimeout(() => {
+        const upstream = connect(fake.port, '127.0.0.1')
+        socket.pipe(upstream).pipe(socket)
+        for (const end of [socket, upstream]) end.on('error', () => { socket.destroy(); upstream.destroy() })
+      }, 2_000)
+    })
+    await new Promise<void>((resolve) => relay.listen(0, '127.0.0.1', resolve))
+    cleanups.push(() => { relay.close() })
+    await refused(taskWrite(), 'timeout_before_send', {
+      baseUrl: `https://localhost:${(relay.address() as AddressInfo).port}`,
+      loadCredential: async () => ({ accessToken: 'token-a', expiresAtMs: Date.now() + 61_000 })
+    })
+    expect(records()).toMatchObject([{ state: 'aborted' }])
+  })
+  it('total time used up at the final check, before its timer has fired', async () => {
+    let clock = Date.now()
+    const now = () => clock
+    const journal = new GrokManageJournal(dir, now)
+    const start = journal.start.bind(journal)
+    vi.spyOn(journal, 'start').mockImplementation((record) => { start(record); clock += 25_000 })
+    await refused(taskWrite(), 'timeout_before_send', { journal, now, monotonicNow: now })
+    expect(records()).toMatchObject([{ state: 'aborted' }])
+  })
+  it('proxy settings that cannot be read', async () => {
+    await refused(taskWrite(), 'proxy_unresolved', { resolveRoute: async () => { throw new Error(MARKER) } })
+    for (const answer of ['direct', ';DIRECT;', 'DIRECT;', ' DIRECT']) {
+      await refused(taskWrite(), 'proxy_unresolved', { resolveRoute: async () => routeFromSystemProxy(answer) })
+    }
+  })
+  it('first journal write fails, makes no progress, or the new directory cannot be synced', async () => {
+    disk.writeSync = () => { throw new Error('ENOSPC') }
+    await refused(taskWrite(), 'journal_unavailable')
+    disk.writeSync = () => 0
+    await refused(taskWrite(), 'journal_unavailable')
+    disk.writeSync = undefined
+    disk.fsyncSync = () => { throw new Error('EIO') }
+    await refused(taskWrite(), 'journal_unavailable', { journal: new GrokManageJournal(join(dir, 'new')) })
+  })
   it('extra or malformed fields', async () => {
     await refused({ ...taskWrite(), method: 'DeleteGrokBotAgent' }, 'invalid_request')
     await refused({ ...taskWrite(), operationId: '../../escape' }, 'invalid_request')
@@ -450,6 +532,96 @@ describe('concurrent cancel, sign-out and revocation', () => {
   })
 })
 
+describe('permission lost after the platform received the write', () => {
+  type Lose = (context: { login: Login; cancel: AbortController; revoke: () => void }) => void
+  const ways: [string, Lose][] = [
+    ['cancel', ({ cancel }) => cancel.abort()],
+    ['sign-out', ({ login }) => login.signOut()],
+    ['revocation', ({ revoke }) => revoke()]
+  ]
+  const lockedAfterwards = async (result: unknown, deps: GrokManageDeps): Promise<void> => {
+    expect(result).toEqual({ outcome: 'unknown', code: 'result_unknown', releasableAtMs: expect.any(Number) })
+    expect(fake.state.posts).toBe(1)
+    expect(records()).toMatchObject([{ state: 'unknown', result: { code: 'result_unknown' } }])
+    expect(records()[0]!.unlocked).toBeUndefined()
+    expect(deps.journal.locks({ accountId: 'acc-a', agentId: 'agent-1', category: 'task', targetId: 'task-1' })).toHaveLength(1)
+  }
+  const start = (extra: (lose: () => void) => Partial<GrokManageDeps>, lose: Lose) => {
+    const cancel = new AbortController()
+    let allowed = true
+    const trigger = (): void => lose({ login: context.login, cancel, revoke: () => { allowed = false } })
+    const context = setup(extra(trigger))
+    return { ...context, trigger, handle: () => context.service.handle(taskWrite(), { signal: cancel.signal, authorized: () => allowed }) }
+  }
+
+  it.each(ways)('%s, then a normal 200: unknown, locked and no reread', async (_name, lose) => {
+    const { handle, deps, trigger } = start(() => ({}), lose)
+    fake.state.onWrite = trigger
+    const result = await handle()
+    expect(fake.state.accounts.get('token-a')!.tasks[0]!['done']).toBe(true)
+    expect(fake.state.reads).toHaveLength(1)
+    await lockedAfterwards(result, deps)
+  })
+
+  it.each(ways)('%s right after the 200 was accepted', async (_name, lose) => {
+    const { handle, deps } = start((trigger) => {
+      const writer = new GrokManageWriter({ ca: TEST_LOCALHOST_CERT })
+      const send = writer.send.bind(writer)
+      writer.send = async (input) => {
+        const sent = await send(input)
+        expect(sent).toEqual({ phase: 'accepted' })
+        trigger()
+        return sent
+      }
+      return { writer }
+    }, lose)
+    const result = await handle()
+    expect(fake.state.reads).toHaveLength(1)
+    await lockedAfterwards(result, deps)
+  })
+
+  it.each(ways)('%s while waiting for the reread', async (_name, lose) => {
+    const { handle, deps, trigger } = start(() => ({ rereadDelaysMs: [300, 5] }), lose)
+    fake.state.onWrite = () => { setTimeout(trigger, 100) }
+    const result = await handle()
+    expect(fake.state.reads).toHaveLength(1)
+    await lockedAfterwards(result, deps)
+  })
+
+  it.each(ways)('%s during a reread that would have shown success', async (_name, lose) => {
+    let reads = 0
+    const { handle, deps } = start((trigger) => ({
+      readList: async () => {
+        if (++reads === 1) return { tasks: [{ taskId: 'task-1', done: false }] }
+        trigger()
+        return { tasks: [{ taskId: 'task-1', done: true }] }
+      }
+    }), lose)
+    const result = await handle()
+    expect(reads).toBe(2)
+    await lockedAfterwards(result, deps)
+  })
+
+  it.each(ways)('%s ends a reread that is still running', async (_name, lose) => {
+    let reads = 0
+    let rereadSignal: AbortSignal | undefined
+    const { handle, deps } = start((trigger) => ({
+      readList: async (_id, _call, signal) => {
+        if (++reads === 1) return { tasks: [{ taskId: 'task-1', done: false }] }
+        rereadSignal = signal
+        setTimeout(trigger, 20)
+        return new Promise(() => undefined)
+      }
+    }), lose)
+    const began = Date.now()
+    const result = await handle()
+    expect(Date.now() - began).toBeLessThan(2_000)
+    expect(rereadSignal!.aborted).toBe(true)
+    expect(reads).toBe(2)
+    await lockedAfterwards(result, deps)
+  })
+})
+
 describe('unknown results lock the target', () => {
   it('blocks a new operation until released, across a restart', async () => {
     let clock = Date.now()
@@ -515,12 +687,60 @@ describe('journal limits', () => {
     expect(journal.get('limit-op-1')).toBeDefined()
     write.mockRestore()
   })
+
+  it('lets only one of three concurrent categories take the last place', async () => {
+    const journal = new GrokManageJournal(dir)
+    const write = vi.spyOn(journal as unknown as { write: () => void }, 'write').mockImplementation(() => undefined)
+    for (let i = 0; i < GROK_JOURNAL_MAX_PER_ACCOUNT - 1; i++) {
+      journal.start({ operationId: `limit-op-${i}`, accountId: 'acc-a', agentId: 'g', category: 'task', targetId: `t${i}`, desired: true, digest: 'd' })
+    }
+    write.mockRestore()
+    // Every write passes the early check before any of them starts.
+    let waiting = 0
+    let open!: () => void
+    const all = new Promise<void>((resolve) => { open = resolve })
+    const { service } = setup({
+      journal,
+      resolveRoute: async () => {
+        expect(journal.hasRoom('acc-a')).toBe(true)
+        if (++waiting === 3) open()
+        await all
+        return { kind: 'direct' }
+      }
+    })
+    const results = await Promise.all([taskWrite(), toggle('automation', 'auto-1', false), toggle('routine', 'routine-1', true)]
+      .map((request) => service.handle(request)))
+    expect(results.map((result) => ('code' in result ? result.code : '')).sort()).toEqual(['journal_full', 'journal_full', 'ok'])
+    expect(fake.state.posts).toBe(1)
+    expect((journal as unknown as { records: Map<string, unknown> }).records.size).toBe(GROK_JOURNAL_MAX_PER_ACCOUNT)
+  })
+})
+
+describe('journal durability', () => {
+  it('completes a record written a few bytes at a time', async () => {
+    disk.writeSync = (real, [fd, buffer, offset, length]) => real(fd, buffer, offset, Math.min(7, length as number))
+    const { service } = setup()
+    expect(await service.handle(taskWrite())).toEqual({ outcome: 'succeeded', code: 'ok' })
+    expect(records()).toMatchObject([{ state: 'succeeded', targetId: 'task-1' }])
+  })
+  it.skipIf(process.platform === 'win32')('syncs the parent when it creates the directory', () => {
+    new GrokManageJournal(join(dir, 'journal')).hasRoom('a')
+    expect(disk.openedForSync).toEqual([dir])
+  })
 })
 
 describe('routeFromSystemProxy', () => {
   it.each([
     ['DIRECT', { kind: 'direct' }],
-    [' direct ; ', { kind: 'direct' }],
+    [' direct ; ', null],
+    ['direct', null],
+    ['Direct', null],
+    [' DIRECT', null],
+    ['DIRECT;', null],
+    [';DIRECT;', null],
+    ['DIRECT; DIRECT', null],
+    [['DIRECT'], null],
+    [';PROXY 127.0.0.1:7890', null],
     ['PROXY 127.0.0.1:7890', { kind: 'proxy', url: 'http://127.0.0.1:7890' }],
     ['PROXY 127.0.0.1:7890; DIRECT', { kind: 'proxy', url: 'http://127.0.0.1:7890' }],
     ['HTTPS proxy.test:443', { kind: 'proxy', url: 'https://proxy.test:443' }],

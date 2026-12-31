@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokRequest } from '../../adapters/grokbot/grokRequests'
 import { extractGrokAgentId, extractGrokAgentIds } from '@shared/grokAgentId'
+import { isGrokListMethod, type GrokListFailure } from '@shared/grokLists'
 import { isGrokManagedWriteMethod } from '@shared/grokManage'
 import {
   GROK_CHANNELS,
@@ -83,6 +84,22 @@ function fail(error: unknown): GrokRpcResponse {
   }
   const message = error instanceof Error ? error.message : String(error)
   return { ok: false, status: 0, message }
+}
+
+/**
+ * Failure of a management list read. The error can quote platform text in its
+ * message, body, code or cause, so only a fixed code and the HTTP status leave here.
+ */
+function failListRead(error: unknown): GrokRpcResponse {
+  const status = error instanceof GrokConnectError && Number.isInteger(error.status) ? error.status : 0
+  let code: GrokListFailure = 'list_request_failed'
+  if (error instanceof Error && error.name === 'AbortError') code = 'list_aborted'
+  else if (status === 401 || status === 403) code = 'list_login_required'
+  else if (status === 429) code = 'list_rate_limited'
+  else if (status >= 500) code = 'list_unavailable'
+  else if (status >= 400) code = 'list_rejected'
+  else if (status >= 200) code = 'list_bad_response'
+  return { ok: false, status, code, message: code }
 }
 
 const GROK_REPLY_SETTLE_MS = 12_000
@@ -1179,7 +1196,7 @@ async function runGrokRpcOnce(
       }
     }
   } catch (error) {
-    return fail(error)
+    return request.op === 'call' && isGrokListMethod(request.method) ? failListRead(error) : fail(error)
   }
 }
 

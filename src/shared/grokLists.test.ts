@@ -59,9 +59,27 @@ describe('strict target', () => {
     [{ taskId: 't', done: false, status: 'DONE' }, 'target_state_unknown'],
     [{ taskId: 't ', done: false }, 'target_not_found']
   ])('refuses %j', (row, code) => expect(task(row)).toEqual({ ok: false, code }))
-  it.each([{ hasMore: true }, { next_cursor: 'x' }, { pagination: { hasNextPage: true } }, { truncated: true }])('refuses an unfinished list %j', (extra) => {
+  it.each([{ hasMore: true }, { next_cursor: 'x' }, { pagination: { hasNextPage: true } }, { truncated: true },
+    { totalCount: 2 }, { total_size: '0' }, { cursor: 'x' }, { pageInfo: {}, page_info: { endCursor: 'x' } }])('refuses an unfinished list %j', (extra) => {
     expect(resolveGrokManageTarget('task', { tasks: [{ taskId: 't', done: false }], ...extra }, 'agent', 't')).toEqual({ ok: false, code: 'list_incomplete' })
   })
+})
+
+it('accepts paging fields that agree the list is complete', () => {
+  for (const extra of [{ totalCount: 1 }, { total_count: '1', nextPageToken: '', hasMore: false }, { pagination: { total: 1, cursor: null, totalPages: 1 } }]) {
+    expect(resolveGrokManageTarget('task', { tasks: [{ taskId: 't', done: false }], ...extra }, 'agent', 't')).toEqual({ ok: true, state: false })
+  }
+  expect(parseGrokList('tasks', { tasks: [{ taskId: 't', title: 'T' }], totalCount: 2 })).toMatchObject({ state: 'ok', incomplete: true })
+  expect(parseGrokList('tasks', { totalCount: 2 })).toEqual({ state: 'format_unknown' })
+})
+
+it('refuses two spellings of the nested record, and offers no write for them', () => {
+  const row = { automationId: 'a', isEnabled: true, recordJson: '{"id":"b"}', record_json: '{"id":"a"}' }
+  for (const id of ['a', 'b']) {
+    expect(resolveGrokManageTarget('automation', { automations: [row] }, 'agent', id)).toEqual({ ok: false, code: 'target_id_conflict' })
+  }
+  const shown = parseGrokList('automations', { automations: [row] })
+  expect(shown.state === 'ok' && shown.items[0]!.actionId).toBeUndefined()
 })
 
 it('builds only the three fixed calls', () => {

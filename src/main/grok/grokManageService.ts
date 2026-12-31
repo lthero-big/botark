@@ -16,7 +16,7 @@ import {
   type GrokManageResult,
   type GrokManageWriteRequest
 } from '@shared/grokManage'
-import type { GrokManageJournal, GrokManageTargetKey } from './grokManageJournal'
+import { GrokJournalFullError, type GrokManageJournal, type GrokManageTargetKey } from './grokManageJournal'
 import type { GrokManageWriter, GrokWriteRoute } from './grokManageWriter'
 
 /**
@@ -33,6 +33,8 @@ const MIN_TOKEN_LIFE_MS = 60_000
 const CLOCK_TOLERANCE_MS = 1_000
 const REREAD_DELAYS_MS = [500, 2_500, 6_000]
 const REREAD_TIMEOUT_MS = 10_000
+/** `authorized` has no event, so a read in progress asks this often. */
+const AUTHORIZATION_POLL_MS = 100
 
 export interface GrokManageCredential {
   accessToken: string
@@ -157,18 +159,22 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
 
     const revision = deps.credentialRevision(accountId)
     const credentialSignal = deps.credentialSignal(accountId)
-    const deadline = AbortSignal.timeout(deps.totalTimeoutMs ?? GROK_MANAGE_TOTAL_MS)
+    const totalMs = deps.totalTimeoutMs ?? GROK_MANAGE_TOTAL_MS
+    const startedAt = { wall: this.now(), mono: this.mono() }
+    const deadline = AbortSignal.timeout(totalMs)
     const signal = AbortSignal.any([deadline, credentialSignal, ...(options.signal ? [options.signal] : [])])
     const abortCode = (): GrokManageNotSentCode => {
       if (credentialSignal.aborted || revision !== deps.credentialRevision(accountId)) return 'account_changed'
       return options.signal?.aborted ? 'canceled' : 'timeout_before_send'
     }
-    const blocked = (): GrokManageNotSentCode | null => {
-      if (signal.aborted || revision !== deps.credentialRevision(accountId)) return abortCode()
+    /** Everything that takes the permission away, before or after delivery. The time limit is not part of it. */
+    const revoked = (): GrokManageNotSentCode | null => {
+      if (credentialSignal.aborted || options.signal?.aborted || revision !== deps.credentialRevision(accountId)) return abortCode()
       if (!deps.writesEnabled()) return 'writes_disabled'
       if (options.authorized && !options.authorized()) return 'not_authorized'
       return null
     }
+    const blocked = (): GrokManageNotSentCode | null => revoked() ?? (signal.aborted ? abortCode() : null)
     const assertAllowed = (): void => {
       const code = blocked()
       if (code) throw new NotSent(code)
@@ -235,7 +241,11 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
       const mono = this.mono() - base.mono
       if (deps.powerEpoch() !== base.power || Math.abs(wall - mono) > CLOCK_TOLERANCE_MS) return 'system_suspended'
       if (options.acquirePermit && Math.max(wall, mono) >= GROK_MANAGE_PERMIT_MS) return 'permit_expired'
-      return blocked()
+      const refusal = blocked()
+      if (refusal) return refusal
+      // Connecting may have used up the time. A new attempt refreshes the login; this check cannot.
+      const elapsed = Math.max(this.now() - startedAt.wall, this.mono() - startedAt.mono)
+      return elapsed >= totalMs || !alive(credential) ? 'timeout_before_send' : null
     }
 
     // 4. Connect, then record + check + deliver in one synchronous step.
@@ -249,9 +259,10 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
       beforeDeliver: () => {
         try {
           deps.journal.start({ ...target, operationId, desired, digest })
-        } catch {
-          deps.journal.finish(operationId, 'aborted', notSent('journal_unavailable'))
-          return 'journal_unavailable'
+        } catch (error) {
+          const code = error instanceof GrokJournalFullError ? 'journal_full' : 'journal_unavailable'
+          deps.journal.finish(operationId, 'aborted', notSent(code))
+          return code
         }
         const refusal = finalCheck()
         if (refusal) deps.journal.finish(operationId, 'aborted', notSent(refusal))
@@ -260,6 +271,14 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
     })
 
     if (sent.phase === 'not_sent') return notSent(sent.code)
+    const unconfirmed = (): GrokManageResult =>
+      ({ outcome: 'unknown', code: 'result_unknown', releasableAtMs: this.now() + GROK_MANAGE_RELEASE_AFTER_MS })
+    // Permission lost after delivery: use no response, read nothing more, keep the target locked.
+    if (revoked()) {
+      const result = unconfirmed()
+      deps.journal.finish(operationId, 'unknown', result)
+      return result
+    }
     if (sent.phase === 'rejected') {
       const result: GrokManageResult = { outcome: 'rejected', code: sent.code }
       deps.journal.finish(operationId, 'rejected', result)
@@ -269,7 +288,8 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
     // 5. Confirm by reading. Seeing the old value proves nothing, so it stays unknown.
     // Hold the lock on disk while reading, in case the app quits meanwhile.
     deps.journal.finish(operationId, 'unknown', { outcome: 'unknown', code: 'result_unknown' })
-    const reached = await this.reread(request, readCall, revision, desired)
+    const reached = await this.reread(request, readCall, desired, revoked,
+      AbortSignal.any([credentialSignal, ...(options.signal ? [options.signal] : [])])) && !revoked()
     if (sent.phase === 'accepted' && reached) {
       const result: GrokManageResult = { outcome: 'succeeded', code: 'ok' }
       deps.journal.finish(operationId, 'succeeded', result)
@@ -277,27 +297,38 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
     }
     const result: GrokManageResult = reached
       ? { outcome: 'unknown', code: 'target_state_reached' }
-      : { outcome: 'unknown', code: 'result_unknown', releasableAtMs: this.now() + GROK_MANAGE_RELEASE_AFTER_MS }
+      : unconfirmed()
     deps.journal.finish(operationId, 'unknown', result, reached)
     return result
   }
 
-  private async reread(request: GrokManageWriteRequest, call: GrokManageCall, revision: number, desired: boolean): Promise<boolean> {
+  /** True only if the wanted state was seen while the permission still held. */
+  private async reread(
+    request: GrokManageWriteRequest, call: GrokManageCall, desired: boolean,
+    revoked: () => GrokManageNotSentCode | null, stop: AbortSignal
+  ): Promise<boolean> {
     const { deps } = this
-    const { accountId } = request
-    const signal = AbortSignal.any([AbortSignal.timeout(REREAD_TIMEOUT_MS), deps.credentialSignal(accountId)])
+    const lost = new AbortController()
+    const signal = AbortSignal.any([AbortSignal.timeout(REREAD_TIMEOUT_MS), stop, lost.signal])
+    // Also ends a read in progress, including its own retries.
+    const poll = setInterval(() => { if (revoked()) lost.abort() }, AUTHORIZATION_POLL_MS)
+    const aborted = new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true })
+    })
+    aborted.catch(() => undefined)
     try {
       for (const ms of deps.rereadDelaysMs ?? REREAD_DELAYS_MS) {
         await delay(ms, undefined, { signal })
-        // Another login must not be used to confirm this account's write.
-        if (revision !== deps.credentialRevision(accountId)) return false
-        const raw = await deps.readList(accountId, call, signal).catch(() => undefined)
-        if (revision !== deps.credentialRevision(accountId)) return false
+        if (revoked()) return false
+        const raw = await Promise.race([deps.readList(request.accountId, call, signal).catch(() => undefined), aborted])
+        if (revoked()) return false
         const seen = resolveGrokManageTarget(grokManageCategory(request), raw, request.agentId, request.targetId)
         if (seen.ok && seen.state === desired) return true
       }
     } catch {
-      /* timed out or signed out: unconfirmed */
+      /* timed out or stopped: unconfirmed */
+    } finally {
+      clearInterval(poll)
     }
     return false
   }
