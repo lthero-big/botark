@@ -86,6 +86,8 @@ async fn a_mac_recorded_as_linux_logs_in_again_and_takes_its_node_over() {
     assert_eq!((st, code(&v)), (403, "manage_source_only"), "{v}");
     let (st, v) = lab.refresh(&lab.mac).await;
     assert_eq!(st, 200, "{v}");
+    // The old token ended with that.
+    lab.mac.token = v["accessToken"].as_str().unwrap().to_string();
     let nodes = lab.status(&lab.web).await["nodes"].clone();
     let old = nodes.as_array().unwrap().iter();
     let old = old
