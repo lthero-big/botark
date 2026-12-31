@@ -149,9 +149,9 @@ it('keeps a login, and says so, when the withdrawal of what it shares could not 
 
   // Noted, but then the file with the logins cannot be written.
   saving.mockResolvedValue(undefined)
-  const writing = vi.spyOn(store as never, 'writeCredentialStore' as never)
+  const writing = vi.spyOn(store as unknown as { writeCredentialStore: () => Promise<void> }, 'writeCredentialStore')
   for (const attempt of [() => clear(validEvent, ref), () => remove(validEvent, ref.hubId)]) {
-    writing.mockRejectedValueOnce(new Error('EACCES') as never)
+    writing.mockRejectedValueOnce(new Error('EACCES'))
     await expect(attempt()).rejects.toThrow('EACCES')
     expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: true })
     expect(store.getProfile(ref.hubId)).toBeTruthy()
