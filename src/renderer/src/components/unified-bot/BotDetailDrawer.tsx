@@ -40,6 +40,124 @@ function TechnicalRow({ label, value }: { label: string; value: string }) {
   )
 }
 
+export interface BotDetailOverviewProps {
+  readonly hubBot?: HubBotDirectoryItem
+  readonly platformId: PlatformId
+  readonly nodes?: readonly HubExecutionNodeStatus[]
+  readonly connected?: boolean
+  readonly hasLocalBot?: boolean
+  readonly testId?: string
+  readonly className?: string
+}
+
+/**
+ * Shared directory overview list reused by both `BotDetailDrawer` and Web `InfoPanel`.
+ * Only displays facts present in directory/connector state — never fabricates missing fields
+ * and never exposes raw `hubId` / `accountId` identifiers.
+ */
+export function BotDetailOverview({
+  hubBot,
+  platformId,
+  nodes = [],
+  connected = false,
+  hasLocalBot = false,
+  testId = 'bot-detail-overview',
+  className
+}: BotDetailOverviewProps) {
+  const scope = useHubConnectionStore((s) => s.getActiveScopedData())
+  const diag = hubBot ? directoryStatus(hubBot, nodes, connected) : null
+  const summary = hubBot ? summarizeHubBotAvailability(hubBot, nodes, connected, 'directory') : null
+  const isCloud = hubBot?.locality === 'cloud_bot'
+  const abilities = (hubBot?.capabilities ?? []).flatMap((tag) => CAPABILITY_LABEL[tag] ?? [])
+  const actions = [summary?.canDirectDm && '可私聊', summary?.canAutoCollab && '可委派'].filter(Boolean).join('、')
+  // Only this account's own connectors are known here; for anyone else's Bot the model is left out.
+  const connector = isCloud
+    ? scope?.connectors?.find(
+        (c) =>
+          !c.revoked &&
+          c.providerId === hubBot.providerId &&
+          c.accountId === hubBot.route.accountId &&
+          c.botId === hubBot.route.botId
+      )
+    : undefined
+  const model = isCloud
+    ? connector && (connector.config?.model || '默认模型')
+    : !hubBot && !hasLocalBot
+      ? undefined
+      : API_PLATFORMS.includes(platformId)
+        ? undefined
+        : '由官方客户端决定'
+  const isOwnerLocal = Boolean(
+    hubBot &&
+      scope &&
+      hubBot.locality === 'desktop_local_node' &&
+      hubBot.route.accountId === scope.accountId
+  )
+  const isPrivateOnly = hubBot?.visibilityScope === 'owner_only'
+  const isMainSessionPlatform = Boolean(
+    hubBot && isOwnerLocal && requiresMainSessionForDirectDm(hubBot.providerId)
+  )
+  const isDesktopRuntime = Boolean(
+    typeof window !== 'undefined' && window.botark?.executionNode?.beginMainSessionGrant
+  )
+  const isLocallyPendingMainRevoke = Boolean(
+    hubBot && scope?.pendingMainSessionRevokeByRouteKey?.[hubBot.routeKey]
+  )
+  const isMainSessionAuthorized = Boolean(
+    hubBot?.mainSessionDirectDmAuthorized && isPrivateOnly && !isLocallyPendingMainRevoke
+  )
+  const matchedNodeOnline = Boolean(
+    hubBot &&
+      connected &&
+      nodes.some((n) => n.nodeId === hubBot.executionNodeId && n.status === 'online')
+  )
+  const executionNodeLabel = diag
+    ? isCloud
+      ? diag.connector
+      : [diag.nodeName, diag.health].filter(Boolean).join(' · ')
+    : ''
+
+  return (
+    <dl
+      data-testid={testId}
+      className={
+        className ??
+        'divide-y divide-line/70 rounded-xl border border-line bg-canvas/70 px-3 text-[12px]'
+      }
+    >
+      <DetailRow label="平台">{providerDisplayLabel(platformId)}</DetailRow>
+      {model && <DetailRow label="模型">{model}</DetailRow>}
+      {abilities.length > 0 && <DetailRow label="擅长">{abilities.join('、')}</DetailRow>}
+      {isMainSessionPlatform && (
+        <>
+          <DetailRow label="主会话跨端直聊">
+            {isLocallyPendingMainRevoke
+              ? '本机已停止（服务器待同步）'
+              : isMainSessionAuthorized
+                ? matchedNodeOnline
+                  ? '已开启（原主会话）'
+                  : '已开启（节点离线）'
+                : isDesktopRuntime
+                  ? '未开启'
+                  : '未开启（需在 Mac 桌面端开启）'}
+          </DetailRow>
+          <DetailRow label="独立隔离会话">平台暂不支持（不用于群聊与自动协作）</DetailRow>
+        </>
+      )}
+      {diag && summary && (
+        <>
+          <DetailRow label="执行能力">{actions || diag.execution}</DetailRow>
+          {executionNodeLabel && <DetailRow label="执行节点">{executionNodeLabel}</DetailRow>}
+          <DetailRow label="连接状态">
+            {isCloud ? (summary.isHealthyNormal ? '正常' : summary.shortReason) : diag.connector}
+          </DetailRow>
+          <DetailRow label="可见范围">{diag.visibility}</DetailRow>
+        </>
+      )}
+    </dl>
+  )
+}
+
 export interface BotDetailDrawerProps {
   readonly hubBot?: HubBotDirectoryItem
   readonly localBot?: Bot
@@ -92,16 +210,6 @@ export function BotDetailDrawer({
   const seed = hubBot?.routeKey ?? localBot?.id ?? displayName
   const officialUrl =
     ['hermes', 'gemini', 'qwen', 'doubao'].includes(platformId) ? null : getOfficialHttpsUrl(platformId)
-  const diag = hubBot ? directoryStatus(hubBot, nodes, connected) : null
-  const summary = hubBot ? summarizeHubBotAvailability(hubBot, nodes, connected, 'directory') : null
-  const isCloud = hubBot?.locality === 'cloud_bot'
-  const abilities = (hubBot?.capabilities ?? []).flatMap((tag) => CAPABILITY_LABEL[tag] ?? [])
-  const actions = [summary?.canDirectDm && '可私聊', summary?.canAutoCollab && '可委派'].filter(Boolean).join('、')
-  // Only this account's own connectors are known here; for anyone else's Bot the model is left out.
-  const connector = isCloud ? scope?.connectors?.find((c) => !c.revoked && c.providerId === hubBot.providerId &&
-    c.accountId === hubBot.route.accountId && c.botId === hubBot.route.botId) : undefined
-  const model = isCloud ? connector && (connector.config?.model || '默认模型')
-    : API_PLATFORMS.includes(platformId) ? undefined : '由官方客户端决定'
   const activeWorkspace = scope?.workspaceList?.workspaces.find(
     (w) => w.isActive && w.workspaceId === scope.policy?.workspaceId
   )
@@ -115,15 +223,6 @@ export function BotDetailDrawer({
   )
   const isMainSessionAuthorized = Boolean(
     hubBot?.mainSessionDirectDmAuthorized && isPrivateOnly && !isLocallyPendingMainRevoke
-  )
-  const matchedNodeOnline = Boolean(
-    hubBot &&
-      connected &&
-      nodes.some(
-        (n) =>
-          n.nodeId === hubBot.executionNodeId &&
-          n.status === 'online'
-      )
   )
 
   // `localBot` is paired with `hubBot` by exact route key only (`buildLocalRouteMapping`).
@@ -322,39 +421,13 @@ export function BotDetailDrawer({
         )}
       </div>
 
-      <dl data-testid="bot-detail-overview" className="divide-y divide-line/70 rounded-xl border border-line bg-canvas/70 px-3 text-[12px]">
-        <DetailRow label="平台">{providerDisplayLabel(platformId)}</DetailRow>
-        {model && <DetailRow label="模型">{model}</DetailRow>}
-        {abilities.length > 0 && <DetailRow label="擅长">{abilities.join('、')}</DetailRow>}
-        {isMainSessionPlatform && (
-          <>
-            <DetailRow label="主会话跨端直聊">
-              {isLocallyPendingMainRevoke
-                ? '本机已停止（服务器待同步）'
-                : isMainSessionAuthorized
-                  ? matchedNodeOnline
-                    ? '已开启（原主会话）'
-                    : '已开启（节点离线）'
-                  : isDesktopRuntime
-                    ? '未开启'
-                    : '未开启（需在 Mac 桌面端开启）'}
-            </DetailRow>
-            <DetailRow label="独立隔离会话">平台暂不支持（不用于群聊与自动协作）</DetailRow>
-          </>
-        )}
-        {diag && summary && (
-          <>
-            <DetailRow label="执行能力">{actions || diag.execution}</DetailRow>
-            <DetailRow label="执行节点">
-              {isCloud ? diag.connector : [diag.nodeName, diag.health].filter(Boolean).join(' · ')}
-            </DetailRow>
-            <DetailRow label="连接状态">
-              {isCloud ? (summary.isHealthyNormal ? '正常' : summary.shortReason) : diag.connector}
-            </DetailRow>
-            <DetailRow label="可见范围">{diag.visibility}</DetailRow>
-          </>
-        )}
-      </dl>
+      <BotDetailOverview
+        hubBot={hubBot}
+        platformId={platformId}
+        nodes={nodes}
+        connected={connected}
+        hasLocalBot={Boolean(localBot)}
+      />
 
       {isMainSessionPlatform && hubBot && (
         <div

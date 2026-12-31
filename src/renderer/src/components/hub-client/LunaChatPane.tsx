@@ -2,6 +2,7 @@ import { isSelection, withSelection } from '@/lib/quotePreview'
 import { revealQuote } from '@/lib/selectionAnchor'
 import type { MessageTextQuoteSelector } from '@shared/hub/quoteSelection'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
+import { selectVisibleDirectDmRelayJobs } from '@/lib/directDmRelayJobs'
 import { MessageSelectionToolbar, QuoteDraft } from '../chat/unified/MessageSelectionToolbar'
 import { relayReady } from '@/lib/workspaceDirectory'
 import { buildLocalRouteMapping, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
@@ -1717,6 +1718,7 @@ export function LunaChatPane({
   }, [readyDraftAttachments.length])
 
   const cancelDirectDmRelayJob = useHubConnectionStore((s) => s.cancelDirectDmRelayJob)
+  const dismissDirectDmRelayJob = useHubConnectionStore((s) => s.dismissDirectDmRelayJob)
   const localBots = useBotStore((s) => s.bots)
   const localAccounts = useBotStore((s) => s.accounts)
   const localMessagesMap = useBotStore((s) => s.messages)
@@ -2339,7 +2341,15 @@ export function LunaChatPane({
     : []
   const activeAlert =
     scoped.offlineNodeAlert?.conversationId === activeConvId ? scoped.offlineNodeAlert : null
-  const activeRelayJobs = scoped.directDmRelayJobsByConversationId?.[activeConvId] ?? []
+  const rawRelayJobs = scoped.directDmRelayJobsByConversationId?.[activeConvId] ?? []
+  const dismissedRelayJobIds = scoped.dismissedRelayJobIdsByConversationId?.[activeConvId] ?? []
+  const activeRelayJobs = selectVisibleDirectDmRelayJobs({
+    convKind,
+    jobs: rawRelayJobs,
+    messages: rawMessages,
+    dismissedJobIds: dismissedRelayJobIds,
+    nowMs: Date.now() + (profile?.clockOffsetMs ?? 0)
+  })
   const primaryRouteKey = primaryRoute ? buildBotRouteKey(primaryRoute) : undefined
   const isDesktopLocalNodeDm = Boolean(
     convKind === 'dm' &&
@@ -3991,6 +4001,17 @@ export function LunaChatPane({
                         }}
                       >
                         {isQueuedOffline ? '取消排队' : '停止生成'}
+                      </Button>
+                    )}
+                    {convKind === 'dm' && (isTerminalErr || isCancelled) && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label="关闭提示"
+                        data-testid={`dismiss-relay-job-${job.jobId}`}
+                        onClick={() => dismissDirectDmRelayJob(activeConvId, job.jobId)}
+                      >
+                        关闭
                       </Button>
                     )}
                   </div>

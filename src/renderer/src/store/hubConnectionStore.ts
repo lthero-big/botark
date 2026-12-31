@@ -4,6 +4,14 @@ import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } f
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
+  isTerminalJobSupersededBySuccess,
+  MAX_DISMISSED_RELAY_JOB_IDS_PER_CONV,
+  mergeRelayJobFromWsEvent,
+  reconcileRelayJobsWithServer,
+  sortAndBoundRelayJobs,
+  type DirectDmRelayJobView
+} from '@/lib/directDmRelayJobs'
+import {
   clearPendingRefreshAttempt,
   createWebAuthTabCoordinator,
   getOrCreatePendingRefreshAttempt,
@@ -357,26 +365,7 @@ export function formatRelayJobToastNotice(
   }
 }
 
-export interface DirectDmRelayJobView {
-  readonly jobId: string
-  readonly conversationId: string
-  readonly sourceMessageId?: string
-  readonly targetRouteKey: string
-  readonly targetDisplayName?: string
-  readonly state: string
-  readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
-  readonly sessionKind?: 'named' | 'main'
-  readonly progressPhase?: string
-  readonly progressPreview?: string
-  readonly platformApprovalRef?: string
-  readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
-  readonly errorCode?: string
-  readonly errorMessage?: string
-  readonly acceptedAtMs?: number
-  readonly expiresAtMs?: number
-  readonly createdAtMs: number
-  readonly promptPreview?: string
-}
+export type { DirectDmRelayJobView }
 
 export interface ScopedHubData {
   readonly hubId: string
@@ -387,6 +376,7 @@ export interface ScopedHubData {
   readonly cursorsByConversationId: Record<string, string>
   readonly relayStateByConversationId?: Record<string, HubRoomRelayState>
   readonly directDmRelayJobsByConversationId?: Record<string, readonly DirectDmRelayJobView[]>
+  readonly dismissedRelayJobIdsByConversationId?: Record<string, readonly string[]>
   readonly snapshotErrorByConversationId?: Record<string, string>
   readonly botGroups?: readonly HubBotGroupRecord[]
   readonly bots: readonly HubBotDirectoryItem[]
@@ -1136,6 +1126,8 @@ const collabCancelInFlight = new Set<string>()
 const collabRetryInFlight = new Set<string>()
 const collabThreadMutateInFlight = new Set<string>()
 const collabRefreshDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const relayJobReconcileInFlight = new Map<string, Promise<void>>()
+const relayJobSentDuringReconcile = new Map<string, Set<string>>()
 let noticeSeq = 1
 let desktopVaultHydrated = false
 let desktopVaultHydrationPromise: Promise<{
@@ -1585,6 +1577,8 @@ export interface HubConnectionStoreState {
     conversationId: string,
     jobId: string
   ) => Promise<{ ok: boolean; cancellationOutcome?: string; error?: string }>
+  readonly dismissDirectDmRelayJob: (conversationId: string, jobId: string) => void
+  readonly reconcileConversationRelayJobs: (conversationId: string) => Promise<void>
   /** Send a Bot group request for `scopeKey` and put its result into that scope, unless the user has switched away. */
   readonly requestBotGroups: <T>(
     scopeKey: string,
@@ -2131,7 +2125,67 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         get().scopedData[scopeKey]?.cursorsByConversationId[conversationId] ?? resumeCursor
       activeWs.subscribe(conversationId, effectiveCursor)
     }
+    if (conversation.kind === 'dm') {
+      void reconcileConversationRelayJobsForScope(hubId, accountId, conversationId)
+    }
     return true
+  }
+
+  const reconcileConversationRelayJobsForScope = async (
+    hubId: string,
+    accountId: string,
+    conversationId: string
+  ): Promise<void> => {
+    const scopeKey = makeHubScopeKey(hubId, accountId)
+    const inflightKey = `${scopeKey}::${conversationId}`
+    const existing = relayJobReconcileInFlight.get(inflightKey)
+    if (existing) {
+      await existing
+      return
+    }
+    const sentDuring = new Set<string>()
+    relayJobSentDuringReconcile.set(inflightKey, sentDuring)
+    const task = (async () => {
+      try {
+        const serverJobs = await runAuthed((auth) =>
+          fetchHubConversationRelayJobs(auth, conversationId)
+        )
+        if (!isScopeAccountActive(hubId, accountId)) return
+        const activeProfile = get().getActiveProfile()
+        const nowMs = Date.now() + (activeProfile?.clockOffsetMs ?? 0)
+        updateScopeData(hubId, accountId, (prev) => {
+          const existingMap = prev.directDmRelayJobsByConversationId ?? {}
+          const existingList = existingMap[conversationId] ?? []
+          const reconciled = reconcileRelayJobsWithServer({
+            existingJobs: existingList,
+            serverJobs,
+            conversationId,
+            nowMs
+          })
+          const reconciledIds = new Set(reconciled.map((j) => j.jobId))
+          const preservedSent = existingList.filter(
+            (j) => sentDuring.has(j.jobId) && !reconciledIds.has(j.jobId)
+          )
+          const nextList = preservedSent.length
+            ? sortAndBoundRelayJobs([...reconciled, ...preservedSent])
+            : reconciled
+          return {
+            ...prev,
+            directDmRelayJobsByConversationId: {
+              ...existingMap,
+              [conversationId]: nextList
+            }
+          }
+        })
+      } catch {
+        // Keep existing local relay job state intact when reconciliation fails.
+      } finally {
+        relayJobReconcileInFlight.delete(inflightKey)
+        relayJobSentDuringReconcile.delete(inflightKey)
+      }
+    })()
+    relayJobReconcileInFlight.set(inflightKey, task)
+    await task
   }
 
   const scheduleDebouncedWsReconnect = (scopeKey: string, delayMs: number) => {
@@ -3061,86 +3115,47 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         (typeof payload['relayJobId'] === 'string' && payload['relayJobId'].trim()) ||
         ''
       const state = typeof payload['state'] === 'string' ? payload['state'] : ''
-      const targetRouteKey =
-        typeof payload['targetRouteKey'] === 'string' ? payload['targetRouteKey'] : ''
       const targetDisplayName =
         typeof payload['targetDisplayName'] === 'string' ? payload['targetDisplayName'] : undefined
 
+      let shouldToast = false
       if (targetConvId && jobId && state) {
         updateScopeData(hubId, accountId, (prev) => {
           const existingMap = prev.directDmRelayJobsByConversationId ?? {}
           const list = existingMap[targetConvId] ?? []
-          const prevJob = list.find((j) => j.jobId === jobId)
-          const nextJob: DirectDmRelayJobView = {
-            jobId,
+          const merged = mergeRelayJobFromWsEvent({
+            existingJobs: list,
             conversationId: targetConvId,
-            sourceMessageId:
-              typeof payload['sourceMessageId'] === 'string'
-                ? payload['sourceMessageId']
-                : prevJob?.sourceMessageId,
-            targetRouteKey: targetRouteKey || prevJob?.targetRouteKey || '',
-            targetDisplayName: targetDisplayName ?? prevJob?.targetDisplayName,
+            jobId,
             state,
-            jobPurpose:
-              payload['jobPurpose'] === 'direct_dm' ||
-              payload['jobPurpose'] === 'group_chat_relay' ||
-              payload['jobPurpose'] === 'auto_friend_collab'
-                ? payload['jobPurpose']
-                : prevJob?.jobPurpose,
-            sessionKind:
-              payload['sessionKind'] === 'main' || payload['sessionKind'] === 'named'
-                ? payload['sessionKind']
-                : prevJob?.sessionKind,
-            progressPhase:
-              typeof payload['progressPhase'] === 'string'
-                ? payload['progressPhase']
-                : prevJob?.progressPhase,
-            progressPreview:
-              typeof payload['progressPreview'] === 'string'
-                ? payload['progressPreview']
-                : state === 'completed' || state === 'cancelled' || state === 'failed' || state === 'timeout' || state === 'revoked_cancelled'
-                  ? undefined
-                  : prevJob?.progressPreview,
-            platformApprovalRef:
-              typeof payload['platformApprovalRef'] === 'string'
-                ? payload['platformApprovalRef']
-                : prevJob?.platformApprovalRef,
-            cancellationOutcome:
-              typeof payload['cancellationOutcome'] === 'string'
-                ? (payload['cancellationOutcome'] as DirectDmRelayJobView['cancellationOutcome'])
-                : prevJob?.cancellationOutcome,
-            errorCode:
-              typeof payload['errorCode'] === 'string' ? payload['errorCode'] : prevJob?.errorCode,
-            errorMessage:
-              typeof payload['errorMessage'] === 'string'
-                ? payload['errorMessage']
-                : prevJob?.errorMessage,
-            acceptedAtMs:
-              typeof payload['acceptedAtMs'] === 'number'
-                ? payload['acceptedAtMs']
-                : prevJob?.acceptedAtMs,
-            expiresAtMs:
-              typeof payload['expiresAtMs'] === 'number'
-                ? payload['expiresAtMs']
-                : prevJob?.expiresAtMs,
-            createdAtMs: prevJob?.createdAtMs ?? Date.now(),
-            promptPreview: prevJob?.promptPreview
+            payload,
+            eventOccurredAtMs: ev.occurredAtMs
+          })
+          if (!merged.accepted) {
+            return prev
           }
-          const nextList = prevJob
-            ? list.map((j) => (j.jobId === jobId ? nextJob : j))
-            : [...list, nextJob].slice(-12)
+          const dismissedIds = prev.dismissedRelayJobIdsByConversationId?.[targetConvId] ?? []
+          const convMessages = prev.messagesByConversationId[targetConvId] ?? []
+          const isSuperseded = isTerminalJobSupersededBySuccess(
+            merged.job,
+            merged.jobs,
+            convMessages
+          )
+          if (merged.stateChanged && !dismissedIds.includes(jobId) && !isSuperseded) {
+            shouldToast = true
+          }
           return {
             ...prev,
             directDmRelayJobsByConversationId: {
               ...existingMap,
-              [targetConvId]: nextList
+              [targetConvId]: merged.jobs
             }
           }
         })
       }
 
       const isTransient = payload['transient'] === true
-      if (!isTransient && get().getActiveScopeKey() === scopeKey &&
+      if (shouldToast && !isTransient && get().getActiveScopeKey() === scopeKey &&
           get().getActiveScopedData()?.activeConversationId === targetConvId &&
           typeof state === 'string' && typeof targetDisplayName === 'string') {
         const notice = formatRelayJobToastNotice(
@@ -6694,6 +6709,32 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       }
     },
 
+    dismissDirectDmRelayJob: (conversationId, jobId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session || !conversationId || !jobId) return
+      updateScopeData(profile.hubId, session.accountId, (prev) => {
+        const existingMap = prev.dismissedRelayJobIdsByConversationId ?? {}
+        const prevList = existingMap[conversationId] ?? []
+        if (prevList.includes(jobId)) return prev
+        const nextList = [...prevList, jobId].slice(-MAX_DISMISSED_RELAY_JOB_IDS_PER_CONV)
+        return {
+          ...prev,
+          dismissedRelayJobIdsByConversationId: {
+            ...existingMap,
+            [conversationId]: nextList
+          }
+        }
+      })
+    },
+
+    reconcileConversationRelayJobs: async (conversationId) => {
+      const profile = get().getActiveProfile()
+      const session = get().getActiveSession()
+      if (!profile?.hubId || !session || !conversationId) return
+      await reconcileConversationRelayJobsForScope(profile.hubId, session.accountId, conversationId)
+    },
+
     requestBotGroups: async (scopeKey, request, apply) => {
       const result = await runAuthed((auth, profile, session) => {
         if (get().getActiveScopeKey() !== scopeKey || !profile.hubId ||
@@ -6985,6 +7026,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
               })
               if (activeWs && activeWsScope === activeScopeKeyForSync) {
                 activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
+              }
+              if (snapshot.conversation.kind === 'dm') {
+                void reconcileConversationRelayJobsForScope(hubId, accountId, effectiveActiveConvId)
               }
             }
           } catch (err) {
@@ -7641,19 +7685,26 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         for (const job of posted.relayJobs ?? []) {
           const jid = job.jobId || job.relayJobId
           if (!jid) continue
+          const createdAtMs = job.createdAtMs ?? posted.data.createdAtMs ?? Date.now()
           queuedRelayJobs.push({
             jobId: jid,
             conversationId,
             sourceMessageId: posted.data.messageId,
             targetRouteKey: job.targetRouteKey ?? (targetRoutes[0] ? buildBotRouteKey(targetRoutes[0]) : ''),
+            targetDisplayName: job.targetDisplayName,
             state: job.status ?? job.state ?? 'queued_offline',
             jobPurpose: job.jobPurpose ?? (isDirectDm ? 'direct_dm' : 'group_chat_relay'),
+            sessionKind: job.sessionKind,
             expiresAtMs: job.expiresAtMs,
+            deadlineAtMs: job.deadlineAtMs,
             errorCode: job.errorCode,
             ...(job.errorMessage ? { errorMessage: job.errorMessage } : {}),
-            createdAtMs: Date.now(),
+            createdAtMs,
+            updatedAtMs: job.updatedAtMs ?? createdAtMs,
             promptPreview: cleanText.slice(0, 120)
           })
+          const sentDuring = relayJobSentDuringReconcile.get(`${makeHubScopeKey(hubId, accountId)}::${conversationId}`)
+          if (sentDuring) sentDuring.add(jid)
         }
         let hasLocalTarget = false
         for (const receipt of posted.routingReceipts ?? []) {
@@ -7698,12 +7749,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           const exists = list.some((m) => m.messageId === posted.data.messageId)
           const existingJobMap = prev.directDmRelayJobsByConversationId ?? {}
           const mergedJobs = queuedRelayJobs.length
-            ? [
+            ? sortAndBoundRelayJobs([
                 ...(existingJobMap[conversationId] ?? []).filter(
                   (j) => !queuedRelayJobs.some((q) => q.jobId === j.jobId)
                 ),
                 ...queuedRelayJobs
-              ].slice(-12)
+              ])
             : existingJobMap[conversationId]
           return {
             ...prev,

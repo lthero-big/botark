@@ -2087,10 +2087,15 @@ export interface HubRelayJobReceipt {
   readonly jobId: string
   readonly relayJobId?: string
   readonly targetRouteKey?: string
+  readonly targetDisplayName?: string
   readonly status?: string
   readonly state?: string
   readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly sessionKind?: 'named' | 'main'
   readonly expiresAtMs?: number
+  readonly deadlineAtMs?: number
+  readonly createdAtMs?: number
+  readonly updatedAtMs?: number
   readonly errorCode?: string
   readonly errorMessage?: string
 }
@@ -2160,9 +2165,22 @@ export interface HubConversationRelayJobRecord {
   readonly jobId: string
   readonly conversationId?: string
   readonly sourceMessageId?: string
+  readonly replyMessageId?: string
   readonly targetRouteKey?: string
+  readonly targetDisplayName?: string
   readonly state: string
+  readonly jobPurpose?: 'direct_dm' | 'group_chat_relay' | 'auto_friend_collab'
+  readonly sessionKind?: 'named' | 'main'
+  readonly platformApprovalRef?: string
+  readonly acceptedAtMs?: number
   readonly expiresAtMs?: number
+  readonly deadlineAtMs?: number
+  readonly leaseExpiresAtMs?: number
+  readonly createdAtMs?: number
+  readonly updatedAtMs?: number
+  readonly completedAtMs?: number
+  readonly errorCode?: string
+  readonly errorMessage?: string
   readonly cancellationOutcome?: 'queued_cancelled' | 'remote_interrupted' | 'local_wait_aborted' | 'revoked_cancelled'
 }
 
