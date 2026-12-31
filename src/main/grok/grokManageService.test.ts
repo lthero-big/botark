@@ -249,6 +249,18 @@ describe('normal writes', () => {
   })
 })
 
+it('still sends with a permit just inside its limit and a list proven complete', async () => {
+  let clock = Date.now()
+  const now = () => clock
+  const journal = new GrokManageJournal(dir, now)
+  const start = journal.start.bind(journal)
+  vi.spyOn(journal, 'start').mockImplementation((record) => { start(record); clock += 4_999 })
+  fake.state.listExtra = { pagination: { offset: 0, hasMore: false, totalPages: 1, totalCount: 2, nextCursor: '' } }
+  const { service } = setup({ journal, now, monotonicNow: now })
+  expect(await service.handle(taskWrite(), { acquirePermit: async () => true })).toMatchObject({ outcome: 'succeeded' })
+  expect(fake.state.posts).toBe(1)
+})
+
 describe('refused before sending: zero writes', () => {
   const refused = async (request: unknown, code: string, overrides: Partial<GrokManageDeps> = {}, options = {}) => {
     const { service } = setup(overrides)
@@ -372,6 +384,64 @@ describe('refused before sending: zero writes', () => {
       fake.state.listExtra = extra
       await refused(taskWrite(), 'list_incomplete')
     }
+  })
+  it.each([
+    { pageInfo: { hasMorePages: true } },
+    { pagination: { offset: 50, hasMore: false } },
+    { totalPages: -1 },
+    { totalPages: 0 }, { totalPages: 1.5 }, { totalCount: -1 }, { offset: 50 }, { offset: '50' }, { offset: -1 },
+    { hasMorePages: true }, { has_more_results: true },
+    { pagination: { remaining: 3 } }, { pageInfo: { currentPage: 2 } }, { paging: { unheardOf: null } },
+    { pagination: { pageInfo: { unheardOf: false } } },
+    { remainingItems: 3 }, { page: 2 }, { unheardOf: 'x' }
+  ])('single open task with paging that does not prove the list complete: %j', async (extra) => {
+    account().tasks = [{ taskId: 'task-1', done: false }]
+    fake.state.listExtra = extra
+    await refused(taskWrite(), 'list_incomplete')
+    expect(fake.state.reads).toHaveLength(1)
+  })
+  it.each([
+    ['reaches', 5_000, 'both'], ['passes', 5_050, 'both'], ['passes by wall clock only', 5_050, 'wall'], ['passes by monotonic clock only', 5_050, 'mono']
+  ] as const)('reading the switch in the final check %s the permit limit (%i ms, %s)', async (_name, end, which) => {
+    const clock = { wall: Date.now(), mono: 1_000 }
+    const advance = (ms: number): void => { clock.wall += ms; clock.mono += ms }
+    const now = () => clock.wall
+    const journal = new GrokManageJournal(dir, now)
+    const start = journal.start.bind(journal)
+    let final = false
+    vi.spyOn(journal, 'start').mockImplementation((record) => {
+      start(record)
+      advance(4_950)
+      final = true
+    })
+    const writesEnabled = vi.fn(() => {
+      if (final) {
+        final = false
+        if (which !== 'mono') clock.wall += end - 4_950
+        if (which !== 'wall') clock.mono += end - 4_950
+      }
+      return true
+    })
+    await refused(taskWrite(), 'permit_expired', { journal, now, monotonicNow: () => clock.mono, writesEnabled }, { acquirePermit: async () => true })
+    expect(final).toBe(false)
+    expect(records()).toMatchObject([{ state: 'aborted', result: { code: 'permit_expired' } }])
+  })
+  it.each([
+    ['the total time', 'timeout_before_send', 25_000, 3_600_000],
+    ['the token life', 'timeout_before_send', 1_000, 61_000]
+  ])('reading the switch in the final check uses up %s', async (_name, code, cost, life) => {
+    let clock = Date.now()
+    const now = () => clock
+    const journal = new GrokManageJournal(dir, now)
+    const start = journal.start.bind(journal)
+    let final = false
+    vi.spyOn(journal, 'start').mockImplementation((record) => { start(record); final = true })
+    await refused(taskWrite(), code, {
+      journal, now, monotonicNow: now,
+      loadCredential: async () => ({ accessToken: 'token-a', expiresAtMs: clock + life }),
+      writesEnabled: () => { if (final) { final = false; clock += cost } return true }
+    })
+    expect(records()).toMatchObject([{ state: 'aborted' }])
   })
   it('both spellings of the nested record in one row', async () => {
     const row = account().automations[0]!

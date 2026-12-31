@@ -231,14 +231,15 @@ export function grokManageRows(category: GrokManageCategory, raw: unknown): Reco
 }
 
 const PAGE_BOX = /^(?:pagination|paging|page_?info)$/i
-const PAGE_FLAG = /^(?:has_?(?:more|(?:next|prev|previous)(?:_?page)?)|(?:is_?)?truncated)$/i
+const PAGE_FLAG = /^(?:has_?(?:more|next|prev)\w*|(?:is_?)?truncated)$/i
 /** Any cursor or token, current or next: we never send one, so a value means the rows are one page of several. */
 const PAGE_CURSOR = /^(?:\w*(?:cursor|page_?token|continuation_?token)|next(?:_?(?:token|page|offset))?)$/i
 const ROW_TOTAL = /^(?:total(?:_?(?:count|size|items|results|rows|records))?|count)$/i
 const PAGE_TOTAL = /^(?:total_?pages|page_?count)$/i
+const ROW_OFFSET = /^offset$/i
 
 export function isGrokPageKey(key: string): boolean {
-  return [PAGE_BOX, PAGE_FLAG, PAGE_CURSOR, ROW_TOTAL, PAGE_TOTAL].some((pattern) => pattern.test(key))
+  return [PAGE_BOX, PAGE_FLAG, PAGE_CURSOR, ROW_TOTAL, PAGE_TOTAL, ROW_OFFSET].some((pattern) => pattern.test(key))
 }
 
 /** Proto JSON writes 64-bit counts as strings. */
@@ -249,19 +250,21 @@ function wholeNumber(value: unknown): number | undefined {
 
 /**
  * True unless every paging signal in the response agrees that these `rowCount`
- * rows are the whole list. A signal we cannot interpret counts as incomplete.
+ * rows are the whole list. A value we cannot interpret counts as incomplete, and
+ * so does any field we do not know inside a paging object (`inPageBox`).
  */
-export function grokListIsIncomplete(raw: unknown, rowCount: number): boolean {
+export function grokListIsIncomplete(raw: unknown, rowCount: number, inPageBox = false): boolean {
   const source = asObj(raw)
   if (!source) return false
   return Object.entries(source).some(([key, value]) => {
+    if (!isGrokPageKey(key)) return inPageBox
     if (value == null) return false
-    if (PAGE_BOX.test(key)) return !asObj(value) || grokListIsIncomplete(value, rowCount)
+    if (PAGE_BOX.test(key)) return !asObj(value) || grokListIsIncomplete(value, rowCount, true)
     if (PAGE_FLAG.test(key)) return value !== false
     if (PAGE_CURSOR.test(key)) return value !== ''
     if (ROW_TOTAL.test(key)) return wholeNumber(value) !== rowCount
-    if (PAGE_TOTAL.test(key)) return !((wholeNumber(value) ?? 2) <= 1)
-    return false
+    if (PAGE_TOTAL.test(key)) return wholeNumber(value) !== 1 && !(rowCount === 0 && wholeNumber(value) === 0)
+    return wholeNumber(value) !== 0
   })
 }
 
@@ -359,7 +362,9 @@ export function resolveGrokManageTarget(
 ): GrokManageTarget {
   const rows = grokManageRows(category, raw)
   if (!rows) return { ok: false, code: 'list_format_unknown' }
-  if (grokListIsIncomplete(raw, rows.length)) return { ok: false, code: 'list_incomplete' }
+  // For a write, a field we do not know beside the list may be a paging signal too.
+  const known = Object.keys(asObj(raw)!).every((key) => key === LIST_KEY[category] || isGrokPageKey(key))
+  if (!known || grokListIsIncomplete(raw, rows.length)) return { ok: false, code: 'list_incomplete' }
   const matches = rows.map((row) => parseGrokManageRow(category, row, agentId)).filter((row) => row.mentioned.includes(targetId))
   if (matches.length === 0) return { ok: false, code: 'target_not_found' }
   if (matches.length > 1) return { ok: false, code: 'target_ambiguous' }

@@ -217,8 +217,8 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
     if (current.state !== grokManageSeen(request)) return notSent('value_changed')
 
     // 2. Everything slow happens before the permit: credentials, route, request.
-    const alive = (credential: C | undefined): credential is C =>
-      credential?.expiresAtMs != null && credential.expiresAtMs - this.now() > MIN_TOKEN_LIFE_MS
+    const alive = (credential: C | undefined, now = this.now()): credential is C =>
+      credential?.expiresAtMs != null && credential.expiresAtMs - now > MIN_TOKEN_LIFE_MS
     let credential = await step(deps.loadCredential(accountId), 'login_required')
     if (credential && !alive(credential)) {
       credential = await step(deps.refreshCredential(accountId, credential, revision), 'login_required')
@@ -237,15 +237,17 @@ export class GrokManageService<C extends GrokManageCredential = GrokManageCreden
     if (options.acquirePermit && !await step(options.acquirePermit(signal), 'permit_denied')) return notSent('permit_denied')
 
     const finalCheck = (): GrokManageNotSentCode | null => {
-      const wall = this.now() - base.wall
-      const mono = this.mono() - base.mono
-      if (deps.powerEpoch() !== base.power || Math.abs(wall - mono) > CLOCK_TOLERANCE_MS) return 'system_suspended'
-      if (options.acquirePermit && Math.max(wall, mono) >= GROK_MANAGE_PERMIT_MS) return 'permit_expired'
+      // First, because it reads the switch file: every time limit below must count that time too.
       const refusal = blocked()
       if (refusal) return refusal
+      const now = { wall: this.now(), mono: this.mono() }
+      const wall = now.wall - base.wall
+      const mono = now.mono - base.mono
+      if (deps.powerEpoch() !== base.power || Math.abs(wall - mono) > CLOCK_TOLERANCE_MS) return 'system_suspended'
+      if (options.acquirePermit && Math.max(wall, mono) >= GROK_MANAGE_PERMIT_MS) return 'permit_expired'
       // Connecting may have used up the time. A new attempt refreshes the login; this check cannot.
-      const elapsed = Math.max(this.now() - startedAt.wall, this.mono() - startedAt.mono)
-      return elapsed >= totalMs || !alive(credential) ? 'timeout_before_send' : null
+      const elapsed = Math.max(now.wall - startedAt.wall, now.mono - startedAt.mono)
+      return elapsed >= totalMs || !alive(credential, now.wall) ? 'timeout_before_send' : null
     }
 
     // 4. Connect, then record + check + deliver in one synchronous step.
