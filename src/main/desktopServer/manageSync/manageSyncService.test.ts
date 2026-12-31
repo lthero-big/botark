@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LocalExecutionBinding } from '@shared/desktopServerBridge'
 import type { ManageShareRef } from '@shared/manageSync'
 import type { sendSecureHubJsonRequest } from '../hubTransport'
-import type { DecryptedDesktopSessionSecret } from '../serverProfileStore'
+import { DesktopServerProfileStore, type DecryptedDesktopSessionSecret } from '../serverProfileStore'
 import { ManageSyncService, UPLOAD_COOLDOWN_MS, WITHDRAWAL_LIFETIME_MS, type ManageListResult } from './manageSyncService'
 import { ManageSyncStore } from './manageSyncStore'
+
+vi.mock('electron', () => ({ app: { getLocale: () => 'en' } }))
 
 const HUB = 'hub-1'
 const ACCOUNT = 'acct-1'
@@ -171,6 +173,8 @@ let endpointUrl: string
 /** Encrypts for real, and can be locked like the one of the system. */
 let keychain: { key: Buffer; locked: boolean }
 let lists: Record<'tasks' | 'automations' | 'routines', ManageListResult<any>>
+/** The real files with servers and logins, for tests in which deleting them fails. */
+let logins: DesktopServerProfileStore | undefined
 let service: ManageSyncService
 let state: ManageSyncStore
 
@@ -184,7 +188,7 @@ function create(isMac = true): ManageSyncService {
   state = new ManageSyncStore(join(dir, 'manage-sync.json'))
   return new ManageSyncService({
     state,
-    profiles: {
+    profiles: logins ?? {
       getProfile: () => ({ endpointUrl, kind: 'remote_tls' }) as never,
       // Unreadable and gone look the same here, as in the real store.
       readSessionSecretForMain: async () => (keychain.locked ? null : session) as DecryptedDesktopSessionSecret | null
@@ -259,6 +263,7 @@ beforeEach(() => {
   identity = 'user-a'
   whileReading = undefined
   reads = 0
+  logins = undefined
   endpointUrl = 'https://hub.example.test'
   keychain = { key: randomBytes(32), locked: false }
   binding = { routeKey: BOT, localAccountId: REF.localAccountId, selectedAgentId: REF.agentId }
@@ -709,7 +714,72 @@ describe('logging out', () => {
     await reconnect()
     expect(hub.log).not.toContain('/manage/withdraw')
     expect([hub.scopes.size, hub.tokens.size]).toEqual([0, 1])
-    expect(state.read()).toMatchObject({ logouts: [], revokes: [] })
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [], tickets: [{ deviceId: 'mac-1' }] })
+  })
+
+  it.each([
+    ['logging out', ACCOUNT],
+    ['removing the server', undefined]
+  ])('%s: a second try offline, after the login could not be deleted, still withdraws everything', async (_name, only) => {
+    logins = new DesktopServerProfileStore({
+      userDataDir: dir,
+      now: () => now,
+      safeStorage: {
+        isEncryptionAvailable: () => true,
+        isAsyncEncryptionAvailable: async () => true,
+        getSelectedStorageBackend: () => 'gnome_libsecret',
+        encryptStringAsync: async (text: string) => Buffer.from(`enc:${text}`),
+        decryptStringAsync: async (data: Buffer) => ({ result: data.toString().slice(4), shouldReEncrypt: false })
+      }
+    })
+    const ref = { hubId: HUB, accountId: ACCOUNT }
+    await logins.upsertProfile({ hubId: HUB, displayName: 'Hub', endpointUrl })
+    await logins.saveSessionCredential({
+      ...ref, deviceId: 'mac-1', sessionId: 'session-1', accessToken: 'token-1', deviceKeyFingerprint: 'fp',
+      accessExpiresAtMs: now + 60_000, scopes: []
+    })
+    await restart()
+    await share()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([2, 2])
+
+    // The same steps as in `deleteHubLogin`.
+    const attempt = async (): Promise<void> => {
+      await service.hubLoggingOut(HUB, only)
+      session = null // the node goes offline first
+      try {
+        await (only ? logins!.clearSession(ref) : logins!.removeProfile(HUB))
+      } finally {
+        service.hubLogoutDone(HUB, only)
+        await settle()
+      }
+    }
+    hub.online = false
+    hub.log = []
+    vi.spyOn(logins as unknown as { writeCredentialStore: () => Promise<void> }, 'writeCredentialStore')
+      .mockRejectedValueOnce(new Error('EACCES'))
+    await expect(attempt()).rejects.toThrow('EACCES')
+    // Still logged in, so nothing may end this login, but its ticket is not lost.
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(await logins.readSessionSecretForMain(ref)).toMatchObject({ deviceId: 'mac-1' })
+    expect(state.read()).toMatchObject({ shares: [], logouts: [], tickets: [{ deviceId: 'mac-1' }], revokes: [{}, {}] })
+
+    await attempt()
+    expect(await logins.readSessionSecretForMain(ref)).toBeNull()
+    expect(Boolean(logins.getProfile(HUB))).toBe(Boolean(only))
+    expect(state.read()).toMatchObject({ tickets: [], logouts: [{ deviceId: 'mac-1' }], revokes: [{}, {}] })
+
+    // Online after a restart, and nobody logs in again.
+    await restart()
+    expect(hub.log).toEqual([])
+    const answers = vi.spyOn(hub as unknown as { answer: (status: number, body: Body) => unknown }, 'answer')
+    hub.online = true
+    service.kick()
+    await settle()
+    expect(hub.log).toEqual(['/manage/withdraw'])
+    expect(answers.mock.calls).toEqual([[200, { ok: true, withdrawn: true }]])
+    expect([hub.scopes.size, hub.copies.size, hub.tokens.size]).toEqual([0, 0, 0])
+    expect(state.read()).toMatchObject({ shares: [], tickets: [], logouts: [], revokes: [] })
   })
 
   it('uses the ticket when the login ended by itself while a withdrawal was waiting', async () => {

@@ -789,9 +789,14 @@ export class ManageSyncService {
       const same = (entry: { hubId: string; accountId: string; deviceId: string }): boolean =>
         sameAccount(entry, logout) && entry.deviceId === logout.deviceId
       if (await this.isLoggedIn(logout)) {
-        // The logout was not carried out after all, for example because the app was closed. The
-        // login itself submits what is waiting.
-        this.deps.state.update(({ logouts }) => ({ logouts: logouts.filter((l) => !same(l)) }))
+        // The logout was not carried out after all, for example because the app was closed or the
+        // login could not be deleted. The login itself submits what is waiting. Its ticket goes
+        // back in the same write: the next logout may be offline again and has no other.
+        const { savedAtMs: _, ...ticket } = logout
+        this.deps.state.update(({ logouts, tickets }) => ({
+          logouts: logouts.filter((l) => !same(l)),
+          tickets: tickets.some(same) ? tickets : [...tickets, ticket]
+        }))
         continue
       }
       const result = await this.withdraw(logout, signal)
