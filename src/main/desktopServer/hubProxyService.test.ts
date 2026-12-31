@@ -339,6 +339,15 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
       expect(res.ok).toBe(false)
     }
 
+    // Allowing and uploading belong to the main process.
+    for (const [method, path] of [
+      ['POST', 'grants'], ['GET', 'grants/'], ['POST', 'uploads'], ['POST', 'uploads/0a/commit'],
+      ['POST', 'digests'], ['POST', 'refresh/claim'], ['POST', 'refresh/failed'], ['POST', 'ops'], ['POST', 'copies']
+    ] as const) {
+      const refused = await proxy.executeProxyRequest({ hubId: 'hub-rust-18852', method, path: `/api/hub/v1/manage/${path}` })
+      expect(refused, path).toMatchObject({ ok: false, errorCode: 'main_only' })
+    }
+
     const badMethod = await proxy.executeProxyRequest({
       hubId: 'hub-rust-18852',
       method: 'PUT' as never,

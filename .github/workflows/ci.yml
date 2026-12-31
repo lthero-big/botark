@@ -596,6 +596,21 @@ jobs:
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/rust-hub-compat/manage-sandbox-check.sh "$PWD/rust/botark-hub/target/debug/botark-hub"
       - name: Install OAuth wire test dependencies
         run: npm ci --ignore-scripts --no-audit
+      - name: Shared Grok copies from the Mac service to a real browser (synthetic data)
+        env:
+          BOTARK_RUST_HUB_BIN: ${{ github.workspace }}/rust/botark-hub/target/debug/botark-hub
+          BOTARK_E2E_SCREENSHOT_DIR: ${{ runner.temp }}/manage-view
+        run: |
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          npm run build:web
+          npx vitest run --config tests/rust-hub-compat/vitest.config.mts manage-view-wire
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: manage-view-screenshots
+          path: ${{ runner.temp }}/manage-view
+          retention-days: 14
+          if-no-files-found: ignore
       - uses: actions/setup-java@v6
         with:
           distribution: temurin

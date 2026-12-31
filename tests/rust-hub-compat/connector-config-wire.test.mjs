@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest'
 import '../../src/renderer/src/components/chat/_stage4aTestDom'
+import { loginAs } from './lib/login.mjs'
 
 const hubId = 'hub-config-ci'
 const dir = mkdtempSync(join(tmpdir(), 'config-wire-'))
@@ -73,7 +74,7 @@ beforeAll(async () => {
   api = await import('../../src/renderer/src/services/hubClient.ts')
   ;({ saveConnectorConfig } = await import('../../src/renderer/src/services/connectorConfigSave.ts'))
   const device = async (platform) => {
-    const session = await api.loginWithHubUser(endpointUrl, 0, { username: 'config_ci', password, platform, deviceName: platform })
+    const session = await loginAs(endpointUrl, { username: 'config_ci', password, platform, deviceName: platform })
     return { endpointUrl, accessToken: session.accessToken, clockOffsetMs: 0, hubId, accountId: session.device.accountId }
   }
   here = await device('mac')

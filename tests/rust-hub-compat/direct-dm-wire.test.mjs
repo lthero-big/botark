@@ -17,6 +17,7 @@ import { GrokMainSessionCoordinator } from '../../src/main/grok/grokMainSessionC
 import { grokRelay } from '../../src/main/desktopServer/grokRelay'
 import { museRelay } from '../../src/main/desktopServer/museRelay'
 import { geminiRelay } from '../../src/main/desktopServer/geminiRelay'
+import { loginAs } from './lib/login.mjs'
 
 // Only the upstream providers and OS shell are synthetic. Never open a browser profile.
 vi.mock('electron', () => ({ app: { getLocale: () => 'en' } }))
@@ -268,7 +269,7 @@ it('RHEA-774 Rust Hub ↔ Electron worker ↔ web HTTP/WS', async () => {
       201,
     )
     async function login(platform, username = 'admin_ci') {
-      const session = await web.loginWithHubUser(endpointUrl, 0, {
+      const session = await loginAs(endpointUrl, {
         username,
         password,
         platform,
