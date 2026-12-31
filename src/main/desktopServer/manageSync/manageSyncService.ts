@@ -716,53 +716,63 @@ export class ManageSyncService {
     let retryIn: number | undefined
     const retry = (ms: number): void => { retryIn = Math.min(retryIn ?? ms, ms) }
 
-    for (const share of this.shares()) {
-      for (const type of MANAGE_DATA_TYPES) {
-        const hub = allowed.get(this.slotKey(share, type))
-        if (!hub) continue
-        const slot = this.slot(share, type)
-        if (slot.upload && !(await this.finish(connection, share, hub, slot, retry))) continue
-        const by = requested.get(hub.epoch)
-        if (!by && !slot.dirty && !everything) continue
-        const wait = slot.sentAt + UPLOAD_COOLDOWN_MS - this.now()
-        if (!by && wait > 0) {
-          slot.dirty = true
-          retry(wait)
-          continue
+    // Read, but neither sent nor kept as an upload yet.
+    const unsettled = new Set<Slot>()
+    try {
+      for (const share of this.shares()) {
+        for (const type of MANAGE_DATA_TYPES) {
+          const hub = allowed.get(this.slotKey(share, type))
+          if (!hub) continue
+          const slot = this.slot(share, type)
+          if (slot.upload && !(await this.finish(connection, share, hub, slot, retry))) continue
+          const by = requested.get(hub.epoch)
+          if (!by && !slot.dirty && !everything) continue
+          const wait = slot.sentAt + UPLOAD_COOLDOWN_MS - this.now()
+          if (!by && wait > 0) {
+            slot.dirty = true
+            retry(wait)
+            continue
+          }
+          // Cleared before reading: a change made meanwhile sets it again.
+          slot.dirty = false
+          unsettled.add(slot)
+          const read = await this.read(type, share, connection.signal, (entry) => slot.hidden.has(sha256(entry)))
+          // Who is logged in may have changed while reading.
+          const identity = await this.deps.identity(share.localAccountId)
+          if (identity !== undefined && identity !== share.identity) {
+            this.kick()
+            return
+          }
+          const state = identity === undefined ? 'login_required' : read.state
+          this.noteRead(share, state)
+          if (state !== 'ok' || !read.content) {
+            await this.call(connection, 'POST', '/manage/refresh/failed', { scope: hub.scope, epoch: hub.epoch, failure: state })
+            unsettled.delete(slot)
+            continue
+          }
+          fresh.push({ share, type, hub, content: read.content })
         }
-        const read = await this.read(type, share, connection.signal, (entry) => slot.hidden.has(sha256(entry)))
-        // Who is logged in may have changed while reading.
-        const identity = await this.deps.identity(share.localAccountId)
-        if (identity !== undefined && identity !== share.identity) {
-          this.kick()
-          return
-        }
-        const state = identity === undefined ? 'login_required' : read.state
-        this.noteRead(share, state)
-        slot.dirty = false
-        if (state !== 'ok' || !read.content) {
-          await this.call(connection, 'POST', '/manage/refresh/failed', { scope: hub.scope, epoch: hub.epoch, failure: state })
-          continue
-        }
-        fresh.push({ share, type, hub, content: read.content })
       }
-    }
 
-    if (fresh.length) {
-      // One request for all of them. What the Hub has already is not sent again.
-      const { results } = await this.call(connection, 'POST', '/manage/digests', {
-        items: fresh.map(({ hub, content }) => ({
-          scope: hub.scope, epoch: hub.epoch, sha256: sha256(JSON.stringify(content))
-        }))
-      })
-      for (const [index, { share, type, hub, content }] of fresh.entries()) {
-        const result = Array.isArray(results) ? results[index] : undefined
-        if (result === 'current') this.noteRead(share, 'ok', this.now())
-        if (result !== 'needed') continue
-        const slot = this.slot(share, type)
-        slot.upload = this.prepare(hub.epoch, content, requested.get(hub.epoch))
-        await this.finish(connection, share, hub, slot, retry)
+      if (fresh.length) {
+        // One request for all of them. What the Hub has already is not sent again.
+        const { results } = await this.call(connection, 'POST', '/manage/digests', {
+          items: fresh.map(({ hub, content }) => ({
+            scope: hub.scope, epoch: hub.epoch, sha256: sha256(JSON.stringify(content))
+          }))
+        })
+        for (const [index, { share, type, hub, content }] of fresh.entries()) {
+          const result = Array.isArray(results) ? results[index] : undefined
+          if (result === 'current') this.noteRead(share, 'ok', this.now())
+          const slot = this.slot(share, type)
+          if (result === 'needed') slot.upload = this.prepare(hub.epoch, content, requested.get(hub.epoch))
+          unsettled.delete(slot)
+          if (!slot.upload) continue
+          await this.finish(connection, share, hub, slot, retry)
+        }
       }
+    } finally {
+      for (const slot of unsettled) slot.dirty = true
     }
     if (everything) this.nextCheckAt = this.now() + CHECK_INTERVAL_MS
     this.wakeIn(Math.min(retryIn ?? Infinity, this.nextCheckAt - this.now()))

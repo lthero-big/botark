@@ -224,7 +224,7 @@ function StopSharing({ viewer }: { viewer: ManageCopyViewer }) {
           </div>
         </>
       ) : (
-        <Button variant="danger" className="min-h-11" onClick={() => setAsking(true)}>
+        <Button variant="danger" className="-ml-4 min-h-11" onClick={() => setAsking(true)}>
           {desktopCopy('停用并清除副本', 'Stop and delete copies')}
         </Button>
       )}

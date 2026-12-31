@@ -143,6 +143,7 @@ let now: number
 let session: Partial<DecryptedDesktopSessionSecret> | null
 let identity: string | undefined
 let binding: LocalExecutionBinding | undefined
+let whileReading: (() => void) | undefined
 let lists: Record<'tasks' | 'automations' | 'routines', ManageListResult<any>>
 let service: ManageSyncService
 let state: ManageSyncStore
@@ -166,7 +167,11 @@ function create(isMac = true): ManageSyncService {
     timestampMs: () => now,
     binding: () => binding,
     identity: async () => identity,
-    readList: async (kind) => lists[kind],
+    readList: async (kind) => {
+      const list = lists[kind]
+      whileReading?.()
+      return list
+    },
     seal: async (text) => Buffer.from(text).toString('base64'),
     open: async (sealed) => Buffer.from(sealed, 'base64').toString(),
     send: hub.send,
@@ -196,6 +201,7 @@ beforeEach(() => {
   now = 1_800_000_000_000
   session = login(1)
   identity = 'user-a'
+  whileReading = undefined
   binding = { routeKey: BOT, localAccountId: REF.localAccountId, selectedAgentId: REF.agentId }
   lists = { tasks: task('Water the plants'), automations: { state: 'empty' }, routines: { state: 'empty' } }
   service = create()
@@ -279,6 +285,36 @@ describe('uploading', () => {
     await vi.advanceTimersByTimeAsync(UPLOAD_COOLDOWN_MS)
     await settle()
     expect(hub.content('tasks')).toMatchObject({ items: [{ title: 'third' }] })
+  })
+
+  it('does not lose a change made while the list is being read, or when the connection drops after it', async () => {
+    await share()
+    const change = (title: string): void => {
+      lists.tasks = task(title)
+      service.noteChanged(REF.localAccountId, REF.agentId, 'task')
+    }
+    now += UPLOAD_COOLDOWN_MS
+    whileReading = () => {
+      whileReading = undefined
+      change('During the read')
+    }
+    change('Before the read')
+    await settle()
+    now += UPLOAD_COOLDOWN_MS
+    await heartbeat(true)
+    expect(hub.content('tasks')!['items'][0].title).toBe('During the read')
+
+    now += UPLOAD_COOLDOWN_MS
+    hub.before = (path) => {
+      if (path !== '/manage/digests') return
+      hub.before = undefined
+      throw new Error('connection lost')
+    }
+    change('Before the drop')
+    await settle()
+    expect(hub.content('tasks')!['items'][0].title).toBe('During the read')
+    await heartbeat(true)
+    expect(hub.content('tasks')!['items'][0].title).toBe('Before the drop')
   })
 
   it('answers a request of a page at once', async () => {
