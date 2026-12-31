@@ -577,6 +577,7 @@ export const GROK_CHANNELS = {
   authStatus: 'bothub:grok:auth-status',
   getSession: 'bothub:grok:get-session',
   rpc: 'bothub:grok:rpc',
+  manage: 'bothub:grok:manage',
   event: 'bothub:grok:event'
 } as const
 

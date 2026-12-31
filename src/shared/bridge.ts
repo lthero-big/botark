@@ -1,5 +1,6 @@
 import type { CredentialVaultBridge } from './credentialVault'
 import type { DispatchMcpBridge } from './dispatchMcp'
+import type { GrokManageRequest, GrokManageResponse } from './grokManage'
 import type { NotificationsBridge } from './notifications'
 import type { OutboxBridge } from './outbox'
 import type { PromptTemplatesBridge } from './promptTemplates'
@@ -246,6 +247,8 @@ export interface GrokBridge {
   getSession(accountId: string): Promise<GrokAuthSessionPayload>
   /** ConnectRPC unary via main process (List/Send/Transcript/approvals) — avoids CORS. */
   rpc(request: GrokRpcRequest): Promise<GrokRpcResponse>
+  /** Complete a task or enable/disable an automation: sent at most once, answers with fixed codes only. */
+  manage(request: GrokManageRequest): Promise<GrokManageResponse>
   onEvent(listener: (event: GrokMainEvent) => void): () => void
 }
 

@@ -32,7 +32,7 @@ export interface ProxyTlsOptions {
 
 interface TransportTlsOptions {
   proxyTls?: ProxyTlsOptions
-  requestTls?: ProxyTlsOptions
+  requestTls?: ProxyTlsOptions & { servername?: string; allowH2?: boolean }
 }
 
 interface ProxyDispatcher {
@@ -95,6 +95,18 @@ function buildDispatcher(url: string, kind: ProxyKind, tlsOptions?: TransportTls
     })
   }
   return { dispatcher, sockets }
+}
+
+/**
+ * A dispatcher that shares nothing with the cache above: its connections are
+ * never reused by, or taken from, another request. The caller must destroy it.
+ */
+export function createIsolatedProxyDispatcher(raw: string, requestTls: ProxyTlsOptions & { servername?: string }): Dispatcher {
+  const { url, kind } = requireProxy(raw)
+  return buildDispatcher(url, kind, {
+    proxyTls: kind === 'https' ? resolveTlsPolicy({ rejectUnauthorized: true }).options : undefined,
+    requestTls: { ...requestTls, allowH2: false }
+  }).dispatcher
 }
 
 function dispatcherFor(raw: string, tlsOptions?: TransportTlsOptions): Dispatcher {

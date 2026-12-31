@@ -2,9 +2,9 @@
  * Per-account BotHub client egress proxy (not a Muse RPC).
  * Persist via Electron safeStorage; apply to session partition + Noise WSS agent.
  */
-import { statSync } from "node:fs"
+import { readdirSync, readFileSync, statSync } from "node:fs"
 import { isIP } from 'node:net'
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { domainToASCII } from 'node:url'
 import { app, safeStorage, session as electronSession, type Session } from "electron"
 import { HttpsProxyAgent } from "https-proxy-agent"
@@ -225,6 +225,10 @@ export async function loadProxyConfig(accountId: string): Promise<MuseProxyConfi
     decryptedConfigCache.delete(accountId)
     return { mode: "direct" }
   }
+  return decryptProxyConfig(accountId, entry.enc)
+}
+
+async function decryptProxyConfig(accountId: string, enc: string): Promise<MuseProxyConfig> {
   let available = false
   try {
     available = await safeStorage.isAsyncEncryptionAvailable()
@@ -233,12 +237,12 @@ export async function loadProxyConfig(accountId: string): Promise<MuseProxyConfi
   }
   if (!available) throw new ProxyConfigUnreadableError()
   const cached = decryptedConfigCache.get(accountId)
-  if (cached && cached.enc === entry.enc) return { ...cached.config }
+  if (cached && cached.enc === enc) return { ...cached.config }
   try {
-    const decrypted = await safeStorage.decryptStringAsync(Buffer.from(entry.enc, "base64"))
+    const decrypted = await safeStorage.decryptStringAsync(Buffer.from(enc, "base64"))
     const config = normalize(JSON.parse(decrypted.result) as MuseProxyConfig)
     decryptedConfigCache.delete(accountId)
-    decryptedConfigCache.set(accountId, { enc: entry.enc, config })
+    decryptedConfigCache.set(accountId, { enc, config })
     if (decryptedConfigCache.size > DECRYPTED_CONFIG_CACHE_LIMIT) {
       decryptedConfigCache.delete(decryptedConfigCache.keys().next().value!)
     }
@@ -321,6 +325,35 @@ export function buildAccountProxyUrl(cfg: MuseProxyConfig): string | null {
 export async function loadAccountProxyUrl(accountId: string): Promise<string | undefined> {
   const cfg = await loadProxyConfig(accountId)
   return buildAccountProxyUrl(cfg) ?? undefined
+}
+
+/**
+ * Like `loadAccountProxyUrl`, but `undefined` means "certainly not configured".
+ * A store that is unreadable, malformed or was moved aside as corrupt by an
+ * earlier read (`readJsonFile`) throws, because this account's proxy may have
+ * been in it. Reads the file itself and never moves it.
+ */
+export async function loadAccountProxyUrlStrict(accountId: string): Promise<string | undefined> {
+  const path = storePath()
+  let store: unknown = {}
+  try {
+    store = JSON.parse(readFileSync(path, 'utf8'))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw new ProxyConfigUnreadableError()
+  }
+  if (!store || typeof store !== 'object' || Array.isArray(store)) throw new ProxyConfigUnreadableError()
+  if (!Object.hasOwn(store, accountId)) {
+    // Checked after the read, so a store moved aside in between is still noticed.
+    const moved = `${basename(path)}.corrupt-`
+    if (readdirSync(dirname(path)).some((name) => name.startsWith(moved))) throw new ProxyConfigUnreadableError()
+    return undefined
+  }
+  const enc = (store as Record<string, Partial<StoredEntry> | null>)[accountId]?.enc
+  if (typeof enc !== 'string' || !enc) throw new ProxyConfigUnreadableError()
+  // An entry exists only for a real proxy; saving "direct" removes it.
+  const url = buildAccountProxyUrl(await decryptProxyConfig(accountId, enc))
+  if (!url) throw new ProxyConfigUnreadableError()
+  return url
 }
 
 async function resolvePartitionProxyRules(cfg: MuseProxyConfig): Promise<string | null> {
