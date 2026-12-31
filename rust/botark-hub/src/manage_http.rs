@@ -268,8 +268,8 @@ async fn claim_op(
             .is_err();
         changed = Box::pin(state.hub.manage_signal.notified());
         changed.as_mut().enable();
-        // Login and grants may be gone since the wait began.
-        let ctx = reader(&state, &headers)?;
+        // Login and grants may be gone since the wait began. The nonce was used up at the start.
+        let (_, ctx) = auth_device(&state.hub, &headers, "sync:write")?;
         claimed = state.hub.manage_claim_op(&ctx, &request.node_id)?;
     }
     ok(json!({ "ok": true, "op": claimed }))

@@ -273,6 +273,21 @@ async fn permit_the_hub_could_have_written_itself() {
     std::fs::set_permissions(&permit, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(lab.closed().await, "");
 
+    // Neither the file nor its directory may be a link, even to exactly the right content.
+    for name in ["permit/permit.json", "permit"] {
+        let (path, moved) = (lab.dir(name), lab.dir("run").join("moved"));
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert_eq!(lab.closed().await, AWAITING, "{name}");
+        if name == "permit" {
+            lab.restart().await;
+            assert_eq!(lab.closed().await, AWAITING, "{name} after a restart");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&moved, &path).unwrap();
+        assert_eq!(lab.closed().await, "", "{name}");
+    }
+
     lab.stop().await;
     let mut cfg = lab.config();
     cfg.test.allow_self_owned_permit = false;

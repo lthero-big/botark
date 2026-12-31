@@ -22,12 +22,14 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use zeroize::Zeroizing;
 
 const SCHEMA: u32 = 1;
+const MAX_PERMIT_BYTES: u64 = 4096;
 /// Newest revoked device ids kept in the table. `security-state.json` keeps all of them.
 const MAX_TOMBSTONES: usize = 4096;
 pub(super) const RESTORE_MARKER: &str = "restore-pending";
@@ -392,11 +394,9 @@ fn check_layout(cfg: &ManageConfig) -> Option<Paths> {
         manage: real(&cfg.manage_dir)?,
         anchor: real(&cfg.anchor_dir)?,
         runtime: real(&cfg.runtime_dir)?,
-        // Created by the operator, so it may not exist yet.
-        permit: real(&cfg.permit_dir).or_else(|| {
-            let parent = real(cfg.permit_dir.parent()?)?;
-            Some(parent.join(cfg.permit_dir.file_name()?))
-        })?,
+        // Created by the operator, so it may not exist yet. A link in its place stays visible as
+        // one and is refused later.
+        permit: real(cfg.permit_dir.parent()?)?.join(cfg.permit_dir.file_name()?),
     };
     let all = [
         &data,
@@ -412,7 +412,9 @@ fn check_layout(cfg: &ManageConfig) -> Option<Paths> {
             }
         }
     }
-    if !sys::is_tmpfs(&paths.runtime) || !sys::is_tmpfs(paths.permit.parent()?) {
+    if !sys::is_tmpfs(&sys::open(&paths.runtime)?)
+        || !sys::is_tmpfs(&sys::open(paths.permit.parent()?)?)
+    {
         return None;
     }
     Some(paths)
@@ -546,16 +548,15 @@ impl ManageCore {
 
     /// The permit for this boot, if root wrote one and the Hub really cannot change it.
     pub(super) fn permit(&self) -> Option<Permit> {
-        let file = self.paths.permit_file();
-        if !sys::is_tmpfs(&self.paths.permit) {
-            return None;
-        }
+        let dir = &self.paths.permit;
+        let path = self.paths.permit_file();
+        let opened = [(sys::open(dir)?, dir), (sys::open(&path)?, &path)];
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            for path in [&self.paths.permit, &file] {
-                let meta = std::fs::symlink_metadata(path).ok()?;
-                if meta.file_type().is_symlink() || meta.mode() & 0o022 != 0 {
+            for (file, path) in &opened {
+                let meta = file.metadata().ok()?;
+                if !sys::is_tmpfs(file) || meta.mode() & 0o022 != 0 {
                     return None;
                 }
                 if !self.cfg.test.allow_self_owned_permit
@@ -564,17 +565,23 @@ impl ManageCore {
                     return None;
                 }
             }
-            if !self.cfg.test.allow_self_owned_permit && sys::writable(self.paths.permit.parent()?)
-            {
+            if !self.cfg.test.allow_self_owned_permit && sys::writable(dir.parent()?) {
                 return None;
             }
         }
-        self.stored_permit()
+        // The very file that was just checked.
+        let [_, (file, _)] = opened;
+        self.parse_permit(file)
     }
 
     /// A permit for this boot, whoever wrote it.
     pub(super) fn stored_permit(&self) -> Option<Permit> {
-        let raw = std::fs::read(self.paths.permit_file()).ok()?;
+        self.parse_permit(sys::open(&self.paths.permit_file())?)
+    }
+
+    fn parse_permit(&self, file: File) -> Option<Permit> {
+        let mut raw = Vec::new();
+        file.take(MAX_PERMIT_BYTES).read_to_end(&mut raw).ok()?;
         let permit: Permit = serde_json::from_slice(&raw).ok()?;
         (permit.boot_id == self.boot_id && permit.hub_id == self.vault.hub_id).then_some(permit)
     }

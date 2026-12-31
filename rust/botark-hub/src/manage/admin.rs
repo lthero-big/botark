@@ -256,13 +256,18 @@ fn running_as_root() -> bool {
 /// Readable by the Hub user, writable by nobody but the operator.
 fn write_permit(core: &ManageCore, permit: &Permit) -> Option<()> {
     let dir = &core.paths.permit;
-    if !dir.exists() {
+    if fs::symlink_metadata(dir).is_err() {
         fs::create_dir(dir).ok()?;
     }
     let bytes = serde_json::to_vec(permit).ok()?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // Somebody else's directory, or a link to one, is not made trustworthy by using it.
+        let found = fs::symlink_metadata(dir).ok()?;
+        if !found.is_dir() || found.uid() != fs::metadata("/proc/self").ok()?.uid() {
+            return None;
+        }
         let mode = |m| fs::Permissions::from_mode(m);
         fs::set_permissions(dir, mode(0o755)).ok()?;
         core.io
@@ -278,6 +283,7 @@ fn write_permit(core: &ManageCore, permit: &Permit) -> Option<()> {
 /// Unlocks a damaged operation whose target nobody can name. Everything is locked until then.
 pub fn release_damaged(cfg: ManageConfig, key: &str, hub_id: &str) -> Result<usize, String> {
     let core = open(cfg, key, hub_id, true)?;
+    let _guard = core.state_lock().map_err(text)?;
     let paths = &core.paths;
     if core.stored_permit().is_some() || paths.watermark().exists() {
         return Err("Run a recovery reset first, then this, then confirm the boot.".into());
@@ -301,6 +307,7 @@ pub fn release_damaged(cfg: ManageConfig, key: &str, hub_id: &str) -> Result<usi
 /// Removes all management state, for going back to a Hub version that does not know it.
 pub fn purge(cfg: ManageConfig, key: &str, hub_id: &str) -> Result<(), String> {
     let core = open(cfg, key, hub_id, true)?;
+    let _guard = core.state_lock().map_err(text)?;
     let paths = &core.paths;
     let failed = |_| "Cannot remove the management state".to_string();
     if paths.permit.is_dir() {

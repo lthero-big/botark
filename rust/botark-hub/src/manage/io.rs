@@ -223,20 +223,27 @@ pub(super) mod sys {
     use std::fs::File;
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
 
     fn c_path(path: &Path) -> Option<CString> {
         CString::new(path.as_os_str().as_bytes()).ok()
     }
 
-    pub fn is_tmpfs(path: &Path) -> bool {
-        let Some(path) = c_path(path) else {
-            return false;
-        };
-        // SAFETY: statfs is plain old data, `path` is NUL terminated and outlives the call.
+    /// For reading, a file or a directory, but not through a symlink and never waiting for a pipe.
+    /// What is then asked about the descriptor cannot be exchanged in between.
+    pub fn open(path: &Path) -> Option<File> {
+        let mut options = File::options();
+        options.read(true);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.open(path).ok()
+    }
+
+    pub fn is_tmpfs(file: &File) -> bool {
+        // SAFETY: statfs is plain old data, the descriptor is open for the duration of the call.
         unsafe {
             let mut out: libc::statfs = std::mem::zeroed();
-            libc::statfs(path.as_ptr(), &mut out) == 0
+            libc::fstatfs(file.as_raw_fd(), &mut out) == 0
                 && out.f_type as i64 == libc::TMPFS_MAGIC as i64
         }
     }
@@ -264,7 +271,10 @@ pub(super) mod sys {
 pub(super) mod sys {
     use std::fs::File;
     use std::path::Path;
-    pub fn is_tmpfs(_: &Path) -> bool {
+    pub fn open(_: &Path) -> Option<File> {
+        None
+    }
+    pub fn is_tmpfs(_: &File) -> bool {
         false
     }
     pub fn writable(_: &Path) -> bool {
