@@ -1,4 +1,5 @@
 import { statusAfterSendFailure } from '../sendFailure'
+import { extractGrokAgentId } from '@shared/grokAgentId'
 import { createId } from '@shared/id'
 import { decodeTranscriptBody, parseGrokTranscriptEntry } from '../../main/grok/grokTranscriptDecoder'
 import { grokRpc, type GrokRequest } from './grokRequests'
@@ -48,7 +49,7 @@ function extractGrokSessionId(payload: unknown): string | undefined {
 
 function mapAgent(raw: Record<string, unknown>): GrokAgentSummary {
   return {
-    id: String(raw['agentId'] ?? raw['agent_id'] ?? raw['legacyAgentId'] ?? raw['id'] ?? ''),
+    id: extractGrokAgentId(raw),
     name: String(raw['name'] ?? raw['title'] ?? 'Grok Bot'),
     description: typeof raw['description'] === 'string' ? raw['description'] : undefined,
     harness: typeof raw['harness'] === 'string' ? raw['harness'] : undefined,

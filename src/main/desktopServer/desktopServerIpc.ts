@@ -17,6 +17,7 @@ import {
   type DesktopServerSetActiveInput,
   type DesktopServerTestConnectionInput
 } from '@shared/desktopServerBridge'
+import { extractGrokAgentIds } from '@shared/grokAgentId'
 import { assertMainWindowMainFrameSender } from '../ipcSecurityGuard'
 import {
   configureGrokMainSessionCoordinator,
@@ -645,9 +646,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
         const client = await clientForGrokAccount(localAccountId)
         const raw = (await client.listAgents({ includeTeamAgents: true })) as Record<string, unknown> | null
         const agents = Array.isArray(raw?.['agents']) ? (raw!['agents'] as Array<Record<string, unknown>>) : []
-        const ids = agents
-          .map((a) => String(a['id'] ?? a['agent_id'] ?? a['agentId'] ?? '').trim())
-          .filter(Boolean)
+        const ids = extractGrokAgentIds(agents)
         coordinator.recordAuthoritativeAgents(localAccountId, ids)
       } catch {
         return {

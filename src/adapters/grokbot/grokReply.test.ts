@@ -205,3 +205,18 @@ it('reuses the seeded watch watermark before sending and skips the extra ListGro
     afterUpdatedSeq: '42'
   })
 })
+
+it('RHEA-963: extracts canonical agentId over row uuid and falls through blank high-priority fields consistently with shared helper', async () => {
+  const { extractAgents } = await import('./GrokBotAdapter')
+  const { extractGrokAgentIds } = await import('@shared/grokAgentId')
+  const payload = {
+    agents: [
+      { id: 'row-uuid-1', agentId: 'canon-agent-1', legacyAgentId: 'canon-agent-1', name: 'Probe Bot' },
+      { id: 'row-uuid-2', agentId: '   ', legacyAgentId: 'canon-legacy-2', name: 'Legacy Bot' },
+      { id: 'single-field-3', name: 'Single Field Bot' }
+    ]
+  }
+  const adapterIds = extractAgents(payload).map((a) => a.id)
+  expect(adapterIds).toEqual(['canon-agent-1', 'canon-legacy-2', 'single-field-3'])
+  expect(adapterIds).toEqual(extractGrokAgentIds(payload.agents))
+})

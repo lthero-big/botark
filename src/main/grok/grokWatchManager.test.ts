@@ -6,6 +6,7 @@ import {
   stopGrokAccountWatch
 } from './grokWatchManager'
 import { GrokConnectError, type GrokConnectClient } from './connectClient'
+import { getGrokMainSessionCoordinator } from './grokMainSessionCoordinator'
 
 vi.mock('node:timers/promises', () => ({
   setTimeout: (ms: number, value?: unknown, opts?: { signal?: AbortSignal }) =>
@@ -880,6 +881,49 @@ describe('grokWatchManager', () => {
     expect(watch.watchesSession('a', '')).toBe(false)
     expect(watch.watchesSession('b', '')).toBe(true)
     expect(watchTranscripts.mock.calls[2]?.[0].cursors.map((c: { agent_id: string }) => c.agent_id)).toEqual(['b'])
+  })
+
+  it('RHEA-963: falls back to extractGrokAgentId(agent) when roster_changed omits top-level agentId and aligns authoritative roster on canonical agentId', async () => {
+    const coordinator = getGrokMainSessionCoordinator()
+    coordinator.recordAuthoritativeAgents(accountId, ['a'])
+    const emit = vi.fn()
+    const watchTranscripts = vi.fn(async function* (req: { cursors: Array<{ agent_id: string }> }, signal?: AbortSignal) {
+      if (req.cursors.length === 1) {
+        yield {
+          roster_changed: {
+            kind: 'CREATED',
+            agentId: '   ',
+            agent: {
+              id: 'row-uuid-new',
+              agentId: 'canon-b',
+              legacyAgentId: 'canon-b',
+              name: 'Dual Field Bot'
+            }
+          }
+        }
+      }
+      await untilAborted(signal)
+    })
+    const client = {
+      listTranscriptEntries: async () => ({ generation: 1, entries: [] }),
+      watchTranscripts
+    } as unknown as GrokConnectClient
+    const watch = ensureGrokAccountWatch({ accountId, agentIds: ['a'], emit, createClient: async () => client })
+
+    await vi.waitFor(() => expect(watchTranscripts).toHaveBeenCalledTimes(2))
+    expect(watch.watchesSession('canon-b', '')).toBe(true)
+    expect(watch.watchesSession('row-uuid-new', '')).toBe(false)
+    expect(coordinator.hasAuthoritativeAgent(accountId, 'canon-b')).toBe(true)
+    expect(coordinator.hasAuthoritativeAgent(accountId, 'row-uuid-new')).toBe(false)
+    expect(emit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'roster_changed',
+        accountId,
+        kind: 'CREATED',
+        agentId: 'canon-b'
+      })
+    )
+    coordinator.clearAuthoritativeAgents(accountId)
   })
 })
 

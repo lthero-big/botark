@@ -1,6 +1,7 @@
 import { BrowserWindow } from 'electron'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokRequest } from '../../adapters/grokbot/grokRequests'
+import { extractGrokAgentId, extractGrokAgentIds } from '@shared/grokAgentId'
 import {
   GROK_CHANNELS,
   type GrokMainEvent,
@@ -754,9 +755,7 @@ async function runGrokRpcOnce(
         const agents = Array.isArray(data?.['agents'])
           ? (data['agents'] as Array<Record<string, unknown>>)
           : []
-        const ids = agents
-          .map((a) => String(a['id'] ?? a['agent_id'] ?? a['agentId'] ?? ''))
-          .filter(Boolean)
+        const ids = extractGrokAgentIds(agents)
         getGrokMainSessionCoordinator().recordAuthoritativeAgents(request.accountId, ids)
         if (ids.length > 0) {
           ensureGrokAccountWatch({
@@ -1035,8 +1034,9 @@ async function runGrokRpcOnce(
         const agents = Array.isArray((agentsRes as Record<string, unknown>)['agents'])
           ? ((agentsRes as Record<string, unknown>)['agents'] as Array<Record<string, unknown>>)
           : []
-        const agent = agents.find((a) => String(a['id'] ?? a['agent_id']) === request.agentId) ?? {
-          id: request.agentId
+        const targetAgentId = request.agentId.trim()
+        const agent = agents.find((a) => extractGrokAgentId(a) === targetAgentId) ?? {
+          id: targetAgentId || request.agentId
         }
         const recipe = {
           schemaVersion: 'grokbot-recipe-v1',
