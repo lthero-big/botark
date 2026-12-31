@@ -14570,24 +14570,27 @@ impl HubEngine {
                     .or(existing_relay_media_caps),
             };
 
+            let mut taken_over = false;
             if let Some(pos) = inner
                 .event_log
                 .execution_nodes
                 .iter()
                 .position(|n| n.tenant_id == ctx.tenant_id && n.node_id == nid)
             {
-                if inner.event_log.execution_nodes[pos].account_id != ctx.account_id
-                    || inner.event_log.execution_nodes[pos].owner_id != ctx.actor_id
-                    || (!inner.event_log.execution_nodes[pos].device_id.is_empty()
-                        && inner.event_log.execution_nodes[pos].device_id != ctx.device_id
-                        && !self.manage_login_ended(
-                            &inner,
-                            &inner.event_log.execution_nodes[pos].device_id,
-                        ))
+                let old = &inner.event_log.execution_nodes[pos];
+                taken_over = !old.device_id.is_empty() && old.device_id != ctx.device_id;
+                if old.account_id != ctx.account_id
+                    || old.owner_id != ctx.actor_id
+                    || (taken_over && !self.manage_may_take_over(&inner, ctx, old, platform))
                 {
                     return Err(HubError::forbidden(
                         "Cannot update execution node owned by another account",
                     ));
+                }
+                if taken_over {
+                    // An expired login was never revoked: what it had shared goes away now.
+                    let old = old.device_id.clone();
+                    let _ = self.manage_begin_device(&mut inner, &ctx.tenant_id, &old);
                 }
                 inner.event_log.execution_nodes[pos] = rec.clone();
             } else {
@@ -14765,6 +14768,9 @@ impl HubEngine {
             );
             self.persist_event_log(&inner)?;
             self.persist_security_state(&mut inner)?;
+            if taken_over {
+                self.manage_end(&mut inner)?;
+            }
             self.relay_signal(&ctx.tenant_id).notify_waiters();
             // P0-1: Echo legacy main-only keys ONLY in the owner's heartbeat HTTP response
             // (persisted `execution_nodes` and WS/collaborator payloads remain strictly stripped).

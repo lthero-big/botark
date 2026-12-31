@@ -97,6 +97,14 @@ fn live_device(inner: &HubInner, tenant: &str, owner: &str, device: &str, versio
         })
 }
 
+/// What the device said it is when it logged in, not what a request claims. Only a Mac can be a
+/// source: a browser or phone of the same user must not become one by calling itself a node.
+fn is_mac(inner: &HubInner, tenant: &str, owner: &str, device: &str) -> bool {
+    inner.security_state.devices.iter().any(|d| {
+        d.device_id == device && d.tenant_id == tenant && d.owner_id == owner && d.platform == "mac"
+    })
+}
+
 fn live_bot<'a>(inner: &'a HubInner, key: &ScopeKey) -> Option<&'a HubBotDirectoryItem> {
     inner.event_log.bots.iter().find(|b| {
         b.tenant_id == key.tenant
@@ -111,6 +119,7 @@ fn live_scope(inner: &HubInner, row: &ScopeRow) -> bool {
     let source = &row.source_device;
     let version = row.user_token_version;
     live_device(inner, &key.tenant, &key.owner, source, version)
+        && is_mac(inner, &key.tenant, &key.owner, source)
         && live_bot(inner, key).is_some_and(|b| {
             inner.event_log.execution_nodes.iter().any(|n| {
                 n.tenant_id == key.tenant
@@ -162,7 +171,8 @@ fn own_node(inner: &HubInner, ctx: &RequestContext, node: &str) -> ManageResult<
             && n.device_id == ctx.device_id
             && n.platform == "mac"
     });
-    own.then_some(())
+    (own && is_mac(inner, &ctx.tenant_id, &ctx.actor_id, &ctx.device_id))
+        .then_some(())
         .ok_or_else(|| ManageCode::SourceOnly.into())
 }
 
@@ -196,21 +206,32 @@ impl HubEngine {
     /// Every login gets a new device id, and a node keeps the one it was reported with. A Mac that
     /// has to log in again before it can approve anything takes its node over, provided the old
     /// login can never come back. Only with management on; otherwise nodes behave as before.
-    pub(super) fn manage_login_ended(&self, inner: &HubInner, device: &str) -> bool {
-        let now = now_ms();
+    pub(super) fn manage_may_take_over(
+        &self,
+        inner: &HubInner,
+        ctx: &RequestContext,
+        node: &HubExecutionNodeStatus,
+        reported_platform: &str,
+    ) -> bool {
         self.manage_enabled()
-            && !inner.security_state.devices.iter().any(|d| {
-                d.device_id == device
-                    && d.revoked_at_ms.is_none()
-                    && d.refresh_expires_at_ms.max(d.access_expires_at_ms) > now
-                    && live_device(
-                        inner,
-                        &d.tenant_id,
-                        &d.owner_id,
-                        device,
-                        d.user_token_version.max(1),
-                    )
-            })
+            && node.platform == "mac"
+            && reported_platform == "mac"
+            && is_mac(inner, &ctx.tenant_id, &ctx.actor_id, &ctx.device_id)
+            && Self::manage_login_ended(inner, &ctx.tenant_id, &ctx.actor_id, &node.device_id)
+    }
+
+    /// A device of somebody else never counts as ended.
+    fn manage_login_ended(inner: &HubInner, tenant: &str, owner: &str, device: &str) -> bool {
+        let now = now_ms();
+        let mut devices = inner.security_state.devices.iter();
+        !devices.any(|d| {
+            let version = d.user_token_version.max(1);
+            d.device_id == device
+                && (d.tenant_id != tenant
+                    || d.owner_id != owner
+                    || (d.refresh_expires_at_ms.max(d.access_expires_at_ms) > now
+                        && live_device(inner, tenant, owner, device, version)))
+        })
     }
 
     /// The counter to save with the security state while a revocation is open.
@@ -390,6 +411,7 @@ impl HubEngine {
             if moved
                 || live_bot(inner, k).is_none()
                 || !live_device(inner, &k.tenant, &k.owner, &s.source_device, version)
+                || !is_mac(inner, &k.tenant, &k.owner, &s.source_device)
             {
                 dead.push(RevokeSpec::Scope(k.clone()));
             }
