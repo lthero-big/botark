@@ -124,13 +124,19 @@ if [[ "$RESET_MANAGE" == true ]]; then
   sync "$BOTARK_HUB_MANAGE_DIR" "$BOTARK_HUB_MANAGE_ANCHOR_DIR"
 fi
 
+# The Hub may run as its own user, which owns the directory. A new one gets the owner of the
+# management state, or else of the directory around it, so that the Hub can still read its data.
+OWNER_REF="$TARGET_DIR"
+if [[ ! -d "$TARGET_DIR" ]]; then
+  OWNER_REF="$LAB_DIR"
+  [[ "$RESET_MANAGE" == false ]] || OWNER_REF="$BOTARK_HUB_MANAGE_DIR"
+fi
 mkdir -p "$TARGET_DIR"
 chmod 0700 "$TARGET_DIR"
 
 tar -xzf "$ARCHIVE" -C "$TARGET_DIR" --no-same-owner
 if [[ $EUID -eq 0 ]]; then
-  # The Hub may run as its own user, which owns the directory.
-  chown -R --reference="$TARGET_DIR" "$TARGET_DIR"
+  chown -R --reference="$OWNER_REF" "$TARGET_DIR"
 fi
 
 RESTORED_COUNT=0

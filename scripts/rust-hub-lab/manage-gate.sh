@@ -15,7 +15,8 @@ source "$SCRIPT_DIR/manage-env.sh"
 
 LAB_DIR="${BOTARK_RUST_HUB_LAB_DIR:-/srv/botark-rust-hub-lab}"
 ENV_FILE="${BOTARK_RUST_HUB_ENV_FILE:-$LAB_DIR/env}"
-DATA_DIR="${BOTARK_HUB_DATA_DIR:-$LAB_DIR/data}"
+DATA_DIR="${BOTARK_HUB_DATA_DIR:-$(env_file_value "$ENV_FILE" BOTARK_HUB_DATA_DIR)}"
+DATA_DIR="${DATA_DIR:-$LAB_DIR/data}"
 BIN="${BOTARK_RUST_HUB_BIN:-$LAB_DIR/bin/botark-hub}"
 
 die() { echo "[manage-gate] $1" >&2; exit 1; }

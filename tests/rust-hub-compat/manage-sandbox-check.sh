@@ -195,4 +195,18 @@ systemctl start "$UNIT"
 expect manage_awaiting_confirmation "after a restore"
 
 systemctl stop "$UNIT"
+rm -rf "$LAB/data"
+bash "$SCRIPTS/restore.sh" "$archive" "$LAB/data" --env-file "$LAB/env" || fail "restore without a data directory"
+[[ -z "$(find "$LAB/data" "$LAB/manage" /var/lib/botark-rust-hub ! -user botark-hub)" ]] ||
+  fail "files restored into a new directory do not belong to the Hub user"
+systemctl start "$UNIT"
+expect manage_awaiting_confirmation "after a restore into a new directory"
+# The directories come from the env file alone here.
+printf '%s\n' "BOTARK_HUB_DATA_DIR=$LAB/data" "BOTARK_HUB_MANAGE_DIR=$LAB/manage" >> "$LAB/env"
+BOTARK_RUST_HUB_LAB_DIR=/nonexistent BOTARK_RUST_HUB_ENV_FILE="$LAB/env" \
+  BOTARK_RUST_HUB_BIN="$LAB/bin/botark-hub" gate confirm "nothing was restored" ||
+  fail "confirmation with the directories of the env file"
+expect "" "after the confirmation that followed the restore"
+
+systemctl stop "$UNIT"
 echo "All checks passed."
