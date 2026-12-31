@@ -8,6 +8,7 @@ import { BotAvatar } from '@/components/ui/Avatar'
 import { Button } from '@/components/ui/Button'
 import { CollapsibleSection } from '@/components/ui/CollapsibleSection'
 import { useBotSettingsBaselineVersion } from '@/lib/botSettingsBaseline'
+import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { providerDisplayLabel, summarizeHubBotAvailability } from '@/lib/botRouteMapping'
 import { getHubBotAppearance, useHubBotAppearanceVersion } from '@/lib/hubBotAppearance'
 import { getOfficialHttpsUrl } from '@/lib/platformCapabilities'
@@ -21,6 +22,89 @@ import { HubBotSettingsEditor, saveErrorText, useCanRenameHubBots } from './HubB
 
 /** These run on an API key or a gateway, so the model is not chosen in an official client. */
 const API_PLATFORMS: readonly string[] = ['gemini', 'qwen', 'doubao', 'hermes', 'ds-bot']
+
+const CAPABILITY_EN_LABEL: Record<string, string> = {
+  search: 'Search',
+  design: 'Design',
+  coding: 'Coding',
+  analysis: 'Analysis',
+  execution: 'Execution',
+  reasoning: 'Reasoning',
+  writing: 'Writing',
+  multimodal: 'Multimodal',
+  planning: 'Planning'
+}
+
+function localizeDirectoryHealth(health?: string): string | undefined {
+  switch (health) {
+    case '节点待确认':
+      return desktopCopy('节点待确认', 'Node unconfirmed')
+    case '节点在线 · 心跳正常':
+      return desktopCopy('节点在线 · 心跳正常', 'Online · heartbeat OK')
+    case '心跳超时':
+      return desktopCopy('心跳超时', 'Heartbeat timed out')
+    case '节点离线':
+      return desktopCopy('节点离线', 'Offline')
+    default:
+      return health
+  }
+}
+
+function localizeDirectoryConnector(connector?: string): string | undefined {
+  switch (connector) {
+    case '已登录就绪':
+      return desktopCopy('已登录就绪', 'Signed in & ready')
+    case '请在桌面登录':
+      return desktopCopy('请在桌面登录', 'Sign in on desktop')
+    case '登录过期':
+      return desktopCopy('登录过期', 'Session expired')
+    case '连接异常':
+      return desktopCopy('连接异常', 'Connection error')
+    case '登录未知':
+      return desktopCopy('登录未知', 'Status unknown')
+    case '云端直连':
+      return desktopCopy('云端直连', 'Cloud direct')
+    case '私有网关':
+      return desktopCopy('私有网关', 'Private gateway')
+    default:
+      return connector
+  }
+}
+
+function localizeDirectoryExecution(execution: string): string {
+  switch (execution) {
+    case '可私聊（原主会话）':
+      return desktopCopy('可私聊（原主会话）', 'Direct DM (main session)')
+    case '不可执行 · 节点离线或未就绪':
+      return desktopCopy('不可执行 · 节点离线或未就绪', 'Unavailable · node offline or not ready')
+    case '未开启主会话跨端直聊':
+      return desktopCopy('未开启主会话跨端直聊', 'Main-session direct DM disabled')
+    case '仅目录可见 · 官方 MCP 或手工桥接':
+      return desktopCopy('仅目录可见 · 官方 MCP 或手工桥接', 'Directory only · official MCP or manual bridge')
+    case '可远程执行':
+      return desktopCopy('可远程执行', 'Remote execution available')
+    case '支持跨端直聊':
+      return desktopCopy('支持跨端直聊', 'Cross-device direct DM available')
+    case '不可执行 · 请检查连接与授权':
+      return desktopCopy('不可执行 · 请检查连接与授权', 'Unavailable · check connection and permissions')
+    default:
+      return execution
+  }
+}
+
+function localizeDirectoryVisibility(visibility: string): string {
+  if (visibility === '仅本人跨端私有') {
+    return desktopCopy('仅本人跨端私有', 'Private (owner only)')
+  }
+  if (visibility === '已共享') {
+    return desktopCopy('已共享', 'Shared')
+  }
+  if (visibility.startsWith('已共享 · ')) {
+    const workspaceId = visibility.slice('已共享 · '.length)
+    return desktopCopy(`已共享 · ${workspaceId}`, `Shared · ${workspaceId}`)
+  }
+  return visibility
+}
 
 function DetailRow({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -64,12 +148,23 @@ export function BotDetailOverview({
   testId = 'bot-detail-overview',
   className
 }: BotDetailOverviewProps) {
+  useDesktopLocale()
   const scope = useHubConnectionStore((s) => s.getActiveScopedData())
   const diag = hubBot ? directoryStatus(hubBot, nodes, connected) : null
   const summary = hubBot ? summarizeHubBotAvailability(hubBot, nodes, connected, 'directory') : null
   const isCloud = hubBot?.locality === 'cloud_bot'
-  const abilities = (hubBot?.capabilities ?? []).flatMap((tag) => CAPABILITY_LABEL[tag] ?? [])
-  const actions = [summary?.canDirectDm && '可私聊', summary?.canAutoCollab && '可委派'].filter(Boolean).join('、')
+  const abilities = (hubBot?.capabilities ?? []).flatMap((tag) => {
+    const zh = CAPABILITY_LABEL[tag]
+    if (!zh) return []
+    const en = CAPABILITY_EN_LABEL[tag] ?? tag
+    return [desktopCopy(zh, en)]
+  })
+  const actions = [
+    summary?.canDirectDm && desktopCopy('可私聊', 'Direct DM'),
+    summary?.canAutoCollab && desktopCopy('可委派', 'Delegation')
+  ]
+    .filter(Boolean)
+    .join(desktopCopy('、', ', '))
   // Only this account's own connectors are known here; for anyone else's Bot the model is left out.
   const connector = isCloud
     ? scope?.connectors?.find(
@@ -81,12 +176,12 @@ export function BotDetailOverview({
       )
     : undefined
   const model = isCloud
-    ? connector && (connector.config?.model || '默认模型')
+    ? connector && (connector.config?.model?.trim() || desktopCopy('未提供', 'Not provided'))
     : !hubBot && !hasLocalBot
       ? undefined
       : API_PLATFORMS.includes(platformId)
         ? undefined
-        : '由官方客户端决定'
+        : desktopCopy('由官方客户端决定', 'Chosen by official client')
   const isOwnerLocal = Boolean(
     hubBot &&
       scope &&
@@ -111,10 +206,12 @@ export function BotDetailOverview({
       connected &&
       nodes.some((n) => n.nodeId === hubBot.executionNodeId && n.status === 'online')
   )
+  const localizedConnector = localizeDirectoryConnector(diag?.connector)
+  const localizedHealth = localizeDirectoryHealth(diag?.health)
   const executionNodeLabel = diag
     ? isCloud
-      ? diag.connector
-      : [diag.nodeName, diag.health].filter(Boolean).join(' · ')
+      ? (localizedConnector ?? '')
+      : [diag.nodeName, localizedHealth].filter(Boolean).join(' · ')
     : ''
 
   return (
@@ -125,33 +222,54 @@ export function BotDetailOverview({
         'divide-y divide-line/70 rounded-xl border border-line bg-canvas/70 px-3 text-[12px]'
       }
     >
-      <DetailRow label="平台">{providerDisplayLabel(platformId)}</DetailRow>
-      {model && <DetailRow label="模型">{model}</DetailRow>}
-      {abilities.length > 0 && <DetailRow label="擅长">{abilities.join('、')}</DetailRow>}
+      <DetailRow label={desktopCopy('平台', 'Platform')}>{providerDisplayLabel(platformId)}</DetailRow>
+      {model && <DetailRow label={desktopCopy('模型', 'Model')}>{model}</DetailRow>}
+      {abilities.length > 0 && (
+        <DetailRow label={desktopCopy('擅长', 'Strengths')}>
+          {abilities.join(desktopCopy('、', ', '))}
+        </DetailRow>
+      )}
       {isMainSessionPlatform && (
         <>
-          <DetailRow label="主会话跨端直聊">
+          <DetailRow label={desktopCopy('主会话跨端直聊', 'Main-session direct DM')}>
             {isLocallyPendingMainRevoke
-              ? '本机已停止（服务器待同步）'
+              ? desktopCopy('本机已停止（服务器待同步）', 'Stopped on this device (pending sync)')
               : isMainSessionAuthorized
                 ? matchedNodeOnline
-                  ? '已开启（原主会话）'
-                  : '已开启（节点离线）'
+                  ? desktopCopy('已开启（原主会话）', 'Enabled (main session)')
+                  : desktopCopy('已开启（节点离线）', 'Enabled (node offline)')
                 : isDesktopRuntime
-                  ? '未开启'
-                  : '未开启（需在 Mac 桌面端开启）'}
+                  ? desktopCopy('未开启', 'Disabled')
+                  : desktopCopy('未开启（需在 Mac 桌面端开启）', 'Disabled (enable on Mac desktop)')}
           </DetailRow>
-          <DetailRow label="独立隔离会话">平台暂不支持（不用于群聊与自动协作）</DetailRow>
+          <DetailRow label={desktopCopy('独立隔离会话', 'Isolated session')}>
+            {desktopCopy(
+              '平台暂不支持（不用于群聊与自动协作）',
+              'Not supported by platform (not used in groups or auto-collab)'
+            )}
+          </DetailRow>
         </>
       )}
       {diag && summary && (
         <>
-          <DetailRow label="执行能力">{actions || diag.execution}</DetailRow>
-          {executionNodeLabel && <DetailRow label="执行节点">{executionNodeLabel}</DetailRow>}
-          <DetailRow label="连接状态">
-            {isCloud ? (summary.isHealthyNormal ? '正常' : summary.shortReason) : diag.connector}
+          <DetailRow label={desktopCopy('执行能力', 'Capabilities')}>
+            {actions || localizeDirectoryExecution(diag.execution)}
           </DetailRow>
-          <DetailRow label="可见范围">{diag.visibility}</DetailRow>
+          {executionNodeLabel && (
+            <DetailRow label={desktopCopy('执行节点', 'Execution node')}>
+              {executionNodeLabel}
+            </DetailRow>
+          )}
+          <DetailRow label={desktopCopy('连接状态', 'Connection')}>
+            {isCloud
+              ? summary.isHealthyNormal
+                ? desktopCopy('正常', 'Healthy')
+                : desktopNotice(summary.shortReason)
+              : localizedConnector}
+          </DetailRow>
+          <DetailRow label={desktopCopy('可见范围', 'Visibility')}>
+            {localizeDirectoryVisibility(diag.visibility)}
+          </DetailRow>
         </>
       )}
     </dl>

@@ -6,10 +6,13 @@ import { registerBuiltInAdapters } from '@adapters/index'
 import { LunaChatPane, clearLunaChatDraftsForTests } from '@/components/hub-client/LunaChatPane'
 import { InfoPanel } from '@/components/info/InfoPanel'
 import {
+  isTerminalJobSupersededBySuccess,
   mergeRelayJobFromWsEvent,
   reconcileRelayJobsWithServer,
-  selectVisibleDirectDmRelayJobs
+  selectVisibleDirectDmRelayJobs,
+  sortAndBoundRelayJobs
 } from '@/lib/directDmRelayJobs'
+import { fetchHubConversationRelayJobs } from '@/services/hubClient'
 import { useBotStore } from '@/store/botStore'
 import {
   createEmptyScopedHubData,
@@ -17,6 +20,7 @@ import {
   useHubConnectionStore,
   type DirectDmRelayJobView
 } from '@/store/hubConnectionStore'
+import { usePrefsStore } from '@/store/prefsStore'
 import type { HubConversationView, HubMessageView } from '@/services/hubClient'
 import type { HubBotDirectoryItem, HubExecutionNodeStatus } from '@shared/hub/types'
 import type { Bot, BotAccount } from '@/types'
@@ -246,7 +250,10 @@ function seedConversationState(opts: {
   return { convId }
 }
 
+const originalLocale = usePrefsStore.getState().locale
+
 beforeEach(() => {
+  usePrefsStore.setState({ locale: 'zh' })
   clearLunaChatDraftsForTests()
   window.localStorage?.clear?.()
 })
@@ -257,6 +264,7 @@ afterEach(() => {
     act(() => entry.root.unmount())
     if (entry.container.parentNode) entry.container.parentNode.removeChild(entry.container)
   }
+  usePrefsStore.setState({ locale: originalLocale })
   vi.restoreAllMocks()
 })
 
@@ -661,20 +669,77 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
       useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
         CONV_DM_ID
       ] ?? []
+    // P2-4: Cached store state preserves true server state (`running`), never locking into cached `timeout`!
     expect(afterJobs.map((j) => [j.jobId, j.state])).toEqual([
       ['grj_stuck_done', 'completed'],
-      ['grj_stuck_expired', 'timeout']
+      ['grj_stuck_expired', 'running']
     ])
 
+    // Rendered UI still normalizes expired running job as display-only timeout (not stuck "正在生成")
     const { container } = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
     expect(container.textContent).not.toContain('正在通过本地执行节点生成回复')
     expect(findByTestId(container, 'direct-dm-relay-job-grj_stuck_done')).toBeUndefined()
     expect(findByTestId(container, 'direct-dm-relay-job-grj_phantom')).toBeUndefined()
-    // Expired job surfaced as dismissible timeout rather than stuck running
     expect(findByTestId(container, 'direct-dm-relay-job-grj_stuck_expired')).toBeTruthy()
     expect(findByTestId(container, 'dismiss-relay-job-grj_stuck_expired')).toBeTruthy()
 
-    // Pure helper sanity check: expired queued_offline also converges to timeout
+    // P2-4 recovery: subsequent live server running/completed WS events MUST recover cleanly
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(HUB_ID, ACCOUNT_ID, {
+        conversationId: CONV_DM_ID,
+        opaqueCursor: 'cur-recover-1',
+        event: {
+          eventId: 'ev-recover-1',
+          conversationId: CONV_DM_ID,
+          visibleSeq: 3,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: now + 1_000,
+          payload: {
+            jobId: 'grj_stuck_expired',
+            conversationId: CONV_DM_ID,
+            sourceMessageId: 'm_2',
+            targetRouteKey: GROK_ROUTE_KEY,
+            targetDisplayName: 'Grok 主助手',
+            state: 'running',
+            progressPreview: '继续生成中…',
+            deadlineAtMs: now + 60_000,
+            createdAtMs: now - 120_000,
+            updatedAtMs: now + 1_000
+          }
+        }
+      })
+    })
+    expect(container.textContent).toContain('正在通过本地执行节点生成回复')
+
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(HUB_ID, ACCOUNT_ID, {
+        conversationId: CONV_DM_ID,
+        opaqueCursor: 'cur-recover-2',
+        event: {
+          eventId: 'ev-recover-2',
+          conversationId: CONV_DM_ID,
+          visibleSeq: 4,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: now + 5_000,
+          payload: {
+            jobId: 'grj_stuck_expired',
+            conversationId: CONV_DM_ID,
+            sourceMessageId: 'm_2',
+            targetRouteKey: GROK_ROUTE_KEY,
+            targetDisplayName: 'Grok 主助手',
+            state: 'completed',
+            createdAtMs: now - 120_000,
+            updatedAtMs: now + 5_000,
+            completedAtMs: now + 5_000
+          }
+        }
+      })
+    })
+    expect(findByTestId(container, 'direct-dm-relay-job-grj_stuck_expired')).toBeUndefined()
+
+    // Display-only check: expired queued_offline displays as timeout while cache retains true state
     const reconciledOffline = reconcileRelayJobsWithServer({
       existingJobs: [],
       conversationId: CONV_DM_ID,
@@ -688,8 +753,420 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
         }
       ]
     })
-    expect(reconciledOffline[0]?.state).toBe('timeout')
-    expect(reconciledOffline[0]?.errorCode).toBe('OFFLINE_QUEUE_TTL_EXPIRED')
+    expect(reconciledOffline[0]?.state).toBe('queued_offline')
+    const displayedOffline = selectVisibleDirectDmRelayJobs({
+      convKind: 'dm',
+      jobs: reconciledOffline,
+      messages: [],
+      nowMs: now
+    })
+    expect(displayedOffline[0]?.state).toBe('timeout')
+    expect(displayedOffline[0]?.errorCode).toBe('OFFLINE_QUEUE_TTL_EXPIRED')
+  })
+
+  it('P1-1: late reply to earlier message m1 NEVER hides newer failure on m2 (with j1, without j1, and when source msgs slid out of window)', () => {
+    const m1 = makeMsg({ id: 'm1', seq: 1, kind: 'human', text: '慢消息 m1', createdAtMs: 100 })
+    const m2 = makeMsg({ id: 'm2', seq: 2, kind: 'human', text: '失败消息 m2', createdAtMs: 200 })
+    const m1LateReply = makeMsg({
+      id: 'm_b1',
+      seq: 3,
+      kind: 'bot',
+      text: 'm1 迟到的回复',
+      createdAtMs: 300,
+      replyToMessageId: 'm1'
+    })
+    const j1: DirectDmRelayJobView = {
+      jobId: 'j1',
+      conversationId: CONV_DM_ID,
+      sourceMessageId: 'm1',
+      targetRouteKey: GROK_ROUTE_KEY,
+      state: 'completed',
+      jobPurpose: 'direct_dm',
+      createdAtMs: 100,
+      updatedAtMs: 300,
+      completedAtMs: 300
+    }
+    const j2: DirectDmRelayJobView = {
+      jobId: 'j2',
+      conversationId: CONV_DM_ID,
+      sourceMessageId: 'm2',
+      targetRouteKey: GROK_ROUTE_KEY,
+      state: 'failed',
+      jobPurpose: 'direct_dm',
+      createdAtMs: 200,
+      updatedAtMs: 220,
+      completedAtMs: 220
+    }
+
+    // Variant A: m1, m2, m1LateReply + j1 + j2 -> j2 MUST remain visible!
+    expect(isTerminalJobSupersededBySuccess(j2, [j1, j2], [m1, m2, m1LateReply])).toBe(false)
+    expect(
+      selectVisibleDirectDmRelayJobs({
+        convKind: 'dm',
+        jobs: [j1, j2],
+        messages: [m1, m2, m1LateReply]
+      }).map((j) => j.jobId)
+    ).toEqual(['j2'])
+
+    // Variant B: j1 removed (only j2 + m1, m2, m1LateReply) -> j2 MUST remain visible!
+    expect(isTerminalJobSupersededBySuccess(j2, [j2], [m1, m2, m1LateReply])).toBe(false)
+    expect(
+      selectVisibleDirectDmRelayJobs({
+        convKind: 'dm',
+        jobs: [j2],
+        messages: [m1, m2, m1LateReply]
+      }).map((j) => j.jobId)
+    ).toEqual(['j2'])
+
+    // Variant C: source messages m1/m2 slid out of loaded window -> keep j2 instead of guessing by timestamp!
+    expect(isTerminalJobSupersededBySuccess(j2, [j1, j2], [m1LateReply])).toBe(false)
+    expect(isTerminalJobSupersededBySuccess(j2, [j2], [m1LateReply])).toBe(false)
+    expect(
+      selectVisibleDirectDmRelayJobs({
+        convKind: 'dm',
+        jobs: [j2],
+        messages: [m1LateReply]
+      }).map((j) => j.jobId)
+    ).toEqual(['j2'])
+
+    // Positive goal preserved: a strictly later message m3 succeeding hides older failure j2!
+    const m3 = makeMsg({ id: 'm3', seq: 4, kind: 'human', text: '新消息 m3', createdAtMs: 400 })
+    const m3Reply = makeMsg({
+      id: 'm_b3',
+      seq: 5,
+      kind: 'bot',
+      text: 'm3 的成功回复',
+      createdAtMs: 412,
+      replyToMessageId: 'm3'
+    })
+    expect(isTerminalJobSupersededBySuccess(j2, [j2], [m1, m2, m1LateReply, m3, m3Reply])).toBe(true)
+    expect(
+      selectVisibleDirectDmRelayJobs({
+        convKind: 'dm',
+        jobs: [j2],
+        messages: [m1, m2, m1LateReply, m3, m3Reply]
+      })
+    ).toEqual([])
+  })
+
+  it('P1-2: stale GET /relay-jobs never overwrites newer WS state, never deletes WS-added job, and rejects malformed 2xx payloads', async () => {
+    seedConversationState({
+      relayJobs: [
+        {
+          jobId: 'j1',
+          conversationId: CONV_DM_ID,
+          targetRouteKey: GROK_ROUTE_KEY,
+          state: 'running',
+          jobPurpose: 'direct_dm',
+          createdAtMs: 100,
+          updatedAtMs: 150
+        }
+      ]
+    })
+
+    // 1. Start GET /relay-jobs and hold response while WS advances j1 to completed@300 and adds j_new@350
+    let resolveGet: ((res: Response) => void) | undefined
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolveGet = resolve })
+    )
+
+    const reconcilePromise = useHubConnectionStore.getState().reconcileConversationRelayJobs(CONV_DM_ID)
+    await vi.waitFor(() => expect(resolveGet).toBeTypeOf('function'))
+
+    // WS events arrive DURING the in-flight GET request
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(HUB_ID, ACCOUNT_ID, {
+        conversationId: CONV_DM_ID,
+        opaqueCursor: 'cur-ws-1',
+        event: {
+          eventId: 'ev-ws-done',
+          conversationId: CONV_DM_ID,
+          visibleSeq: 1,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: 300,
+          payload: {
+            jobId: 'j1',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'completed',
+            jobPurpose: 'direct_dm',
+            createdAtMs: 100,
+            updatedAtMs: 300,
+            completedAtMs: 300
+          }
+        }
+      })
+      useHubConnectionStore.getState().applyLiveWsEventForTest(HUB_ID, ACCOUNT_ID, {
+        conversationId: CONV_DM_ID,
+        opaqueCursor: 'cur-ws-2',
+        event: {
+          eventId: 'ev-ws-new',
+          conversationId: CONV_DM_ID,
+          visibleSeq: 2,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: 350,
+          payload: {
+            jobId: 'j_ws_new',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: 350,
+            updatedAtMs: 350
+          }
+        }
+      })
+    })
+
+    // Old GET response arrives with stale running@150 for j1 and missing j_ws_new
+    resolveGet!(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          jobs: [
+            {
+              jobId: 'j1',
+              conversationId: CONV_DM_ID,
+              targetRouteKey: GROK_ROUTE_KEY,
+              state: 'running',
+              jobPurpose: 'direct_dm',
+              createdAtMs: 100,
+              updatedAtMs: 150
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    await reconcilePromise
+
+    const afterRace1 =
+      useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+        CONV_DM_ID
+      ] ?? []
+    expect(afterRace1.find((j) => j.jobId === 'j1')?.state).toBe('completed')
+    expect(afterRace1.find((j) => j.jobId === 'j_ws_new')?.state).toBe('running')
+
+    // 2. Empty list [] returned by stale GET while WS adds j_ws_empty_race -> j_ws_empty_race preserved!
+    let resolveEmptyGet: ((res: Response) => void) | undefined
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolveEmptyGet = resolve })
+    )
+    const reconcileEmpty = useHubConnectionStore.getState().reconcileConversationRelayJobs(CONV_DM_ID)
+    await vi.waitFor(() => expect(resolveEmptyGet).toBeTypeOf('function'))
+    act(() => {
+      useHubConnectionStore.getState().applyLiveWsEventForTest(HUB_ID, ACCOUNT_ID, {
+        conversationId: CONV_DM_ID,
+        opaqueCursor: 'cur-ws-3',
+        event: {
+          eventId: 'ev-ws-new-2',
+          conversationId: CONV_DM_ID,
+          visibleSeq: 3,
+          type: 'group_relay.job_updated',
+          actorId: 'u-owner',
+          occurredAtMs: 400,
+          payload: {
+            jobId: 'j_ws_empty_race',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: 400,
+            updatedAtMs: 400
+          }
+        }
+      })
+    })
+    resolveEmptyGet!(
+      new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await reconcileEmpty
+    expect(
+      useHubConnectionStore
+        .getState()
+        .scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[CONV_DM_ID]?.map((j) => j.jobId)
+    ).toEqual(['j_ws_empty_race'])
+
+    // 3. Malformed 2xx responses (missing `jobs` or invalid item structure) throw and preserve local state!
+    const auth = {
+      endpointUrl: 'https://hub.r980.invalid',
+      accessToken: 'tok-r980',
+      clockOffsetMs: 0
+    }
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await expect(fetchHubConversationRelayJobs(auth, CONV_DM_ID)).rejects.toThrow()
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await useHubConnectionStore.getState().reconcileConversationRelayJobs(CONV_DM_ID)
+    expect(
+      useHubConnectionStore
+        .getState()
+        .scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[CONV_DM_ID]?.map((j) => j.jobId)
+    ).toEqual(['j_ws_empty_race'])
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, jobs: [{ broken: true }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    )
+    await useHubConnectionStore.getState().reconcileConversationRelayJobs(CONV_DM_ID)
+    expect(
+      useHubConnectionStore
+        .getState()
+        .scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[CONV_DM_ID]?.map((j) => j.jobId)
+    ).toEqual(['j_ws_empty_race'])
+  })
+
+  it('P2-3: generic syncActiveHub does NOT call /relay-jobs; only reconnect sync and DM open reconcile', async () => {
+    seedConversationState({
+      relayJobs: [
+        {
+          jobId: 'grj_sync_check',
+          conversationId: CONV_DM_ID,
+          targetRouteKey: GROK_ROUTE_KEY,
+          state: 'running',
+          jobPurpose: 'direct_dm',
+          createdAtMs: Date.now() - 10_000
+        }
+      ]
+    })
+
+    let relayJobsCalls = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith(`/conversations/${CONV_DM_ID}/relay-jobs`)) {
+        relayJobsCalls += 1
+        return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      if (url.includes(`/conversations/${CONV_DM_ID}/snapshot`)) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            conversation: useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.conversationsById[CONV_DM_ID],
+            messages: [],
+            resumeCursor: 'cur_sync_1'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes('/conversations/previews')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            previews: useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.previews
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes('/directory/bots/availability')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            bots: [{ bot: makeGrokDirBot() }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes('/nodes/status')) {
+        return new Response(JSON.stringify({ ok: true, nodes: [makeOnlineNode()] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        })
+      }
+      return new Response(JSON.stringify({ ok: true, items: [], devices: [], templates: [], workspaces: [], contacts: [], delegations: [], connectors: [], runs: [], threads: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    })
+
+    // Generic full sync / directory retry MUST NOT hit /relay-jobs
+    await useHubConnectionStore.getState().syncActiveHub()
+    await useHubConnectionStore.getState().syncActiveHub({ quiet: true })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(relayJobsCalls).toBe(0)
+
+    // Reconnect sync (`reconcileRelayJobs: true`) DOES hit /relay-jobs once
+    await useHubConnectionStore.getState().syncActiveHub({ reconcileRelayJobs: true })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(relayJobsCalls).toBe(1)
+  })
+
+  it('P2-5: keeps group chat 12-item retention cap isolated from DM and fixes slice(-0) when 24 in-flight jobs exist', () => {
+    seedConversationState({ convKind: 'group', relayJobs: [] })
+    const baseMs = Date.now() - 30_000
+    for (let i = 1; i <= 13; i += 1) {
+      act(() => {
+        useHubConnectionStore.getState().applyLiveWsEventForTest(HUB_ID, ACCOUNT_ID, {
+          conversationId: CONV_GROUP_ID,
+          opaqueCursor: `cur-grp-${i}`,
+          event: {
+            eventId: `ev-grp-${i}`,
+            conversationId: CONV_GROUP_ID,
+            visibleSeq: i,
+            type: 'group_relay.job_updated',
+            actorId: 'u-owner',
+            occurredAtMs: baseMs + i * 1000,
+            payload: {
+              jobId: `grj_grp_${i}`,
+              conversationId: CONV_GROUP_ID,
+              targetRouteKey: GROK_ROUTE_KEY,
+              state: 'failed',
+              jobPurpose: 'group_chat_relay',
+              createdAtMs: baseMs + i * 1000
+            }
+          }
+        })
+      })
+    }
+    const storedGroupJobs =
+      useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+        CONV_GROUP_ID
+      ] ?? []
+    expect(storedGroupJobs).toHaveLength(12)
+    expect(storedGroupJobs[0]?.jobId).toBe('grj_grp_2')
+    expect(storedGroupJobs[11]?.jobId).toBe('grj_grp_13')
+
+    // Fix slice(-0) edge case: 24 in-flight + 5 terminal must keep 0 terminal (total 24, not 29)
+    const manyJobs: DirectDmRelayJobView[] = [
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        jobId: `term_${idx}`,
+        conversationId: CONV_DM_ID,
+        targetRouteKey: GROK_ROUTE_KEY,
+        state: 'failed',
+        jobPurpose: 'direct_dm' as const,
+        createdAtMs: 1_000 + idx
+      })),
+      ...Array.from({ length: 24 }, (_, idx) => ({
+        jobId: `run_${idx}`,
+        conversationId: CONV_DM_ID,
+        targetRouteKey: GROK_ROUTE_KEY,
+        state: 'running',
+        jobPurpose: 'direct_dm' as const,
+        createdAtMs: 2_000 + idx
+      }))
+    ]
+    const bounded = sortAndBoundRelayJobs(manyJobs)
+    expect(bounded).toHaveLength(24)
+    expect(bounded.every((j) => j.state === 'running')).toBe(true)
   })
 
   it('keeps group chat relay job cards behavior completely unchanged', () => {
@@ -933,5 +1410,128 @@ describe('RHEA-980 Part B: Web InfoPanel reuses BotDetailDrawer directory overvi
         CONV_DM_ID
       ] ?? []
     expect(reconciled[0]?.state).toBe('completed')
+  })
+
+  it('P2-6: shows 未提供/Not provided when cloud model is empty and renders pure English without CJK mixing when locale is en', () => {
+    const cloudRoute = { hubId: HUB_ID, providerId: 'gemini' as const, accountId: ACCOUNT_ID, botId: 'gem-cloud-1' }
+    const cloudRouteKey = `${HUB_ID}::gemini::${ACCOUNT_ID}::gem-cloud-1`
+    const cloudBot: HubBotDirectoryItem = {
+      tenantId: 't-r980',
+      providerId: 'gemini',
+      route: cloudRoute,
+      routeKey: cloudRouteKey,
+      displayName: 'Gemini Cloud',
+      accountAlias: 'Work',
+      locality: 'cloud_bot',
+      connectorState: 'ready',
+      executionCapability: 'cloud_direct',
+      directDmCapability: 'cloud_direct',
+      visibilityScope: 'owner_only',
+      collaborationMode: 'isolated_account',
+      onlineStatus: 'online',
+      capabilities: ['analysis', 'coding'],
+      acceptsDelegation: true,
+      enabled: true,
+      disambiguationLabel: 'Gemini Cloud'
+    }
+
+    const prevLocation = window.location
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { protocol: 'https:', origin: 'https://hub.r980.invalid', href: 'https://hub.r980.invalid/' }
+    })
+    try {
+      seedConversationState({
+        bots: [cloudBot, makeGrokDirBot()],
+        nodes: [makeOnlineNode()],
+        connectors: [
+          {
+            connectorId: 'conn-1',
+            providerId: 'gemini',
+            accountId: ACCOUNT_ID,
+            botId: 'gem-cloud-1',
+            config: {}
+          } as never
+        ],
+        wsStatus: 'connected'
+      })
+
+      const cloudProxy: Bot = {
+        id: 'gem-cloud-1',
+        name: 'Gemini Cloud',
+        emoji: '',
+        description: '',
+        platformId: 'gemini',
+        groupId: 'g-work',
+        accountIds: [ACCOUNT_ID],
+        activeAccountId: ACCOUNT_ID,
+        memory: [],
+        notes: '',
+        createdAt: 1,
+        unread: 0
+      }
+
+      // Chinese locale: empty model shows 未提供 (never 默认模型)
+      usePrefsStore.setState({ locale: 'zh' })
+      const zhMount = mount(
+        createElement(
+          InfoPanel as React.FC<{ overrideBot?: Bot; overrideRouteKey?: string }>,
+          { overrideBot: cloudProxy, overrideRouteKey: cloudRouteKey }
+        )
+      )
+      const zhOverview = findByTestId(zhMount.container, 'info-panel-bot-overview')!.textContent ?? ''
+      expect(zhOverview).toContain('模型未提供')
+      expect(zhOverview).not.toContain('默认模型')
+
+      // English locale: cloud Bot overview has ZERO CJK mixing
+      usePrefsStore.setState({ locale: 'en' })
+      const enCloudMount = mount(
+        createElement(
+          InfoPanel as React.FC<{ overrideBot?: Bot; overrideRouteKey?: string }>,
+          { overrideBot: cloudProxy, overrideRouteKey: cloudRouteKey }
+        )
+      )
+      const enCloudOverview = findByTestId(enCloudMount.container, 'info-panel-bot-overview')!.textContent ?? ''
+      expect(enCloudOverview).toContain('Platform')
+      expect(enCloudOverview).toContain('ModelNot provided')
+      expect(enCloudOverview).toContain('StrengthsAnalysis, Coding')
+      expect(enCloudOverview).toContain('CapabilitiesDirect DM, Delegation')
+      expect(enCloudOverview).toContain('Execution nodeCloud direct')
+      expect(enCloudOverview).toContain('ConnectionHealthy')
+      expect(enCloudOverview).toContain('VisibilityPrivate (owner only)')
+      expect(/\p{Script=Han}/u.test(enCloudOverview)).toBe(false)
+
+      // English locale: local Grok Bot overview has ZERO CJK mixing
+      const grokProxy: Bot = {
+        id: 'grok-main-1',
+        name: 'Grok Assistant',
+        emoji: '',
+        description: '',
+        platformId: 'grok',
+        groupId: 'g-work',
+        accountIds: [ACCOUNT_ID],
+        activeAccountId: ACCOUNT_ID,
+        memory: [],
+        notes: '',
+        createdAt: 1,
+        unread: 0
+      }
+      const enGrokMount = mount(
+        createElement(
+          InfoPanel as React.FC<{ overrideBot?: Bot; overrideRouteKey?: string }>,
+          { overrideBot: grokProxy, overrideRouteKey: GROK_ROUTE_KEY }
+        )
+      )
+      const enGrokOverview = findByTestId(enGrokMount.container, 'info-panel-bot-overview')!.textContent ?? ''
+      expect(enGrokOverview).toContain('PlatformGrok Bot')
+      expect(enGrokOverview).toContain('ModelChosen by official client')
+      expect(enGrokOverview).toContain('Main-session direct DMEnabled (main session)')
+      expect(enGrokOverview).toContain('Execution nodeMac Mini QA · Online · heartbeat OK')
+      expect(enGrokOverview).toContain('ConnectionSigned in & ready')
+      expect(enGrokOverview).toContain('VisibilityPrivate (owner only)')
+      expect(/\p{Script=Han}/u.test(enGrokOverview)).toBe(false)
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: prevLocation })
+    }
   })
 })

@@ -127,14 +127,16 @@ export function compareRelayJobsChronologically(
 }
 
 export function sortAndBoundRelayJobs(
-  jobs: readonly DirectDmRelayJobView[]
+  jobs: readonly DirectDmRelayJobView[],
+  maxRetained = MAX_RETAINED_RELAY_JOBS_PER_CONV
 ): readonly DirectDmRelayJobView[] {
   const sorted = [...jobs].sort((a, b) => compareRelayJobsChronologically(a, b))
-  if (sorted.length <= MAX_RETAINED_RELAY_JOBS_PER_CONV) return sorted
+  if (sorted.length <= maxRetained) return sorted
   const inFlight = sorted.filter((j) => isRelayJobInFlightState(j.state))
   const terminal = sorted.filter((j) => !isRelayJobInFlightState(j.state))
-  const keepTerminalCount = Math.max(0, MAX_RETAINED_RELAY_JOBS_PER_CONV - inFlight.length)
-  return [...terminal.slice(-keepTerminalCount), ...inFlight].sort((a, b) =>
+  const keepTerminalCount = Math.max(0, maxRetained - inFlight.length)
+  const keptTerminal = keepTerminalCount > 0 ? terminal.slice(-keepTerminalCount) : []
+  return [...keptTerminal, ...inFlight].sort((a, b) =>
     compareRelayJobsChronologically(a, b)
   )
 }
@@ -156,32 +158,37 @@ export function isTerminalJobSupersededBySuccess(
   const srcMsg = job.sourceMessageId ? messageById.get(job.sourceMessageId) : undefined
   const jobEndMs = jobTerminalTimeMs(job)
 
-  // 1. Check later completed relay jobs (by source message seq when both exist, else real timestamps).
+  // 1. Check completed relay jobs by initiation order:
+  //    - When both source messages are in the loaded window, require a strictly later source `seq`
+  //      (or same source `seq` with non-earlier initiation & terminal time).
+  //    - When source messages are missing or slid out of the window, compare job initiation time
+  //      (`createdAtMs`) only — never `completedAtMs`, so a slow earlier job finishing late never
+  //      hides a newer failed job.
   for (const other of allJobs) {
     if (other.jobId === job.jobId || other.state !== 'completed') continue
     const otherSrc = other.sourceMessageId ? messageById.get(other.sourceMessageId) : undefined
     const otherEndMs = jobTerminalTimeMs(other)
     if (srcMsg && otherSrc) {
       if (otherSrc.seq > srcMsg.seq) return true
-      if (otherSrc.seq === srcMsg.seq && otherEndMs >= jobEndMs) return true
+      if (otherSrc.seq === srcMsg.seq && other.createdAtMs >= job.createdAtMs && otherEndMs >= jobEndMs) {
+        return true
+      }
       continue
     }
     if (other.createdAtMs > job.createdAtMs) return true
-    if (other.createdAtMs === job.createdAtMs && otherEndMs > jobEndMs) return true
   }
 
-  // 2. Check later non-deleted bot reply messages.
-  for (const botMsg of botMessages) {
-    if (srcMsg) {
-      // Strictly later message sequence in this conversation proves a subsequent bot reply;
-      // earlier replies (botMsg.seq <= srcMsg.seq) NEVER hide a later failure.
-      if (botMsg.seq > srcMsg.seq) return true
-      continue
-    }
-    // Without a matching sourceMessageId in the loaded window, require real message time strictly
-    // after the failed job's real timestamp so an older reply never hides a newer failure.
-    if (botMsg.createdAtMs > jobEndMs && botMsg.createdAtMs > job.createdAtMs) {
-      return true
+  // 2. Check synced non-deleted bot reply messages strictly via explicit source linkage:
+  //    Only hide `job` when BOTH `job`'s source message AND the reply's `replyToMessageId` target
+  //    exist in the loaded window AND the reply's source message has strictly greater `seq`.
+  //    When linkage is missing or either source message slid out of the loaded window, keep the
+  //    failure visible instead of guessing by bot message timestamp.
+  if (srcMsg) {
+    for (const botMsg of botMessages) {
+      if (!botMsg.replyToMessageId) continue
+      const replySrc = messageById.get(botMsg.replyToMessageId)
+      if (!replySrc) continue
+      if (replySrc.seq > srcMsg.seq) return true
     }
   }
 
@@ -377,34 +384,42 @@ export function mergeRelayJobFromWsEvent(params: {
 /**
  * Reconcile a conversation's cached relay jobs against the authoritative response from
  * `GET /api/hub/v1/conversations/{conversationId}/relay-jobs`.
- * Caller MUST only invoke this when the HTTP request succeeded; on request failure, keep local state.
+ * - Caller MUST only invoke this when the HTTP request succeeded with a valid `jobs` array;
+ *   on request failure or malformed payload, keep local state untouched.
+ * - Preserves newer live WS/local updates that arrived while the GET request was in flight
+ *   (per-item version/timestamp comparison, terminal monotonicity, and preserving jobs touched
+ *   during the request even when absent from an older server snapshot).
+ * - Never writes locally inferred client-clock timeout back into cached state (display-only
+ *   timeout normalization happens in `selectVisibleDirectDmRelayJobs`), so subsequent server
+ *   running/completed events can always recover.
  */
 export function reconcileRelayJobsWithServer(params: {
   readonly existingJobs: readonly DirectDmRelayJobView[]
   readonly serverJobs: readonly HubConversationRelayJobRecord[]
   readonly conversationId: string
+  readonly touchedJobIdsDuringRequest?: ReadonlySet<string>
   readonly nowMs?: number
 }): readonly DirectDmRelayJobView[] {
-  const { existingJobs, serverJobs, conversationId } = params
+  const { existingJobs, serverJobs, conversationId, touchedJobIdsDuringRequest } = params
   const nowMs = params.nowMs ?? Date.now()
   const existingById = new Map(existingJobs.map((j) => [j.jobId, j]))
+  const seenServerIds = new Set<string>()
 
   const reconciled: DirectDmRelayJobView[] = []
   for (const record of serverJobs) {
     if (!record.jobId || !record.state) continue
+    seenServerIds.add(record.jobId)
     const local = existingById.get(record.jobId)
-    const createdAtMs =
-      finitePositiveMs(record.createdAtMs) ?? local?.createdAtMs ?? nowMs
-    const updatedAtMs =
-      finitePositiveMs(record.updatedAtMs) ??
-      finitePositiveMs(record.completedAtMs) ??
-      local?.updatedAtMs ??
-      createdAtMs
-    const isTerminal = isRelayJobTerminalState(record.state)
-    const completedAtMs = isTerminal
+    const serverCreatedAtMs = finitePositiveMs(record.createdAtMs)
+    const createdAtMs = serverCreatedAtMs ?? local?.createdAtMs ?? nowMs
+    const serverUpdatedAtMs =
+      finitePositiveMs(record.updatedAtMs) ?? finitePositiveMs(record.completedAtMs)
+    const updatedAtMs = serverUpdatedAtMs ?? local?.updatedAtMs ?? createdAtMs
+    const serverIsTerminal = isRelayJobTerminalState(record.state)
+    const completedAtMs = serverIsTerminal
       ? (finitePositiveMs(record.completedAtMs) ?? local?.completedAtMs ?? updatedAtMs)
       : undefined
-    const job: DirectDmRelayJobView = {
+    const serverJob: DirectDmRelayJobView = {
       jobId: record.jobId,
       conversationId: record.conversationId ?? conversationId,
       sourceMessageId: record.sourceMessageId ?? local?.sourceMessageId,
@@ -414,8 +429,8 @@ export function reconcileRelayJobsWithServer(params: {
       state: record.state,
       jobPurpose: record.jobPurpose ?? local?.jobPurpose,
       sessionKind: record.sessionKind ?? local?.sessionKind,
-      progressPhase: isTerminal ? undefined : local?.progressPhase,
-      progressPreview: isTerminal ? undefined : local?.progressPreview,
+      progressPhase: serverIsTerminal ? undefined : local?.progressPhase,
+      progressPreview: serverIsTerminal ? undefined : local?.progressPreview,
       platformApprovalRef: record.platformApprovalRef ?? local?.platformApprovalRef,
       cancellationOutcome: record.cancellationOutcome ?? local?.cancellationOutcome,
       errorCode: record.errorCode ?? local?.errorCode,
@@ -428,7 +443,49 @@ export function reconcileRelayJobsWithServer(params: {
       completedAtMs,
       promptPreview: local?.promptPreview
     }
-    reconciled.push(normalizeExpiredInFlightJob(job, nowMs))
+
+    if (local) {
+      const localIsTerminal = isRelayJobTerminalState(local.state)
+      const localVersionMs = local.updatedAtMs ?? local.completedAtMs ?? local.createdAtMs
+      const serverVersionMs = serverUpdatedAtMs ?? serverCreatedAtMs ?? 0
+      const keepLocal =
+        // Never regress a known terminal job back into an in-flight state from an older GET snapshot.
+        (localIsTerminal && !serverIsTerminal) ||
+        // Never let an older snapshot overwrite a newer live state (e.g. WS update during GET).
+        (serverVersionMs > 0 && localVersionMs > serverVersionMs && (localIsTerminal || !serverIsTerminal)) ||
+        // If touched live during the request and the server snapshot omitted timestamps while still non-terminal, keep local.
+        (Boolean(touchedJobIdsDuringRequest?.has(local.jobId)) && !serverIsTerminal && serverVersionMs === 0) ||
+        // Never overwrite `completed` with another terminal state at an older or equal timestamp.
+        (local.state === 'completed' &&
+          serverJob.state !== 'completed' &&
+          (serverVersionMs === 0 || serverVersionMs <= localVersionMs))
+
+      if (keepLocal) {
+        reconciled.push({
+          ...local,
+          createdAtMs: serverCreatedAtMs !== undefined ? Math.min(local.createdAtMs, serverCreatedAtMs) : local.createdAtMs,
+          sourceMessageId: local.sourceMessageId ?? serverJob.sourceMessageId,
+          replyMessageId: local.replyMessageId ?? serverJob.replyMessageId,
+          targetRouteKey: local.targetRouteKey || serverJob.targetRouteKey,
+          targetDisplayName: local.targetDisplayName ?? serverJob.targetDisplayName,
+          deadlineAtMs: local.deadlineAtMs ?? serverJob.deadlineAtMs,
+          expiresAtMs: local.expiresAtMs ?? serverJob.expiresAtMs
+        })
+        continue
+      }
+    }
+
+    reconciled.push(serverJob)
+  }
+
+  // Preserve any job created or updated via live WS / local send / cancel while the GET was in flight
+  // even if the older server snapshot did not include it yet.
+  if (touchedJobIdsDuringRequest && touchedJobIdsDuringRequest.size > 0) {
+    for (const local of existingJobs) {
+      if (!seenServerIds.has(local.jobId) && touchedJobIdsDuringRequest.has(local.jobId)) {
+        reconciled.push(local)
+      }
+    }
   }
 
   return sortAndBoundRelayJobs(reconciled)

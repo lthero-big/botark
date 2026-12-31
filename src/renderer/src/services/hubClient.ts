@@ -2188,7 +2188,7 @@ export async function fetchHubConversationRelayJobs(
   auth: HubAuthParams,
   conversationId: string
 ): Promise<readonly HubConversationRelayJobRecord[]> {
-  const response = await requestAuthedJson<{ ok?: boolean; jobs?: HubConversationRelayJobRecord[] }>(
+  const response = await requestAuthedJson<{ ok?: boolean; jobs?: unknown }>(
     auth,
     `${auth.endpointUrl}/api/hub/v1/conversations/${encodeURIComponent(conversationId)}/relay-jobs`,
     {
@@ -2199,7 +2199,22 @@ export async function fetchHubConversationRelayJobs(
       }
     }
   )
-  return Array.isArray(response?.jobs) ? response.jobs : []
+  if (!response || typeof response !== 'object' || !Array.isArray(response.jobs)) {
+    throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态响应格式异常')
+  }
+  for (const item of response.jobs) {
+    if (
+      !item ||
+      typeof item !== 'object' ||
+      typeof (item as { jobId?: unknown }).jobId !== 'string' ||
+      !(item as { jobId: string }).jobId.trim() ||
+      typeof (item as { state?: unknown }).state !== 'string' ||
+      !(item as { state: string }).state.trim()
+    ) {
+      throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态条目格式异常')
+    }
+  }
+  return response.jobs as HubConversationRelayJobRecord[]
 }
 
 export async function cancelHubRelayJob(
