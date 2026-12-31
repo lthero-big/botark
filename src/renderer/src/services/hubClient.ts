@@ -1306,7 +1306,6 @@ export async function loginWithHubUser(
     readonly username: string
     readonly password: string
     readonly deviceName: string
-    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
     readonly tenantId?: string
     readonly refreshTransport?: HubRefreshTransport
   },
@@ -1318,7 +1317,8 @@ export async function loginWithHubUser(
     username: input.username.trim(),
     password: input.password,
     deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
-    platform: input.platform ?? 'web',
+    // On desktop the main process fills in the real one.
+    ...(desktopBridge ? {} : { platform: 'web' }),
     ...(input.tenantId ? { tenantId: input.tenantId } : {}),
     ...(useCookieTransport ? { refreshTransport: 'cookie' as const } : {})
   }
@@ -1669,7 +1669,6 @@ export async function completeHubPairing(
   input: {
     readonly pairingToken: string
     readonly deviceName: string
-    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
     readonly refreshTransport?: HubRefreshTransport
   },
   desktopHubId?: string
@@ -1679,7 +1678,8 @@ export async function completeHubPairing(
   const payload = {
     pairingToken: input.pairingToken.trim(),
     deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
-    platform: input.platform ?? 'web',
+    // On desktop the main process fills in the real one.
+    ...(desktopBridge ? {} : { platform: 'web' }),
     ...(useCookieTransport ? { refreshTransport: 'cookie' as const } : {})
   }
   if (desktopBridge) {

@@ -5507,7 +5507,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           {
             pairingToken,
             deviceName,
-            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
             ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
           },
           profile.hubId
@@ -5699,7 +5698,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                 username: input.username,
                 password: input.password,
                 deviceName: input.deviceName,
-                platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
                 ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
               },
               profile.hubId

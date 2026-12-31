@@ -467,7 +467,7 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     const paired = await completeHubPairing(
       'http://127.0.0.1:18852',
       0,
-      { pairingToken: 'pt_123', deviceName: 'Desktop', platform: 'linux' },
+      { pairingToken: 'pt_123', deviceName: 'Desktop' },
       'hub_rust_18852'
     )
     expect(paired.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
@@ -476,11 +476,14 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     const loggedIn = await loginWithHubUser(
       'http://127.0.0.1:18852',
       0,
-      { username: 'alice', password: 'pw', deviceName: 'Desktop', platform: 'linux' },
+      { username: 'alice', password: 'pw', deviceName: 'Desktop' },
       'hub_rust_18852'
     )
     expect(loggedIn.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
     expect(fetchSpy).not.toHaveBeenCalled()
+    for (const [request] of (bridge.proxyRequest as ReturnType<typeof vi.fn>).mock.calls) {
+      expect(request.body).not.toHaveProperty('platform') // The main process knows it.
+    }
 
     // 2. Unavailable safeStorage: new login/pairing MUST fail closed (never fall back to plaintext localStorage)
     const { bridge: brokenBridge } = makeFakeBridge({ storageAvailable: false })
@@ -490,7 +493,7 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
       completeHubPairing(
         'http://127.0.0.1:18852',
         0,
-        { pairingToken: 'pt_123', deviceName: 'Desktop', platform: 'linux' },
+        { pairingToken: 'pt_123', deviceName: 'Desktop' },
         'hub_rust_18852'
       )
     ).rejects.toThrow(/safeStorage/)
@@ -498,7 +501,7 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
       loginWithHubUser(
         'http://127.0.0.1:18852',
         0,
-        { username: 'alice', password: 'pw', deviceName: 'Desktop', platform: 'linux' },
+        { username: 'alice', password: 'pw', deviceName: 'Desktop' },
         'hub_rust_18852'
       )
     ).rejects.toThrow(/safeStorage/)

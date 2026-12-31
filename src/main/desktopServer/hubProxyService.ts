@@ -32,6 +32,13 @@ interface CachedClockOffset {
   readonly updatedAtMs: number
 }
 
+export type DesktopLoginPlatform = 'mac' | 'windows' | 'linux'
+
+/** The platform a login record gets. The Hub only lets Mac logins be the source of management data. */
+export function desktopLoginPlatform(platform: NodeJS.Platform = process.platform): DesktopLoginPlatform {
+  return platform === 'darwin' ? 'mac' : platform === 'win32' ? 'windows' : 'linux'
+}
+
 const MAX_CLOCK_OFFSET_MS = 5 * 60_000
 const CLOCK_OFFSET_TTL_MS = 5 * 60_000
 
@@ -99,15 +106,18 @@ function extractErrorEnvelope(
 export class DesktopHubProxyService {
   private readonly store: DesktopServerProfileStore
   private readonly now: () => number
+  private readonly platform: DesktopLoginPlatform
   private readonly inFlight = new Set<TrackedInFlightRequest>()
   private readonly clockOffsets = new Map<string, CachedClockOffset>()
 
   constructor(options: {
     readonly store: DesktopServerProfileStore
     readonly now?: () => number
+    readonly platform?: NodeJS.Platform
   }) {
     this.store = options.store
     this.now = options.now ?? Date.now
+    this.platform = desktopLoginPlatform(options.platform)
   }
 
   getClockOffsetMs(hubId: string): number {
@@ -257,9 +267,7 @@ export class DesktopHubProxyService {
           'x-hub-timestamp': String(this.replayTimestampMs(hubId)),
           'x-hub-nonce': 'hubn_' + randomBytes(16).toString('hex')
         },
-        body: kind === 'logout' ? {} : kind === 'oauth/exchange' ? {
-          ...fields, platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux'
-        } : fields
+        body: kind === 'logout' ? {} : fields
       }, true, expectedEndpoint, signal)
 
     let response = await sendAttempt()
@@ -423,7 +431,8 @@ export class DesktopHubProxyService {
         path: pathCheck.value.normalizedPathWithQuery,
         method: methodCheck.value,
         headers: outboundHeaders,
-        jsonBody: input.body,
+        // Whatever the renderer says, a login from here is a login from this machine.
+        jsonBody: issuesSession ? { ...input.body, platform: this.platform } : input.body,
         responseType: input.responseType,
         signal: tracked.controller.signal,
         timeoutMs: input.timeoutMs
