@@ -28,8 +28,13 @@ const AUTOMATION = '每日早报 MARKERAUTO7f3a'
 const shots = process.env.BOTARK_E2E_SCREENSHOT_DIR
 const wait = (check, timeout = 20_000) => vi.waitFor(check, { timeout, interval: 100 })
 
-let dir, run, hub, chrome, page, manager, service, endpointUrl, hubLog = ''
+let dir, run, hub, startHub, operator, chrome, page, manager, service, endpointUrl, hubLog = ''
 const pageErrors = []
+/** Everything the browser got over its live connection, and every refusal of the Hub. */
+const frames = []
+const refusals = []
+/** Lets the pause between two uploads pass. */
+let skew = 0
 
 async function api(path, auth, body) {
   const response = await fetch(endpointUrl + '/api/hub/v1/' + path, {
@@ -42,7 +47,9 @@ async function api(path, auth, body) {
     },
     body: body && JSON.stringify(body),
   })
-  return { status: response.status, body: await response.json() }
+  const answer = { status: response.status, body: await response.json() }
+  if (!response.ok) refusals.push(JSON.stringify(answer))
+  return answer
 }
 const text = () => page.eval('document.body.innerText')
 const click = async (selector) => {
@@ -64,6 +71,52 @@ const fill = (selector, value) => page.eval(`(() => {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)})
   input.dispatchEvent(new Event('input', { bubbles: true }))
 })()`)
+/** Buttons narrower or lower than a finger needs. There has to be at least one button. */
+async function expectTouchable(selector) {
+  const sizes = JSON.parse(await page.eval(`JSON.stringify([...document.querySelectorAll(${JSON.stringify(selector)})]
+    .map((b) => { const { width, height } = b.getBoundingClientRect(); return [b.innerText, width, height] }))`))
+  expect(sizes.length, selector).toBeGreaterThan(0)
+  expect(sizes.filter(([, width, height]) => width < 44 || height < 44), selector).toEqual([])
+  return sizes.length
+}
+/** Titles are nowhere but on the page: not in the browser, on the live connection, in a refusal, in the log or readable on a disk. */
+async function expectNoTraces(when) {
+  const stored = await page.eval(`(async () => {
+    const found = [JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage })]
+    for (const { name } of await indexedDB.databases()) {
+      const db = await new Promise((ok, no) => { const r = indexedDB.open(name); r.onsuccess = () => ok(r.result); r.onerror = no })
+      for (const table of db.objectStoreNames) {
+        found.push(JSON.stringify(await new Promise((ok, no) => {
+          const r = db.transaction(table).objectStore(table).getAll(); r.onsuccess = () => ok(r.result); r.onerror = no
+        })))
+      }
+      db.close()
+    }
+    for (const name of await caches.keys()) {
+      for (const response of await (await caches.open(name)).matchAll()) found.push(await response.text())
+    }
+    return found.join('\\n')
+  })()`)
+  expect(stored.length).toBeGreaterThan(2)
+  const places = { stored, frames: frames.join('\n'), refusals: refusals.join('\n'), hubLog }
+  for (const [place, content] of Object.entries(places)) expect(content.includes('MARKER'), `${place}, ${when}`).toBe(false)
+  // Of the Mac only the file of this feature: the login itself is kept elsewhere.
+  expect(readFileSync(join(dir, 'manage-sync.json')).includes('MARKER'), `Mac, ${when}`).toBe(false)
+  for (const root of ['data', 'manage', 'anchor']) {
+    for (const entry of readdirSync(join(dir, root), { recursive: true, withFileTypes: true })) {
+      if (!entry.isFile()) continue
+      let content
+      try {
+        content = readFileSync(join(entry.parentPath, entry.name))
+      } catch (error) {
+        // The Hub is running and may just have replaced it.
+        if (error.code === 'ENOENT') continue
+        throw error
+      }
+      expect(content.includes('MARKER'), `${entry.name}, ${when}`).toBe(false)
+    }
+  }
+}
 async function shoot(name) {
   await new Promise((done) => setTimeout(done, 700))
   if (shots) await page.screenshot(join(shots, name + '.png'))
@@ -91,15 +144,18 @@ beforeAll(async () => {
     BOTARK_HUB_MANAGE_PERMIT_DIR: run + '-permit',
   }
   const data = ['--data-dir', join(dir, 'data')]
-  const operator = (verb) => execFileSync('sudo', [
+  operator = (verb) => execFileSync('sudo', [
     'env', ...Object.entries(env).map(([key, value]) => `${key}=${value}`), bin, 'manage', verb, ...data,
   ])
   execFileSync(bin, ['admin', 'bootstrap', ...data, '--hub-id', hubId, '--username', username, '--email', 'view@ci.invalid'],
     { env, input: 'ViewAdminPass!2026\n' })
   operator('reset')
-  hub = spawn(bin, ['serve', ...data, '--host', '127.0.0.1', '--port', String(port), '--web-dist', resolve('dist/web')], { env })
-  for (const stream of [hub.stdout, hub.stderr]) stream.on('data', (chunk) => { hubLog += chunk })
-  await wait(async () => expect((await fetch(endpointUrl + '/api/hub/v1/health')).ok).toBe(true))
+  startHub = async () => {
+    hub = spawn(bin, ['serve', ...data, '--host', '127.0.0.1', '--port', String(port), '--web-dist', resolve('dist/web')], { env })
+    for (const stream of [hub.stdout, hub.stderr]) stream.on('data', (chunk) => { hubLog += chunk })
+    await wait(async () => expect((await fetch(endpointUrl + '/api/hub/v1/health')).ok).toBe(true))
+  }
+  await startHub()
   const setup = await loginAs(endpointUrl, { username, password: 'ViewAdminPass!2026', deviceName: 'setup', platform: 'cli' })
   await api('auth/password/change', setup, { currentPassword: 'ViewAdminPass!2026', newPassword: password })
   operator('confirm-boot')
@@ -110,6 +166,9 @@ beforeAll(async () => {
   page = new CdpClient(started.pageWsUrl)
   await page.connect()
   page.on('Runtime.exceptionThrown', ({ exceptionDetails: e }) => pageErrors.push(e.exception?.description ?? e.text))
+  page.on('Network.webSocketFrameReceived', ({ response }) => frames.push(response.payloadData))
+  page.on('Network.webSocketFrameSent', ({ response }) => frames.push(response.payloadData))
+  await page.send('Network.enable')
   await page.send('Page.enable')
   await page.send('Runtime.enable')
   await page.send('Page.addScriptToEvaluateOnNewDocument', {
@@ -196,6 +255,7 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
       return enabled && hub && accountId ? { hubId: hub, accountId, nodeId: node } : undefined
     },
     timestampMs: () => Date.now(),
+    now: () => Date.now() + skew,
     binding: () => undefined,
     identity: async () => 'synthetic-user',
     readList: async (kind) => kind === 'tasks' ? tasks : kind === 'automations'
@@ -225,8 +285,8 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
   // A login recorded by an older version: the reason is given, and nothing can be allowed.
   await connect(old)
   await wait(async () => expect((await service.getState(ref)).block).toBe('relogin'))
-  await service.preview(ref)
-  expect(await service.allow(ref, ['dev-any'])).toEqual({ ok: false, code: 'relogin' })
+  const allow = async (devices) => service.allow(ref, devices, (await service.preview(ref)).previewId)
+  expect(await allow(['dev-any'])).toEqual({ ok: false, code: 'relogin' })
   await api('auth/logout', old, {})
   const mac = await login('mac', '家里的 Mac')
   await connect(mac)
@@ -249,7 +309,8 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
   const other = await login('web', '另一个浏览器')
   const preview = await service.preview(ref)
   expect(JSON.stringify(preview)).toContain(TASK)
-  expect(await service.allow(ref, [browser.deviceId])).toEqual({ ok: true })
+  expect(await service.allow(ref, [browser.deviceId], preview.previewId)).toEqual({ ok: true })
+  expect(await service.allow(ref, [browser.deviceId], preview.previewId)).toEqual({ ok: false, code: 'preview_required' })
   await wait(async () => expect(await text()).toContain(TASK), 40_000)
   expect(await text()).toContain('最后更新')
   await shoot('02-wide-tasks')
@@ -267,14 +328,29 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
   await wait(async () => expect(await text()).not.toContain(AUTOMATION), 3_000)
   // The login itself goes on.
   expect(await page.eval(`Boolean(document.querySelector('[data-testid="chat-composer-input"]'))`)).toBe(true)
-  await service.preview(ref)
-  expect(await service.allow(ref, [browser.deviceId])).toEqual({ ok: true })
+  await expectNoTraces('withdrawn')
+  expect(await allow([browser.deviceId])).toEqual({ ok: true })
   await wait(async () => expect(await text()).toContain(AUTOMATION), 40_000)
 
   // --- a failed read keeps what is there ---
   tasks = { state: 'failed' }
   await click('[data-tab="tasks"]')
-  await wait(async () => expect(await text()).toContain(TASK))
+  skew += 61_000
+  service.noteFlag(hubId, mac.accountId, 'lost')
+  service.noteFlag(hubId, mac.accountId, false)
+  await wait(async () => expect(await text()).toContain('更新失败'), 40_000)
+  expect(await text()).toContain(TASK)
+  await expectNoTraces('failed read')
+
+  // --- the Hub loses power ---
+  hub.kill('SIGKILL')
+  await new Promise((done) => hub.once('exit', done))
+  await startHub()
+  if (!(await api('manage/status', mac)).body.open) operator('confirm-boot')
+  await wait(async () => expect((await api('manage/status', mac)).body.open).toBe(true))
+  expect((await api('manage/copies/read', other, { scope: { ...scopes[0].scope, bot: 'unknown' } })).status).toBeGreaterThanOrEqual(400)
+  await wait(async () => expect(await text()).toContain(TASK), 90_000)
+  await expectNoTraces('after a crash')
 
   // --- the Mac is off ---
   service.stop()
@@ -289,50 +365,32 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
   await page.waitFor(`Boolean(document.querySelector('[data-testid="manage-open-tasks"], [data-testid="manage-detail-tasks"]'))`, 'phone page')
   await page.eval(`document.querySelector('[data-testid="manage-detail-tasks"] button')?.click()`)
   await page.waitFor(`Boolean(document.querySelector('[data-testid="manage-open-tasks"]'))`, 'sections')
+  await expectTouchable('[data-testid^="manage-open-"]')
   await shoot('05-phone-sections')
+  await click('[data-testid="manage-open-automations"]')
+  await wait(async () => expect(await text()).toContain(AUTOMATION))
+  await expectTouchable('[data-testid="manage-detail-automations"] button')
+  await page.eval(`document.querySelector('[data-testid="manage-detail-automations"] button').click()`)
   await click('[data-testid="manage-open-tasks"]')
   await wait(async () => expect(await text()).toContain(TASK))
   expect(await page.eval('document.documentElement.scrollWidth - window.innerWidth')).toBeLessThanOrEqual(0)
-  const small = await page.eval(`[...document.querySelectorAll('[data-testid="manage-detail-tasks"] button')]
-    .filter((b) => b.getBoundingClientRect().height < 44).length`)
-  expect(small).toBe(0)
+  await expectTouchable('[data-testid="manage-detail-tasks"] button')
   await shoot('06-phone-mac-offline')
 
-  // --- nothing of it is stored in the browser, in the log or readable on the disk of the Hub ---
-  const stored = await page.eval(`(async () => {
-    const found = [JSON.stringify({ ...localStorage }), JSON.stringify({ ...sessionStorage })]
-    for (const { name } of await indexedDB.databases()) {
-      const db = await new Promise((ok, no) => { const r = indexedDB.open(name); r.onsuccess = () => ok(r.result); r.onerror = no })
-      for (const table of db.objectStoreNames) {
-        found.push(JSON.stringify(await new Promise((ok, no) => {
-          const r = db.transaction(table).objectStore(table).getAll(); r.onsuccess = () => ok(r.result); r.onerror = no
-        })))
-      }
-      db.close()
-    }
-    for (const name of await caches.keys()) {
-      for (const response of await (await caches.open(name)).matchAll()) found.push(await response.text())
-    }
-    return found.join('\\n')
-  })()`)
-  expect(stored.length).toBeGreaterThan(2)
-  expect(stored).not.toMatch(/MARKER(TASK|AUTO)7f3a/)
-  expect(hubLog).not.toMatch(/MARKER(TASK|AUTO)7f3a/)
-  for (const root of ['data', 'manage', 'anchor']) {
-    for (const entry of readdirSync(join(dir, root), { recursive: true, withFileTypes: true })) {
-      if (!entry.isFile()) continue
-      expect(readFileSync(join(entry.parentPath, entry.name)).includes('MARKER'), entry.name).toBe(false)
-    }
-  }
+  expect(frames.length).toBeGreaterThan(0)
+  expect(refusals.length).toBeGreaterThan(0)
+  await expectNoTraces('Mac offline')
 
   // --- stop and delete from the phone, with the Mac still off ---
   expect(await clickText('停用并清除副本')).toBe(true)
   await wait(async () => expect(await text()).toContain('重新开启需要在 Mac 上操作'))
+  expect(await expectTouchable('[data-testid="manage-stop"] button')).toBe(2)
   await shoot('07-phone-stop')
   expect(await clickText('停用并清除')).toBe(true)
   await wait(async () => expect(await text()).toContain('还没有开启'))
   expect(await text()).not.toContain(TASK)
   await shoot('08-phone-deleted')
   expect((await api('manage/grants', mac)).body.scopes).toEqual([])
+  await expectNoTraces('deleted')
   expect(pageErrors).toEqual([])
-}, 300_000)
+}, 420_000)
