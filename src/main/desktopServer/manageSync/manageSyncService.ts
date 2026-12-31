@@ -721,7 +721,7 @@ export class ManageSyncService {
         const hub = allowed.get(this.slotKey(share, type))
         if (!hub) continue
         const slot = this.slot(share, type)
-        if (slot.upload && !(await this.finish(connection, share, type, hub, slot, retry))) continue
+        if (slot.upload && !(await this.finish(connection, share, hub, slot, retry))) continue
         const by = requested.get(hub.epoch)
         if (!by && !slot.dirty && !everything) continue
         const wait = slot.sentAt + UPLOAD_COOLDOWN_MS - this.now()
@@ -761,7 +761,7 @@ export class ManageSyncService {
         if (result !== 'needed') continue
         const slot = this.slot(share, type)
         slot.upload = this.prepare(hub.epoch, content, requested.get(hub.epoch))
-        await this.finish(connection, share, type, hub, slot, retry)
+        await this.finish(connection, share, hub, slot, retry)
       }
     }
     if (everything) this.nextCheckAt = this.now() + CHECK_INTERVAL_MS
@@ -782,7 +782,7 @@ export class ManageSyncService {
 
   /** Sends or continues the upload of a slot. False if something newer has to wait. */
   private async finish(
-    connection: Connection, share: ManageShare, type: ManageDataType, hub: HubScope, slot: Slot,
+    connection: Connection, share: ManageShare, hub: HubScope, slot: Slot,
     retry: (ms: number) => void
   ): Promise<boolean> {
     for (let attempt = 0; slot.upload && attempt < 3; attempt++) {

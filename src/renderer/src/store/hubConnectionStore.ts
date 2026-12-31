@@ -1,7 +1,9 @@
 import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
+import { getBridge } from '@/lib/bridge'
 import { emitManageNotice } from '@/services/manageClient'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
+import { MANAGE_CAPABILITY } from '@shared/manageSync'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
@@ -6155,7 +6157,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         }
       })
       if (!confirmed) {
-        pushNotice('warning', '本机已退出，服务端未确认撤销。请联网后在设备管理中检查并撤销该会话。')
+        // Copies shared from this Mac stay visible until the Hub hears of the logout.
+        const copies = getBridge()?.manageSharing && profile.capabilities?.includes(MANAGE_CAPABILITY)
+          ? '如果开启过「在其他设备上查看」，服务器上的副本会在这台 Mac 重新联网后删除；一直不联网时，最长保留 30 天。'
+          : ''
+        pushNotice('warning', `本机已退出，服务端未确认撤销。请联网后在设备管理中检查并撤销该会话。${copies}`)
         return false
       }
       pushNotice('success', '已安全退出登录，当前短期令牌已撤销并断开实时 WS 连接。')
