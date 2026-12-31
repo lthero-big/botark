@@ -147,7 +147,16 @@ it('keeps a login, and says so, when the withdrawal of what it shares could not 
   expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: true })
   expect(store.getProfile(ref.hubId)).toBeTruthy()
 
+  // Noted, but then the file with the logins cannot be written.
   saving.mockResolvedValue(undefined)
+  const writing = vi.spyOn(store as never, 'writeCredentialStore' as never)
+  for (const attempt of [() => clear(validEvent, ref), () => remove(validEvent, ref.hubId)]) {
+    writing.mockRejectedValueOnce(new Error('EACCES') as never)
+    await expect(attempt()).rejects.toThrow('EACCES')
+    expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: true })
+    expect(store.getProfile(ref.hubId)).toBeTruthy()
+  }
+
   const done = vi.spyOn(ManageSyncService.prototype, 'hubLogoutDone')
   await clear(validEvent, ref)
   expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: false })

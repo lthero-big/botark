@@ -389,9 +389,18 @@ export class DesktopServerProfileStore {
       const cleanId = hubId.trim()
       const disk = this.readDisk()
       const exists = disk.profiles.some((p) => p.hubId === cleanId)
-      if (!exists) {
-        return { ok: false, hubId: cleanId, purgedNamespaces: [] }
+
+      // The logins first: if that fails, the server is still listed and it can be tried again.
+      const credStore = this.readCredentialStore()
+      const purgedNamespaces: HubAccountNamespaceKey[] = []
+      for (const [key, entry] of Object.entries(credStore)) {
+        if (entry?.hubId === cleanId || key.startsWith(`${cleanId}::`)) {
+          delete credStore[key]
+          purgedNamespaces.push(key as HubAccountNamespaceKey)
+        }
       }
+      if (purgedNamespaces.length) await this.writeCredentialStore(credStore)
+      if (!exists) return { ok: false, hubId: cleanId, purgedNamespaces }
 
       const nextProfiles = disk.profiles.filter((p) => p.hubId !== cleanId)
       const clearActive = disk.activeHubId === cleanId
@@ -401,20 +410,6 @@ export class DesktopServerProfileStore {
         activeAccountId: clearActive ? null : disk.activeAccountId,
         profiles: nextProfiles
       })
-
-      const credStore = this.readCredentialStore()
-      const purgedNamespaces: HubAccountNamespaceKey[] = []
-      let mutatedCreds = false
-      for (const [key, entry] of Object.entries(credStore)) {
-        if (entry?.hubId === cleanId || key.startsWith(`${cleanId}::`)) {
-          delete credStore[key]
-          purgedNamespaces.push(key as HubAccountNamespaceKey)
-          mutatedCreds = true
-        }
-      }
-      if (mutatedCreds) {
-        await this.writeCredentialStore(credStore)
-      }
 
       return { ok: true, hubId: cleanId, purgedNamespaces }
     })

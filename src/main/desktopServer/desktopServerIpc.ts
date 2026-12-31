@@ -258,7 +258,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       nativeSocket.reset({ hubId: cleanHubId })
       const activeNode = nodeManager.getStatus()
       if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
-        await nodeManager.setOffline('hub_profile_removed')
+        await nodeManager.setOffline('hub_profile_removed').catch(() => undefined)
       }
       return store.removeProfile(cleanHubId)
     })
@@ -370,7 +370,7 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       const activeNode = nodeManager.getStatus()
       if (activeNode.hubId === hubId && activeNode.accountId === accountId) {
         getRelaySessionStore().setBindings([], new Set())
-        await nodeManager.setOffline('session_cleared')
+        await nodeManager.setOffline('session_cleared').catch(() => undefined)
       }
       return store.clearSession(ref)
     })
