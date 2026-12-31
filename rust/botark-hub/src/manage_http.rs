@@ -145,7 +145,7 @@ struct Withdraw {
 async fn withdraw(State(state): State<AppState>, body: Body) -> HubResult<Response> {
     let w: Withdraw = parse(body)?;
     state.hub.manage_withdraw(&w.hub_id, &w.ticket)?;
-    ok(json!({ "ok": true }))
+    ok(json!({ "ok": true, "withdrawn": true }))
 }
 
 async fn begin_upload(

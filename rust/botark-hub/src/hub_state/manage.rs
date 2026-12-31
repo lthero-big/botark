@@ -612,8 +612,10 @@ impl HubEngine {
             checked
         };
         let (version, outdated) = checked?;
-        // Taking away comes first, for all scopes at once; then one write adds the rest. Stopping
-        // in between leaves every scope with the same, smaller list.
+        // Taking away comes first, for all scopes at once; then one write adds the rest. So this
+        // is not all or nothing: stopping in between leaves every scope with the same list, which
+        // holds only the devices that were allowed before and still are to be. The Mac compares it
+        // with what it asked for and tells the user to repeat the change.
         if !outdated.is_empty() {
             self.manage_begin(&mut inner, outdated)?;
             self.manage_end(&mut inner)?;
@@ -638,7 +640,9 @@ impl HubEngine {
         Ok(core.withdraw_ticket(&ctx.tenant_id, &ctx.device_id)?)
     }
 
-    /// Ends the login the ticket names, as its own logout would. Can be repeated.
+    /// Ends the login the ticket names, as its own logout would. Can be repeated. `Ok` means that
+    /// nothing this login shared is left; `WithdrawInvalid` that the ticket names no login and
+    /// nothing was withdrawn. Anything else says neither.
     pub fn manage_withdraw(&self, hub_id: &str, ticket: &str) -> HubResult<()> {
         if hub_id != self.config.hub_id {
             return Err(ManageCode::InvalidRequest.into());
@@ -653,9 +657,24 @@ impl HubEngine {
             devices
                 .find(|d| d.tenant_id == tenant && d.device_id == device)
                 .map(|d| d.owner_id.clone())
-                .ok_or(ManageCode::WithdrawInvalid)?
         };
-        self.revoke_device(&owner, &device, &device, &tenant, false)?;
+        // A login that is not even listed any more has ended as well.
+        if let Some(owner) = owner {
+            self.revoke_device(&owner, &device, &device, &tenant, false)?;
+        }
+        let mut inner = self.inner.write().unwrap();
+        self.manage_end(&mut inner)?;
+        let left = {
+            let mut core = self.manage_core().ok_or(ManageCode::Unsupported)?;
+            // While closed nobody can tell what is still shared.
+            core.ensure_open(inner.security_state.manage_fence)?;
+            let mut scopes = core.scopes().iter();
+            scopes.any(|s| s.key.tenant == tenant && s.source_device == device)
+        };
+        if left {
+            self.manage_begin_device(&mut inner, &tenant, &device)?;
+            self.manage_end(&mut inner)?;
+        }
         Ok(())
     }
 

@@ -210,29 +210,61 @@ async fn several_scopes_change_together() {
     assert_eq!(lab.post(&lab.mac, "/manage/grants", foreign).await.0, 400);
     assert_eq!(viewers(&lab).await, vec![vec![lab.web.device.clone()]; 2]);
 
-    // The power goes at every write of the table while the viewer is replaced.
+    // The power goes at every write of the table while web is replaced by the phone and the
+    // tablet stays. Allowed afterwards: the old list, the tablet alone, or the new list.
+    let tablet = lab.login("web").await;
+    let list = |a: &Login, b: &Login| {
+        let mut ids = vec![a.device.clone(), b.device.clone()];
+        ids.sort();
+        ids
+    };
+    let change = |lab: &Lab, to: &Login| {
+        let mut body = grant_both(lab, to);
+        let also = json!({ "deviceId": tablet.device, "actions": READ });
+        body["grantees"].as_array_mut().unwrap().push(also);
+        body
+    };
+    let (before, wanted) = (list(&lab.web, &tablet), list(&lab.phone, &tablet));
+    let between = vec![tablet.device.clone()];
+    let body = change(&lab, &lab.web);
+    assert_eq!(lab.post(&lab.mac, "/manage/grants", body).await.0, 200);
+    let mut seen = std::collections::BTreeSet::new();
     for nth in 0..4 {
         for stage in [Stage::Before, Stage::Synced] {
             let writes = std::sync::atomic::AtomicUsize::new(0);
             lab.crash.when(move |kind, at| {
                 kind == "grants" && at == stage && writes.fetch_add(1, Ordering::SeqCst) == nth
             });
-            let body = grant_both(&lab, &lab.phone);
+            let body = change(&lab, &lab.phone);
             let (st, _) = lab.post(&lab.mac, "/manage/grants", body).await;
             let cut = lab.crash.happened();
             assert!(cut || st == 200, "{nth} {st}");
             lab.restart().await;
             lab.hub().manage_tick();
-            let after = viewers(&lab).await;
+            let mut after = viewers(&lab).await;
             assert_eq!(after.len(), 2, "{nth} {after:?}");
+            after.iter_mut().for_each(|ids| ids.sort());
             assert_eq!(after[0], after[1], "{nth}");
-            // And the Mac can finish or undo it.
-            let body = grant_both(&lab, &lab.web);
-            let (st, v) = lab.post(&lab.mac, "/manage/grants", body).await;
-            assert_eq!(st, 200, "{v}");
-            assert_eq!(viewers(&lab).await, vec![vec![lab.web.device.clone()]; 2]);
+            let state = match &after[0] {
+                ids if *ids == before => "before",
+                ids if *ids == between => "between",
+                ids if *ids == wanted => "wanted",
+                ids => panic!("{nth} {stage:?} {ids:?}"),
+            };
+            assert!(st != 200 || state == "wanted", "{nth} {state}");
+            seen.insert(state);
+            // Asking again finishes it.
+            for to in [&lab.phone, &lab.web] {
+                let body = change(&lab, to);
+                let (st, v) = lab.post(&lab.mac, "/manage/grants", body).await;
+                assert_eq!(st, 200, "{v}");
+                let mut now = viewers(&lab).await;
+                now.iter_mut().for_each(|ids| ids.sort());
+                assert_eq!(now, vec![list(to, &tablet); 2]);
+            }
         }
     }
+    assert_eq!(seen, ["before", "between", "wanted"].into());
 }
 
 /// What a Mac keeps for a logout the Hub did not hear of: good for that logout, nothing else.
@@ -275,12 +307,18 @@ async fn a_withdraw_ticket_ends_one_login_and_can_do_nothing_else() {
     assert_eq!((st, code(&v)), (400, "manage_invalid_request"), "{v}");
     lab.assert_readable(&lab.web, &scope, b"{\"v\":1}").await;
 
-    // Still good after a restart, and as often as needed.
-    lab.restart().await;
+    // Closed after a power cut: no confirmation, and not called void either.
+    lab.reboot().await;
     let body = json!({ "hubId": HUB, "ticket": ticket });
+    let (st, v) = lab.post(&anyone, "/manage/withdraw", body.clone()).await;
+    assert_eq!((st, code(&v)), (503, "manage_awaiting_confirmation"), "{v}");
+    assert!(v.get("withdrawn").is_none(), "{v}");
+    lab.confirm().unwrap();
+
+    // Still good afterwards, and as often as needed.
     for _ in 0..2 {
         let (st, v) = lab.post(&anyone, "/manage/withdraw", body.clone()).await;
-        assert_eq!(st, 200, "{v}");
+        assert_eq!((st, &v["withdrawn"]), (200, &json!(true)), "{v}");
         assert!(!v.to_string().contains(&lab.mac.device), "{v}");
     }
     lab.assert_unreadable(&lab.web, &scope).await;
