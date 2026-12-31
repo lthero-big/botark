@@ -321,3 +321,67 @@ async fn changes_cannot_be_granted_or_submitted() {
         .await;
     assert_eq!((st, code(&v)), (409, "manage_action_unavailable"), "{v}");
 }
+
+/// Sharing a bot shares the chat with it, not what the owner allowed for the own devices.
+#[tokio::test]
+async fn members_a_bot_is_shared_with_get_nothing() {
+    let lab = Lab::new().await;
+    heartbeat(&lab, &lab.mac, "manage-v1").await;
+    let (user, password) = ("member_r1038", "MemberPass!1038");
+    lab.hub()
+        .create_user(
+            user,
+            password,
+            None,
+            None,
+            Some("acct_r1038_member"),
+            None,
+            Some("member"),
+        )
+        .unwrap();
+    let member = lab.login_as(user, password, "web").await;
+
+    let body = json!({ "name": "Shared", "activate": true });
+    let (st, v) = lab.post(&lab.mac, "/workspaces", body).await;
+    assert_eq!(st, 201, "{v}");
+    let workspace = v["workspace"]["workspaceId"].as_str().unwrap().to_string();
+    let path = format!("/workspaces/{workspace}/invites");
+    let (st, v) = lab
+        .post(&lab.mac, &path, json!({ "singleUseCode": true }))
+        .await;
+    assert_eq!(st, 201, "{v}");
+    let path = format!(
+        "/workspaces/invites/{}/accept",
+        v["invite"]["inviteId"].as_str().unwrap()
+    );
+    let body = json!({ "inviteCode": v["inviteCode"], "activate": true });
+    let (st, v) = lab.post(&member, &path, body).await;
+    assert_eq!(st, 200, "{v}");
+    let body = json!({ "atomic": true, "bots": [{
+        "providerId": "grok", "botId": lab.bots[0].rsplit("::").next(), "displayName": "Grok",
+        "locality": "desktop_local_node", "executionNodeId": NODE, "enabled": true,
+        "visibilityScope": "shared_workspace", "workspaceId": workspace
+    }] });
+    let (st, v) = lab.post(&lab.mac, "/directory/bots/batch", body).await;
+    assert_eq!(st, 201, "{v}");
+    // The bot itself really is shared.
+    let (_, v) = lab.get(&member, "/directory/bots").await;
+    let seen = v["bots"].as_array().unwrap();
+    assert!(
+        seen.iter().any(|b| b["routeKey"] == lab.bots[0].as_str()),
+        "{v}"
+    );
+
+    let scope = scope_of(&lab.bots[0], "tasks");
+    share(&lab, &scope, b"{\"v\":1}").await;
+    lab.assert_unreadable(&member, &scope).await;
+    assert!(copies(&lab, &member).await.is_empty());
+    let (_, v) = lab.get(&member, "/manage/grants").await;
+    assert!(v["scopes"].as_array().unwrap().is_empty(), "{v}");
+    assert_eq!(refresh(&lab, &member, &scope).await.0, 403);
+    // The owner cannot let the member in either, and the member cannot switch it off.
+    assert_eq!(lab.grant(&scope, &[(&member, READ)]).await.0, 400);
+    let body = json!({ "kind": "bot", "bot": lab.bots[0] });
+    lab.post(&member, "/manage/disable", body).await;
+    lab.assert_readable(&lab.web, &scope, b"{\"v\":1}").await;
+}
