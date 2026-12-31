@@ -217,6 +217,7 @@ const bridge: BotHubBridge = {
     authStatus: (accountId) => ipcRenderer.invoke(GROK_CHANNELS.authStatus, accountId),
     getSession: (accountId) => ipcRenderer.invoke(GROK_CHANNELS.getSession, accountId),
     rpc: (request) => ipcRenderer.invoke(GROK_CHANNELS.rpc, request),
+    manage: (request) => ipcRenderer.invoke(GROK_CHANNELS.manage, request),
     onEvent: (listener) => {
       const handler = (_event: unknown, payload: GrokMainEvent) => listener(payload)
       ipcRenderer.on(GROK_CHANNELS.event, handler)

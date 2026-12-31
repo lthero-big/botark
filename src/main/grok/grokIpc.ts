@@ -11,6 +11,7 @@ import { handleDispatchAccountPurged } from '../mcp/dispatchIpc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { cancelAllGrokLogins, cancelGrokLogin, onGrokAuthCaptured, openGrokLoginWindow } from './grokLogin'
 import { getOrCreateGrokMachineId } from './grokMachineId'
+import { handleGrokManage } from './grokManageRuntime'
 import { getGrokMainSessionCoordinator } from './grokMainSessionCoordinator'
 import { runGrokRpc } from './grokRpc'
 import {
@@ -196,6 +197,8 @@ export function registerGrokIpc(): void {
       return sessionFor(accountId)
     }
   )
+
+  ipcMain.handle(GROK_CHANNELS.manage, (_event, request: unknown) => handleGrokManage(request))
 
   ipcMain.handle(GROK_CHANNELS.rpc, async (event, request: unknown) => {
     if (typeof request !== 'object' || request === null) {

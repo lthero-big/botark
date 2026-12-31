@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { GrokRequest } from '../../adapters/grokbot/grokRequests'
 import { extractGrokAgentId, extractGrokAgentIds } from '@shared/grokAgentId'
+import { isGrokManagedWriteMethod } from '@shared/grokManage'
 import {
   GROK_CHANNELS,
   type GrokMainEvent,
@@ -1164,7 +1165,7 @@ async function runGrokRpcOnce(
         if (!request.method || !/^[A-Za-z0-9_]+$/.test(request.method)) {
           throw new Error('Invalid Grok ConnectRPC method name')
         }
-        const data = await client.unary(request.method, request.params ?? {}, request.service)
+        const data = await client.unary(request.method, request.params ?? {}, request.service, signal)
         assertCurrent()
         return { ok: true, data }
       }
@@ -1201,6 +1202,11 @@ export async function runGrokRpc(
   signal?: AbortSignal,
   options?: RunGrokRpcOptions
 ): Promise<GrokRpcResponse> {
+  // Managed writes go only through GrokManageService (single send, strict target, one queue).
+  if (request.op === 'call' && typeof request.method === 'string' && isGrokManagedWriteMethod(request.method)) {
+    return { ok: false, status: 403, code: 'grok_manage_write_only', message: 'This Grok write is only available through the managed write entry' }
+  }
+
   const context: { revision: number; accessToken?: string } = { revision: grokCredentialRevision(request.accountId) }
   const credentialSignal = activeGrokCredentialSignal(request.accountId)
   const scopedSignal = signal ? AbortSignal.any([signal, credentialSignal]) : credentialSignal

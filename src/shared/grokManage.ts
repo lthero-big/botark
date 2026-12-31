@@ -1,0 +1,349 @@
+import { asObj } from './parse'
+
+/**
+ * Contract for the few Grok platform writes BotArk is allowed to make
+ * (complete a task, enable/disable an automation or routine), plus the strict
+ * target parsing they depend on. Display parsing lives in `grokLists.ts` and
+ * must never decide which object gets written.
+ */
+
+export type GrokManageCategory = 'task' | 'automation' | 'routine'
+
+export type GrokManageWriteRequest =
+  | {
+      op: 'grok.task.complete'
+      operationId: string
+      accountId: string
+      agentId: string
+      targetId: string
+      seenDone: boolean
+    }
+  | {
+      op: 'grok.automation.set_enabled'
+      operationId: string
+      accountId: string
+      agentId: string
+      targetId: string
+      category: 'automation' | 'routine'
+      enabled: boolean
+      seenEnabled: boolean
+    }
+
+export interface GrokManageReleaseRequest {
+  op: 'release'
+  accountId: string
+  agentId: string
+  category: GrokManageCategory
+  targetId: string
+}
+
+export type GrokManageRequest = GrokManageWriteRequest | GrokManageReleaseRequest | { op: 'status' }
+
+/** Nothing reached the platform. */
+export const GROK_MANAGE_NOT_SENT_CODES = [
+  'writes_disabled',
+  'invalid_request',
+  'not_authorized',
+  'login_required',
+  'account_changed',
+  'permit_denied',
+  'permit_expired',
+  'system_suspended',
+  'canceled',
+  'timeout_before_send',
+  'proxy_unresolved',
+  'connect_failed',
+  'list_read_failed',
+  'list_format_unknown',
+  'list_incomplete',
+  'target_not_found',
+  'target_ambiguous',
+  'target_id_conflict',
+  'target_state_unknown',
+  'value_changed',
+  'target_locked',
+  'journal_unavailable',
+  'journal_full',
+  'operation_conflict'
+] as const
+export type GrokManageNotSentCode = (typeof GROK_MANAGE_NOT_SENT_CODES)[number]
+
+export type GrokManageCode =
+  | GrokManageNotSentCode
+  | 'ok'
+  | 'already_in_state'
+  | 'platform_rejected'
+  | 'platform_login_required'
+  | 'result_unknown'
+  /** Result unknown, but a later read shows the wanted state (possibly changed elsewhere). */
+  | 'target_state_reached'
+
+/** Fixed codes only: never an error message, response body, title or name. */
+export interface GrokManageResult {
+  outcome: 'succeeded' | 'already_in_state' | 'not_sent' | 'rejected' | 'unknown'
+  code: GrokManageCode
+  /** When a target locked by an unknown result may be released by hand. */
+  releasableAtMs?: number
+}
+
+export type GrokManageResponse =
+  | GrokManageResult
+  | { outcome: 'status'; writesEnabled: boolean }
+  | { outcome: 'released' }
+
+// ---------------- request validation ----------------
+
+const OPERATION_ID = /^[A-Za-z0-9_-]{8,64}$/
+
+function isId(value: unknown): value is string {
+  // eslint-disable-next-line no-control-regex
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\s\u0000-\u001f\u007f]/.test(value)
+}
+
+function hasExactly(raw: Record<string, unknown>, keys: readonly string[]): boolean {
+  const actual = Object.keys(raw)
+  return actual.length === keys.length && keys.every((key) => Object.hasOwn(raw, key))
+}
+
+/** One unexpected field is enough to refuse. */
+export function parseGrokManageRequest(value: unknown): GrokManageRequest | null {
+  const raw = asObj(value)
+  if (!raw) return null
+  if (raw['op'] === 'status') return hasExactly(raw, ['op']) ? { op: 'status' } : null
+  if (!isId(raw['accountId']) || raw['accountId'] === '*' || !isId(raw['agentId']) || !isId(raw['targetId'])) return null
+  const scope = { accountId: raw['accountId'], agentId: raw['agentId'], targetId: raw['targetId'] }
+  const category = raw['category']
+
+  if (raw['op'] === 'release') {
+    if (!hasExactly(raw, ['op', 'accountId', 'agentId', 'category', 'targetId'])) return null
+    if (category !== 'task' && category !== 'automation' && category !== 'routine') return null
+    return { op: 'release', ...scope, category }
+  }
+
+  const operationId = raw['operationId']
+  if (typeof operationId !== 'string' || !OPERATION_ID.test(operationId)) return null
+  if (raw['op'] === 'grok.task.complete') {
+    if (!hasExactly(raw, ['op', 'operationId', 'accountId', 'agentId', 'targetId', 'seenDone'])) return null
+    if (typeof raw['seenDone'] !== 'boolean') return null
+    return { op: 'grok.task.complete', operationId, ...scope, seenDone: raw['seenDone'] }
+  }
+  if (raw['op'] === 'grok.automation.set_enabled') {
+    if (!hasExactly(raw, ['op', 'operationId', 'accountId', 'agentId', 'targetId', 'category', 'enabled', 'seenEnabled'])) return null
+    if (category !== 'automation' && category !== 'routine') return null
+    if (typeof raw['enabled'] !== 'boolean' || typeof raw['seenEnabled'] !== 'boolean') return null
+    return { op: 'grok.automation.set_enabled', operationId, ...scope, category, enabled: raw['enabled'], seenEnabled: raw['seenEnabled'] }
+  }
+  return null
+}
+
+export function grokManageCategory(request: GrokManageWriteRequest): GrokManageCategory {
+  return request.op === 'grok.task.complete' ? 'task' : request.category
+}
+
+/** The state (`done` or `enabled`) the write is meant to produce. */
+export function grokManageDesired(request: GrokManageWriteRequest): boolean {
+  return request.op === 'grok.task.complete' ? true : request.enabled
+}
+
+export function grokManageSeen(request: GrokManageWriteRequest): boolean {
+  return request.op === 'grok.task.complete' ? request.seenDone : request.seenEnabled
+}
+
+// ---------------- fixed call constructors ----------------
+
+export interface GrokManageCall {
+  readonly service: 'aiserver.v1.GrokBotService'
+  readonly method: string
+  readonly body: Readonly<Record<string, string | boolean>>
+}
+
+const SERVICE = 'aiserver.v1.GrokBotService' as const
+
+/** Service, method and shape are constants; the request supplies only IDs and a boolean. */
+export function buildGrokManageWrite(request: GrokManageWriteRequest): GrokManageCall {
+  if (request.op === 'grok.task.complete') {
+    return {
+      service: SERVICE,
+      method: 'MarkGrokBotAgentTaskDone',
+      body: { agent_id: request.agentId, task_id: request.targetId }
+    }
+  }
+  return {
+    service: SERVICE,
+    method: request.category === 'routine' ? 'SetGrokBotAgentRoutineEnabled' : 'SetGrokBotAgentAutomationEnabled',
+    body: { agent_id: request.agentId, automation_id: request.targetId, is_enabled: request.enabled }
+  }
+}
+
+export function buildGrokManageRead(category: GrokManageCategory, agentId: string): GrokManageCall {
+  if (category === 'task') {
+    return { service: SERVICE, method: 'ListGrokBotAgentTasks', body: { agent_id: agentId, include_recently_done: true } }
+  }
+  return {
+    service: SERVICE,
+    method: category === 'routine' ? 'ListGrokBotAgentRoutines' : 'ListGrokBotAgentAutomations',
+    body: { agent_id: agentId }
+  }
+}
+
+const MANAGED_METHODS = new Set([
+  'markgrokbotagenttaskdone',
+  'setgrokbotagentautomationenabled',
+  'setgrokbotagentroutineenabled'
+])
+
+/** These methods are refused by the generic `call` op, whatever service it names. */
+export function isGrokManagedWriteMethod(method: string): boolean {
+  return MANAGED_METHODS.has(method.toLowerCase())
+}
+
+// ---------------- strict target parsing ----------------
+
+const LIST_KEY: Record<GrokManageCategory, string> = { task: 'tasks', automation: 'automations', routine: 'routines' }
+
+/**
+ * Formal outer ID field per category (JSON and proto spelling of one field).
+ * Taken from the write request's parameter names; NOT yet confirmed against a
+ * real response, which is why writes ship disabled.
+ */
+const FORMAL_ID: Record<GrokManageCategory, readonly string[]> = {
+  task: ['taskId', 'task_id'],
+  automation: ['automationId', 'automation_id'],
+  routine: ['automationId', 'automation_id']
+}
+const OTHER_IDS: Record<GrokManageCategory, readonly string[]> = {
+  task: ['id'],
+  automation: ['id'],
+  routine: ['id', 'routineId', 'routine_id']
+}
+
+/** Rows of one category, or null when the payload is not a list we recognize. */
+export function grokManageRows(category: GrokManageCategory, raw: unknown): Record<string, unknown>[] | null {
+  const root = asObj(raw)
+  if (!root) return null
+  const value = root[LIST_KEY[category]]
+  // Proto JSON leaves an empty repeated field out, so `{}` is a real empty list.
+  // Any other object without the list is a shape we do not know.
+  if (value === undefined) return Object.keys(root).every(isGrokPageKey) ? [] : null
+  if (!Array.isArray(value)) return null
+  const rows = value.map(asObj)
+  return rows.every((row) => row !== null) ? (rows as Record<string, unknown>[]) : null
+}
+
+export function isGrokPageKey(key: string): boolean {
+  return /^(?:pagination|page_?info|next_?(?:page_?)?(?:token|cursor)|page_?token|cursor|has_?(?:more|next(?:_?page)?)|total_?(?:count|size)?|truncated)$/i.test(key)
+}
+
+/** True if the response says, in any spelling we know, that more rows exist. */
+export function grokListIsIncomplete(raw: unknown): boolean {
+  const root = asObj(raw)
+  if (!root) return false
+  const page = asObj(root['pagination']) ?? asObj(root['pageInfo']) ?? asObj(root['page_info'])
+  return [root, page].some((source) => source && Object.entries(source).some(([key, value]) => {
+    if (/^(?:has_?(?:more|next(?:_?page)?)|truncated)$/i.test(key)) return value !== false && value != null
+    if (/^next_?(?:page_?)?(?:token|cursor)$/i.test(key)) return value !== '' && value != null
+    return false
+  }))
+}
+
+interface GrokManageRow {
+  /** Valid, conflict-free formal outer ID. */
+  id?: string
+  /** Every ID the row mentions, so a conflicted row still counts as a duplicate. */
+  mentioned: string[]
+  conflict: boolean
+  state?: boolean
+}
+
+function agreed(values: readonly unknown[]): { value?: boolean; conflict: boolean } {
+  const present = values.filter((value) => value !== undefined)
+  if (present.some((value) => typeof value !== 'boolean')) return { conflict: true }
+  const distinct = new Set(present as boolean[])
+  if (distinct.size > 1) return { conflict: true }
+  return { value: [...distinct][0], conflict: false }
+}
+
+const DONE_STATUS = new Set(['DONE', 'COMPLETED', 'COMPLETE'])
+const OPEN_STATUS = new Set(['OPEN', 'TODO', 'PENDING', 'QUEUED', 'ACTIVE', 'RUNNING', 'IN_PROGRESS', 'BLOCKED', 'WAITING', 'PAUSED'])
+
+function taskDoneFromStatus(value: unknown): boolean | null | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') return null
+  const name = value.trim().toUpperCase().replace(/[\s-]+/g, '_').replace(/^.*_(?:STATUS|STATE)_/, '')
+  if (DONE_STATUS.has(name)) return true
+  if (OPEN_STATUS.has(name)) return false
+  return null
+}
+
+export function parseGrokManageRow(category: GrokManageCategory, row: Record<string, unknown>, agentId?: string): GrokManageRow {
+  let conflict = false
+  let nested: Record<string, unknown> | null = null
+  if (category !== 'task') {
+    for (const key of ['recordJson', 'record_json']) {
+      const text = row[key]
+      if (text === undefined || text === '') continue
+      try {
+        nested = typeof text === 'string' ? asObj(JSON.parse(text)) : null
+      } catch {
+        nested = null
+      }
+      if (!nested) conflict = true
+    }
+  }
+
+  const formal = FORMAL_ID[category].map((key) => row[key]).filter((value) => value !== undefined)
+  const others = [
+    ...OTHER_IDS[category].map((key) => row[key]),
+    ...(nested ? [...FORMAL_ID[category], ...OTHER_IDS[category]].map((key) => nested![key]) : [])
+  ].filter((value) => value !== undefined)
+  const all = [...formal, ...others]
+  const mentioned = [...new Set(all.map((value) => (typeof value === 'number' ? String(value) : value)).filter(isId))]
+  if (all.some((value) => !isId(value)) || mentioned.length > 1) conflict = true
+
+  for (const source of [row, nested]) {
+    if (!source) continue
+    for (const key of ['agentId', 'agent_id']) {
+      if (agentId !== undefined && source[key] !== undefined && source[key] !== agentId) conflict = true
+    }
+    for (const key of ['category', 'kind', 'type']) {
+      const declared = source[key]
+      if (typeof declared !== 'string') continue
+      const named = /(?:^|_)(task|automation|routine)$/i.exec(declared.trim())?.[1]?.toLowerCase()
+      if (named && named !== category) conflict = true
+    }
+  }
+
+  let state: boolean | undefined
+  if (category === 'task') {
+    const flag = agreed([row['done'], row['isDone'], row['is_done']])
+    const statuses = [taskDoneFromStatus(row['status']), taskDoneFromStatus(row['state'])]
+    const merged = statuses.includes(null) ? { conflict: true } : agreed([flag.value, ...statuses])
+    if (!flag.conflict && !merged.conflict) state = (merged as { value?: boolean }).value
+  } else {
+    const flag = agreed([row, nested].flatMap((source) =>
+      source ? ['isEnabled', 'is_enabled', 'enabled'].map((key) => source[key]) : []))
+    if (!flag.conflict) state = flag.value
+  }
+
+  return { id: !conflict && formal.length > 0 ? mentioned[0] : undefined, mentioned, conflict, state }
+}
+
+export type GrokManageTarget =
+  | { ok: true; state: boolean }
+  | { ok: false; code: Extract<GrokManageNotSentCode, `list_${string}` | `target_${string}`> }
+
+/** Accept exactly one unambiguous row, or refuse. Never matches by title or position. */
+export function resolveGrokManageTarget(
+  category: GrokManageCategory, raw: unknown, agentId: string, targetId: string
+): GrokManageTarget {
+  const rows = grokManageRows(category, raw)
+  if (!rows) return { ok: false, code: 'list_format_unknown' }
+  if (grokListIsIncomplete(raw)) return { ok: false, code: 'list_incomplete' }
+  const matches = rows.map((row) => parseGrokManageRow(category, row, agentId)).filter((row) => row.mentioned.includes(targetId))
+  if (matches.length === 0) return { ok: false, code: 'target_not_found' }
+  if (matches.length > 1) return { ok: false, code: 'target_ambiguous' }
+  const [target] = matches
+  if (target!.id !== targetId) return { ok: false, code: 'target_id_conflict' }
+  if (target!.state === undefined) return { ok: false, code: 'target_state_unknown' }
+  return { ok: true, state: target!.state }
+}

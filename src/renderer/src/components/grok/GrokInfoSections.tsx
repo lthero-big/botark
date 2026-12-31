@@ -1,6 +1,8 @@
 import { desktopCopy, desktopNotice, useDesktopLocale } from '@/lib/desktopCopy'
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import type { GrokServiceId } from '@shared/ipc'
+import { readGrokList, type GrokAutomationItem, type GrokListItems, type GrokListKind, type GrokListResult } from '@shared/grokLists'
+import type { GrokManageCategory, GrokManageRequest, GrokManageResponse } from '@shared/grokManage'
 import { asObj, str } from '@shared/parse'
 import { adapterRegistry } from '@adapters/registry'
 import { EmptyLine, Section } from '@/components/info/Section'
@@ -9,6 +11,7 @@ import { TextInput } from '@/components/ui/Field'
 import { RefreshButton } from '@/components/muse/RefreshButton'
 import { getBridge } from '@/lib/bridge'
 import { isLocalBotMainSessionAuthorized } from '@/lib/botRouteMapping'
+import { grokListNotice, grokManageNotice } from '@/lib/grokManageCopy'
 import { cleanSidebarError } from '@/lib/sidebarCompat'
 import { useBotStore } from '@/store/botStore'
 import { useHubConnectionStore } from '@/store/hubConnectionStore'
@@ -39,6 +42,121 @@ function readGrok(accountId: string, method: string, params: Record<string, unkn
   })
   pendingReads.set(key, promise)
   return promise
+}
+
+function loadGrokList<K extends GrokListKind>(kind: K, accountId: string, agentId: string): Promise<GrokListResult<GrokListItems[K]>> {
+  return readGrokList(kind, (method) => readGrok(accountId, method, {
+    agent_id: agentId,
+    ...(kind === 'tasks' ? { include_recently_done: true } : {})
+  }))
+}
+
+const listItems = <T,>(result: GrokListResult<T> | undefined): T[] => (result?.state === 'ok' ? result.items : [])
+
+/** A failed refresh keeps the last list on screen, marked as failed, instead of blanking it. */
+function useGrokLists<K extends GrokListKind>(kinds: readonly K[], accountId: string, agentId: string | undefined, connected: boolean) {
+  const kindKey = kinds.join()
+  const [lists, setLists] = useState<{ [P in K]?: GrokListResult<GrokListItems[P]> }>({})
+  const [failed, setFailed] = useState<{ [P in K]?: boolean }>({})
+  const [loading, setLoading] = useState(false)
+  const latest = useRef(0)
+  const refresh = useCallback(async () => {
+    if (!agentId) return
+    const turn = ++latest.current
+    setLoading(true)
+    const results = await Promise.all((kindKey.split(',') as K[]).map(async (kind) => [kind, await loadGrokList(kind, accountId, agentId)] as const))
+    if (turn !== latest.current) return
+    setLists((previous) => {
+      const next = { ...previous }
+      for (const [kind, result] of results) {
+        if (result.state !== 'failed' || !previous[kind]) next[kind] = result
+      }
+      return next
+    })
+    setFailed(Object.fromEntries(results.map(([kind, result]) => [kind, result.state === 'failed'])) as { [P in K]?: boolean })
+    setLoading(false)
+  }, [accountId, agentId, kindKey])
+  useEffect(() => {
+    if (connected) void refresh()
+  }, [refresh, connected])
+  const noticeOf = (kind: K) => grokListNotice(failed[kind] ? { state: 'failed' } : lists[kind])
+  return { lists, loading, refresh, noticeOf }
+}
+
+function ListNotice({ label, text }: { label?: string; text?: string }) {
+  return text ? <p role="status" className="text-[12px] text-status-error">{label ? `${label}: ${text}` : text}</p> : null
+}
+
+async function manageGrok(request: GrokManageRequest): Promise<GrokManageResponse> {
+  const manage = getBridge()?.grok?.manage
+  if (!manage) return { outcome: 'not_sent', code: 'writes_disabled' }
+  // An IPC failure does not prove that nothing was sent.
+  return manage(request).catch(() => ({ outcome: 'unknown', code: 'result_unknown' }) as const)
+}
+
+/** Shared state of the managed writes in one inspector: switch, progress, notice and unlock. */
+function useGrokManage(accountId: string, agentId: string | undefined, refresh: () => Promise<void>) {
+  const [writesEnabled, setWritesEnabled] = useState(false)
+  const [busyId, setBusyId] = useState<string>()
+  const [notice, setNotice] = useState<string>()
+  const [locked, setLocked] = useState<{ category: GrokManageCategory; targetId: string; releasableAtMs: number }>()
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    let live = true
+    void manageGrok({ op: 'status' }).then((status) => {
+      if (live) setWritesEnabled(status.outcome === 'status' && status.writesEnabled)
+    })
+    return () => { live = false }
+  }, [])
+  useEffect(() => {
+    if (!locked) return
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, locked.releasableAtMs - Date.now()) + 50)
+    return () => clearTimeout(timer)
+  }, [locked])
+
+  const run = async (request: Exclude<GrokManageRequest, { op: 'status' }>) => {
+    if (busyId) return
+    setBusyId(request.targetId)
+    setNotice(undefined)
+    setLocked(undefined)
+    try {
+      const response = await manageGrok(request)
+      setNotice(grokManageNotice(response))
+      if ('releasableAtMs' in response && response.releasableAtMs !== undefined) {
+        setNow(Date.now())
+        setLocked({
+          category: request.op === 'grok.task.complete' ? 'task' : request.category,
+          targetId: request.targetId,
+          releasableAtMs: response.releasableAtMs
+        })
+      }
+      await refresh()
+    } finally {
+      setBusyId(undefined)
+    }
+  }
+
+  const banner = (
+    <>
+      {!writesEnabled && (
+        <p className="text-[11px] text-ink-muted">{desktopCopy('标记完成、启用和暂停尚未开放', 'Completing, enabling and pausing are not available yet.')}</p>
+      )}
+      {notice && <p role="status" className="text-[12px] text-ink-secondary">{notice}</p>}
+      {locked && now >= locked.releasableAtMs && agentId && (
+        <div className="flex flex-col items-start gap-1 text-[11.5px] text-ink-secondary">
+          <p>{desktopCopy('之前的请求仍可能稍后生效，并覆盖新的修改。', 'The earlier request may still take effect and overwrite a new change.')}</p>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={Boolean(busyId)}
+            onClick={() => void run({ op: 'release', accountId, agentId, category: locked.category, targetId: locked.targetId })}
+          >{desktopCopy('我已核对，解除锁定', 'I checked it. Unlock')}</Button>
+        </div>
+      )}
+    </>
+  )
+  return { writesEnabled, busyId, run, banner }
 }
 
 function scopeInspector<Props extends { accountId: string; agentId?: string; connected: boolean }>(Inspector: ComponentType<Props>) {
@@ -722,43 +840,12 @@ function GrokSessionsInspector({
   const setSelectedAgent = useBotStore((s) => s.setSelectedAgent)
   const hubScope = useHubConnectionStore((s) => s.getActiveScopedData())
   const mainSessionAuthorized = isLocalBotMainSessionAuthorized(botId, hubScope)
-  const [sessions, setSessions] = useState<
-    Array<{ sessionId: string; kind: string; updatedAtMs: number }>
-  >([])
-  const [loading, setLoading] = useState(false)
+  const { lists, loading, refresh, noticeOf } = useGrokLists(['sessions'], accountId, agentId, connected)
+  const sessions = listItems(lists.sessions)
   const [busy, setBusy] = useState(false)
   const [confirmFresh, setConfirmFresh] = useState(false)
   const [error, setError] = useState<string>()
   const [hint, setHint] = useState<string>()
-
-  const refresh = useCallback(async () => {
-    if (!agentId) return
-    setLoading(true)
-    setError(undefined)
-    try {
-      const raw = await readGrok(accountId, 'ListGrokBotAgentSessions', { agent_id: agentId })
-      const o = asObj(raw) || {}
-      const list = Array.isArray(o['sessions']) ? o['sessions'] : []
-      setSessions(
-        list.map((s) => {
-          const r = asObj(s) || {}
-          return {
-            sessionId: str(r['sessionId'] ?? r['session_id']),
-            kind: str(r['kind'] ?? 'main'),
-            updatedAtMs: Number(r['updatedAtMs'] ?? r['updated_at_ms'] ?? 0)
-          }
-        })
-      )
-    } catch {
-      setSessions([])
-    } finally {
-      setLoading(false)
-    }
-  }, [accountId, agentId])
-
-  useEffect(() => {
-    if (connected) void refresh()
-  }, [refresh, connected])
 
   const startFresh = async () => {
     if (!agentId) return
@@ -805,6 +892,7 @@ function GrokSessionsInspector({
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
+        <ListNotice text={noticeOf('sessions')} />
         {error && <p className="text-status-error">{desktopNotice(error)}</p>}
         {hint && <p className="text-ink-secondary">{desktopNotice(hint)}</p>}
         {confirmFresh && mainSessionAuthorized && (
@@ -864,6 +952,9 @@ function GrokSessionsInspector({
             ))}
           </ul>
         )}
+        {lists.sessions?.state === 'empty' && !noticeOf('sessions') && (
+          <EmptyLine>{desktopCopy("平台没有返回会话记录", "The platform returned no sessions")}</EmptyLine>
+        )}
       </div>
     </Section>
   )
@@ -883,74 +974,16 @@ function GrokTasksAndSubagentsInspector({
   agentId?: string
 }) {
   useDesktopLocale()
-  const [tasks, setTasks] = useState<
-    Array<{ id: string; title: string; status: string; done: boolean }>
-  >([])
-  const [subagents, setSubagents] = useState<Array<{ id: string; title: string; state: string }>>(
-    []
-  )
-  const [loading, setLoading] = useState(false)
+  const { lists, loading, refresh, noticeOf } = useGrokLists(['tasks', 'subagents'], accountId, agentId, connected)
+  const { writesEnabled, busyId, run, banner } = useGrokManage(accountId, agentId, refresh)
+  const tasks = listItems(lists.tasks)
+  const subagents = listItems(lists.subagents)
+  const reallyEmpty = lists.tasks?.state === 'empty' && lists.subagents?.state === 'empty' &&
+    !noticeOf('tasks') && !noticeOf('subagents')
 
-  const refresh = useCallback(async () => {
+  const markDone = (targetId: string) => {
     if (!agentId) return
-    setLoading(true)
-    try {
-      const [tRaw, sRaw] = await Promise.all([
-        readGrok(accountId, 'ListGrokBotAgentTasks', {
-          agent_id: agentId,
-          include_recently_done: true
-        }).catch(() => null),
-        readGrok(accountId, 'ListGrokBotSubagents', { agent_id: agentId }).catch(() => null)
-      ])
-      const tList = Array.isArray(asObj(tRaw)?.['tasks'])
-        ? (asObj(tRaw)!['tasks'] as unknown[])
-        : []
-      setTasks(
-        tList
-          .map((item, idx) => {
-            const r = asObj(item) || {}
-            const st = str(r['status'] ?? r['state'])
-            return {
-              id: str(r['taskId'] ?? r['task_id'] ?? r['id'] ?? idx),
-              title: str(r['title'] ?? r['description'] ?? r['name']),
-              status: st,
-              done: Boolean(r['done'] ?? r['isDone'] ?? /done|completed/i.test(st))
-            }
-          })
-          .filter((x) => x.title)
-      )
-
-      const sList = Array.isArray(asObj(sRaw)?.['subagents'])
-        ? (asObj(sRaw)!['subagents'] as unknown[])
-        : []
-      setSubagents(
-        sList
-          .map((item, idx) => {
-            const r = asObj(item) || {}
-            return {
-              id: str(r['subagentId'] ?? r['subagent_id'] ?? r['sessionId'] ?? idx),
-              title: str(r['title'] ?? r['goal'] ?? r['name'] ?? 'Subagent'),
-              state: str(r['status'] ?? r['activity'] ?? 'running')
-            }
-          })
-          .filter((x) => x.title)
-      )
-    } finally {
-      setLoading(false)
-    }
-  }, [accountId, agentId])
-
-  useEffect(() => {
-    if (connected) void refresh()
-  }, [refresh, connected])
-
-  const markDone = async (taskId: string) => {
-    if (!agentId) return
-    await callGrok(accountId, 'MarkGrokBotAgentTaskDone', {
-      agent_id: agentId,
-      task_id: taskId
-    }).catch(() => undefined)
-    await refresh()
+    void run({ op: 'grok.task.complete', operationId: crypto.randomUUID(), accountId, agentId, targetId, seenDone: false })
   }
 
   return (
@@ -960,12 +993,15 @@ function GrokTasksAndSubagentsInspector({
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2 text-[12px]">
+        <ListNotice label={desktopCopy("后台任务", "Background tasks")} text={noticeOf('tasks')} />
+        <ListNotice label={desktopCopy("子代理", "Subagents")} text={noticeOf('subagents')} />
+        {tasks.length > 0 && banner}
         {subagents.length > 0 && (
           <div className="flex flex-col gap-1">
             <p className="text-[11px] font-medium text-ink-secondary">{desktopCopy("运行中子代理", "Running subagents")}</p>
             {subagents.map((sa) => (
               <div
-                key={sa.id}
+                key={sa.key}
                 className="flex items-center justify-between rounded-md bg-accent-50/60 px-2 py-1 text-[11.5px]"
               >
                 <span className="truncate font-medium text-ink">🤖 {sa.title}</span>
@@ -974,20 +1010,20 @@ function GrokTasksAndSubagentsInspector({
             ))}
           </div>
         )}
-        {tasks.length === 0 && subagents.length === 0 ? (
+        {reallyEmpty ? (
           <EmptyLine>{desktopCopy("当前无运行中任务或子代理", "No running tasks or subagents")}</EmptyLine>
         ) : (
           <ul className="flex flex-col gap-1">
             {tasks.map((task) => (
               <li
-                key={task.id}
+                key={task.key}
                 className="flex items-center justify-between gap-2 rounded-md border border-line bg-surface px-2 py-1.5"
               >
                 <span className={`min-w-0 truncate ${task.done ? 'text-ink-muted line-through' : 'text-ink'}`}>
                   {task.title}
                 </span>
-                {!task.done && (
-                  <Button size="sm" variant="ghost" onClick={() => void markDone(task.id)}>{desktopCopy("完成", "Completed")}</Button>
+                {task.done === false && task.actionId && (
+                  <Button size="sm" variant="ghost" disabled={!writesEnabled || Boolean(busyId)} onClick={() => markDone(task.actionId!)}>{desktopCopy("完成", "Completed")}</Button>
                 )}
               </li>
             ))}
@@ -1012,116 +1048,33 @@ function GrokAutomationsInspector({
   agentId?: string
 }) {
   useDesktopLocale()
-  const [items, setItems] = useState<
-    Array<{
-      id: string
-      name: string
-      schedule: string
-      isEnabled: boolean
-      isRoutine?: boolean
-      prompt?: string
-    }>
-  >([])
-  const [loading, setLoading] = useState(false)
-  const [busyId, setBusyId] = useState<string>()
+  const { lists, loading, refresh, noticeOf } = useGrokLists(['automations', 'routines'], accountId, agentId, connected)
+  const { writesEnabled, busyId: managingId, run, banner } = useGrokManage(accountId, agentId, refresh)
+  const items = [...listItems(lists.automations), ...listItems(lists.routines)]
+  const reallyEmpty = lists.automations?.state === 'empty' && lists.routines?.state === 'empty' &&
+    !noticeOf('automations') && !noticeOf('routines')
+  const [removingId, setRemovingId] = useState<string>()
   const [error, setError] = useState<string>()
+  const busy = Boolean(managingId || removingId)
 
-  const refresh = useCallback(async () => {
-    if (!agentId) return
-    setLoading(true)
-    setError(undefined)
-    try {
-      const [autoRaw, routineRaw] = await Promise.all([
-        readGrok(accountId, 'ListGrokBotAgentAutomations', { agent_id: agentId }).catch(() => null),
-        readGrok(accountId, 'ListGrokBotAgentRoutines', { agent_id: agentId }).catch(() => null)
-      ])
-      const list = Array.isArray(asObj(autoRaw)?.['automations'])
-        ? (asObj(autoRaw)!['automations'] as unknown[])
-        : []
-      const routines = Array.isArray(asObj(routineRaw)?.['routines'])
-        ? (asObj(routineRaw)!['routines'] as unknown[])
-        : []
-      const parsed: typeof items = []
-      const seen = new Set<string>()
-
-      for (const item of list) {
-        const row = asObj(item) || {}
-        let rec = row
-        if (typeof row['recordJson'] === 'string' || typeof row['record_json'] === 'string') {
-          try {
-            rec = {
-              ...row,
-              ...(JSON.parse(str(row['recordJson'] ?? row['record_json'])) as Record<
-                string,
-                unknown
-              >)
-            }
-          } catch {
-            /* ignore */
-          }
-        }
-        const id = str(rec['id'] ?? row['automationId'] ?? row['automation_id'])
-        if (!id || seen.has(id)) continue
-        seen.add(id)
-        parsed.push({
-          id,
-          name: str(rec['name'] ?? rec['title'] ?? id),
-          schedule: str(rec['triggerDescription'] ?? rec['schedule'] ?? 'Scheduled'),
-          isEnabled: rec['isEnabled'] !== false && rec['is_enabled'] !== false,
-          prompt: str(rec['prompt']) || undefined
-        })
-      }
-
-      for (const r of routines) {
-        const row = asObj(r) || {}
-        const id = str(row['automationId'] ?? row['automation_id'] ?? row['id'])
-        if (!id || seen.has(id)) continue
-        seen.add(id)
-        parsed.push({
-          id,
-          name: str(row['name'] ?? row['title'] ?? id),
-          schedule: str(row['scheduleDescription'] ?? row['schedule'] ?? 'Routine'),
-          isEnabled: row['isEnabled'] !== false && row['is_enabled'] !== false,
-          isRoutine: true
-        })
-      }
-
-      setItems(parsed)
-    } catch {
-      setItems([])
-    } finally {
-      setLoading(false)
-    }
-  }, [accountId, agentId])
-
-  useEffect(() => {
-    if (connected) void refresh()
-  }, [refresh, connected])
-
-  const toggleEnabled = async (id: string, isEnabled: boolean, isRoutine?: boolean) => {
-    if (!agentId) return
-    setBusyId(id)
-    try {
-      await callGrok(
-        accountId,
-        isRoutine ? 'SetGrokBotAgentRoutineEnabled' : 'SetGrokBotAgentAutomationEnabled',
-        {
-          agent_id: agentId,
-          automation_id: id,
-          is_enabled: isEnabled
-        }
-      )
-      await refresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusyId(undefined)
-    }
+  const toggleEnabled = ({ actionId, isEnabled, isRoutine }: GrokAutomationItem) => {
+    if (!agentId || !actionId || isEnabled === undefined) return
+    void run({
+      op: 'grok.automation.set_enabled',
+      operationId: crypto.randomUUID(),
+      accountId,
+      agentId,
+      targetId: actionId,
+      category: isRoutine ? 'routine' : 'automation',
+      enabled: !isEnabled,
+      seenEnabled: isEnabled
+    })
   }
 
   const removeAutomation = async (id: string) => {
     if (!agentId) return
-    setBusyId(id)
+    setRemovingId(id)
+    setError(undefined)
     try {
       await callGrok(accountId, 'DeleteGrokBotAgentAutomation', {
         agent_id: agentId,
@@ -1131,7 +1084,7 @@ function GrokAutomationsInspector({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
-      setBusyId(undefined)
+      setRemovingId(undefined)
     }
   }
 
@@ -1142,29 +1095,32 @@ function GrokAutomationsInspector({
       action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
     >
       <div className="flex flex-col gap-2">
+        <ListNotice label={desktopCopy("定时任务", "Scheduled tasks")} text={noticeOf('automations')} />
+        <ListNotice label={desktopCopy("例程", "Routines")} text={noticeOf('routines')} />
+        {items.length > 0 && banner}
         {error && <p className="text-[12px] text-status-error">{desktopNotice(error)}</p>}
-        {items.length === 0 ? (
+        {reallyEmpty ? (
           <EmptyLine>{desktopCopy("暂无定时任务或例程", "No scheduled tasks or routines")}</EmptyLine>
         ) : (
           <ul className="flex flex-col gap-1.5">
             {items.map((a) => (
               <li
-                key={a.id}
+                key={a.key}
                 className="rounded-lg border border-line bg-surface p-2.5 text-[12px]"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="truncate font-medium text-ink">{a.name}</span>
                   <span className="rounded-full bg-hover px-2 py-0.5 text-[10px] text-ink-secondary">
-                    {a.isEnabled ? t('Active') : t('Paused')}
+                    {a.isEnabled === undefined ? desktopCopy('状态未知', 'Unknown') : a.isEnabled ? t('Active') : t('Paused')}
                   </span>
                 </div>
-                <p className="mt-0.5 text-[11px] text-ink-muted">{a.schedule}</p>
-                <div className="mt-2 flex gap-1.5">
+                <p className="mt-0.5 text-[11px] text-ink-muted">{a.schedule || (a.isRoutine ? 'Routine' : 'Scheduled')}</p>
+                {a.actionId && <div className="mt-2 flex gap-1.5">
                   <Button
                     size="sm"
                     variant="secondary"
-                    disabled={busyId === a.id}
-                    onClick={() => void toggleEnabled(a.id, !a.isEnabled, a.isRoutine)}
+                    disabled={busy || !writesEnabled || a.isEnabled === undefined}
+                    onClick={() => toggleEnabled(a)}
                   >
                     {a.isEnabled ? desktopCopy("暂停", "Pause") : desktopCopy("启用", "Enable")}
                   </Button>
@@ -1172,13 +1128,13 @@ function GrokAutomationsInspector({
                     <Button
                       size="sm"
                       variant="ghost"
-                      disabled={busyId === a.id}
-                      onClick={() => void removeAutomation(a.id)}
+                      disabled={busy}
+                      onClick={() => void removeAutomation(a.actionId!)}
                     >
                       {t('Delete')}
                     </Button>
                   )}
-                </div>
+                </div>}
               </li>
             ))}
           </ul>
@@ -1202,7 +1158,8 @@ function GrokMemoriesAndSkillsInspector({
   agentId?: string
 }) {
   useDesktopLocale()
-  const [memories, setMemories] = useState<Array<{ factId: string; text: string }>>([])
+  const { lists, loading: loadingMemories, refresh: refreshMemories, noticeOf } = useGrokLists(['memories'], accountId, agentId, connected)
+  const memories = listItems(lists.memories)
   const [skills, setSkills] = useState<Array<{ name: string; description: string; body: string }>>(
     []
   )
@@ -1212,30 +1169,14 @@ function GrokMemoriesAndSkillsInspector({
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const [skillsFailed, setSkillsFailed] = useState(false)
 
   const refresh = useCallback(async () => {
     if (!agentId) return
     setLoading(true)
     setError(undefined)
     try {
-      const [memRaw, skRaw] = await Promise.all([
-        readGrok(accountId, 'ListGrokBotUserBotMemories', { agent_id: agentId }).catch(() => null),
-        readGrok(accountId, 'ListGrokBotAgentSkills', { agent_id: agentId }).catch(() => null)
-      ])
-      const mObj = asObj(memRaw) || {}
-      const mList = Array.isArray(mObj['memories']) ? mObj['memories'] : []
-      setMemories(
-        mList
-          .map((m, idx) => {
-            const r = asObj(m) || {}
-            return {
-              factId: str(r['factId'] ?? r['fact_id'] ?? idx),
-              text: str(r['text'] ?? r['content'])
-            }
-          })
-          .filter((x) => x.text)
-      )
-
+      const skRaw = await readGrok(accountId, 'ListGrokBotAgentSkills', { agent_id: agentId })
       const sObj = asObj(skRaw) || {}
       const sList = Array.isArray(sObj['skills']) ? sObj['skills'] : []
       setSkills(
@@ -1250,8 +1191,9 @@ function GrokMemoriesAndSkillsInspector({
           })
           .filter((x) => x.name)
       )
-    } catch (err) {
-      setError(cleanSidebarError(err))
+      setSkillsFailed(false)
+    } catch {
+      setSkillsFailed(true)
     } finally {
       setLoading(false)
     }
@@ -1308,16 +1250,17 @@ function GrokMemoriesAndSkillsInspector({
       <Section
         title={desktopCopy("云端记忆", "Cloud memory")}
         count={memories.length || undefined}
-        action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
+        action={<RefreshButton loading={loadingMemories} onClick={() => void refreshMemories()} />}
       >
         <div className="flex flex-col gap-1.5">
-          {memories.length === 0 ? (
+          <ListNotice text={noticeOf('memories')} />
+          {lists.memories?.state === 'empty' && !noticeOf('memories') ? (
             <EmptyLine>{desktopCopy("暂无云端记忆", "No cloud memory yet")}</EmptyLine>
           ) : (
             <ul className="flex flex-col gap-1.5">
               {memories.map((m) => (
                 <li
-                  key={m.factId}
+                  key={m.key}
                   className="rounded-lg bg-hover/50 px-2.5 py-1.5 text-[12px] text-ink"
                 >
                   {m.text}
@@ -1334,6 +1277,7 @@ function GrokMemoriesAndSkillsInspector({
         action={<RefreshButton loading={loading} onClick={() => void refresh()} />}
       >
         <div className="flex flex-col gap-2">
+          <ListNotice text={skillsFailed ? grokListNotice({ state: 'failed' }) : undefined} />
           {error && <p className="text-[12px] text-status-error">{desktopNotice(error)}</p>}
           <div className="flex flex-col gap-1.5">
             <TextInput
@@ -1373,7 +1317,7 @@ function GrokMemoriesAndSkillsInspector({
               )}
             </div>
           </div>
-          {skills.length === 0 ? (
+          {skills.length === 0 && skillsFailed ? null : skills.length === 0 ? (
             <EmptyLine>{desktopCopy("暂无技能", "No skills yet")}</EmptyLine>
           ) : (
             <ul className="flex flex-col gap-1 border-t border-line pt-2">
