@@ -6992,6 +6992,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             : (previews[0]?.conversationId ?? null)
 
         const activeScopeKeyForSync = makeHubScopeKey(hubId, accountId)
+        let autoSelectedDmConvId: string | null = null
         updateScopeData(hubId, accountId, (prev) => {
           const liveConvId = prev.activeConversationId
           const livePreview = liveConvId
@@ -7014,6 +7015,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
               Boolean(get().contextWindowsByScope[activeScopeKeyForSync]?.[liveConvId]))
               ? liveConvId
               : nextActiveConvId
+          if (resolvedActiveConvId && resolvedActiveConvId !== liveConvId) {
+            const resolvedKind =
+              mergedPreviews.find((p) => p.conversationId === resolvedActiveConvId)?.kind ??
+              prev.conversationsById[resolvedActiveConvId]?.kind
+            if (resolvedKind === 'dm') {
+              autoSelectedDmConvId = resolvedActiveConvId
+            }
+          }
           return reprojectScopedDataFromDirectory({
             ...prev,
             previews: mergedPreviews,
@@ -7070,6 +7079,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         })
         directorySynced = true
         if (snapshot?.epoch === epoch) snapshot = undefined
+        if (autoSelectedDmConvId) {
+          void reconcileConversationRelayJobsForScope(hubId, accountId, autoSelectedDmConvId)
+        }
 
         if (authMe?.user) {
           updateAndPersist((st) => ({

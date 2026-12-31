@@ -1031,6 +1031,61 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
         .getState()
         .scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[CONV_DM_ID]?.map((j) => j.jobId)
     ).toEqual(['j_ws_empty_race'])
+
+    // 4. Cross-conversation mismatch in 2xx response rejects whole payload and preserves local state (no foreign card!)
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          jobs: [
+            {
+              jobId: 'j_foreign_conv',
+              conversationId: 'conv_other_dm',
+              state: 'failed',
+              createdAtMs: 500
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    await expect(fetchHubConversationRelayJobs(auth, CONV_DM_ID)).rejects.toThrow()
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          jobs: [
+            {
+              jobId: 'j_foreign_conv',
+              conversationId: 'conv_other_dm',
+              state: 'failed',
+              createdAtMs: 500
+            }
+          ]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    await useHubConnectionStore.getState().reconcileConversationRelayJobs(CONV_DM_ID)
+    const afterForeign =
+      useHubConnectionStore
+        .getState()
+        .scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[CONV_DM_ID] ?? []
+    expect(afterForeign.map((j) => j.jobId)).toEqual(['j_ws_empty_race'])
+    expect(afterForeign.some((j) => j.jobId === 'j_foreign_conv')).toBe(false)
+
+    // Entries omitting conversationId remain accepted normally
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          ok: true,
+          jobs: [{ jobId: 'j_no_conv_field', state: 'completed', createdAtMs: 500 }]
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    )
+    await expect(fetchHubConversationRelayJobs(auth, CONV_DM_ID)).resolves.toHaveLength(1)
   })
 
   it('P2-3 & P1 reconnect: generic syncActiveHub never reconciles; real WS onReady reconciles even when sync is superseded or node goes offline, and supersedes pre-disconnect pending /relay-jobs', async () => {
@@ -1261,10 +1316,21 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
             type: 'config.changed',
             actorId: 'u-owner',
             occurredAtMs: now,
-            payload: { configSeq: 2, entityType: 'node', status: 'offline' }
+            payload: {
+              configSeq: 2,
+              domain: 'node',
+              nodeId: 'node-mac-synth',
+              status: 'offline'
+            }
           }
         })
       })
+      // Verify the node-offline branch actually ran immediately
+      expect(
+        useHubConnectionStore
+          .getState()
+          .scopedData[SCOPE_KEY]?.nodes.find((n) => n.nodeId === 'node-mac-synth')?.status
+      ).toBe('offline')
       await vi.waitFor(() => expect(releaseOfflineDir).toBeTypeOf('function'))
       releaseOfflineDir()
       await vi.waitFor(() => expect(getCount3()).toBe(1))
@@ -1275,6 +1341,7 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
           ]?.[0]?.state
         ).toBe('completed')
       )
+      expect(getCount3()).toBe(1)
       useHubConnectionStore.getState().disconnectActive()
       vi.restoreAllMocks()
 
@@ -1365,6 +1432,236 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
         ]?.[0]?.state
       ).toBe('completed')
       useHubConnectionStore.getState().disconnectActive()
+      vi.restoreAllMocks()
+
+      // 5. P1 auto-select DM on ws.ready when activeConversationId is null (normal + superseded by another sync)
+      const clearActiveConv = () => {
+        useHubConnectionStore.setState((st) => ({
+          scopedData: {
+            ...st.scopedData,
+            [SCOPE_KEY]: {
+              ...st.scopedData[SCOPE_KEY]!,
+              activeConversationId: null
+            }
+          }
+        }))
+      }
+
+      // 5a. Real ws.ready with activeConversationId=null -> sync auto-selects DM -> reconciles once & completes!
+      seedConversationState({
+        wsStatus: 'reconnecting',
+        relayJobs: [
+          {
+            jobId: 'grj_reconnect_stale',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 30_000
+          }
+        ]
+      })
+      clearActiveConv()
+      const getCount5a = setupFetchMock({})
+      await useHubConnectionStore.getState().connectActiveWs()
+      const ws5a = createdSockets[createdSockets.length - 1]!
+      ws5a.onmessage?.({ data: JSON.stringify({ type: 'ws.ready', latestConfigSeq: 4 }) })
+      await vi.waitFor(() => expect(getCount5a()).toBe(1))
+      await vi.waitFor(() =>
+        expect(
+          useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+            CONV_DM_ID
+          ]?.[0]?.state
+        ).toBe('completed')
+      )
+      expect(useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.activeConversationId).toBe(CONV_DM_ID)
+      useHubConnectionStore.getState().disconnectActive()
+      vi.restoreAllMocks()
+
+      // 5b. Same ws.ready with activeConversationId=null, superseded by a concurrent normal syncActiveHub()
+      seedConversationState({
+        wsStatus: 'reconnecting',
+        relayJobs: [
+          {
+            jobId: 'grj_reconnect_stale',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 30_000
+          }
+        ]
+      })
+      clearActiveConv()
+      let releaseAutoDir!: () => void
+      let autoDirCalls = 0
+      const getCount5b = setupFetchMock({
+        holdDirectory: () => {
+          autoDirCalls += 1
+          if (autoDirCalls === 1) {
+            return new Promise<void>((resolve) => { releaseAutoDir = resolve })
+          }
+          return Promise.resolve()
+        }
+      })
+      await useHubConnectionStore.getState().connectActiveWs()
+      const ws5b = createdSockets[createdSockets.length - 1]!
+      ws5b.onmessage?.({ data: JSON.stringify({ type: 'ws.ready', latestConfigSeq: 5 }) })
+      const supersedingSync = useHubConnectionStore.getState().syncActiveHub()
+      await vi.waitFor(() => expect(releaseAutoDir).toBeTypeOf('function'))
+      releaseAutoDir()
+      await supersedingSync
+      await vi.waitFor(() => expect(getCount5b()).toBe(1))
+      await vi.waitFor(() =>
+        expect(
+          useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+            CONV_DM_ID
+          ]?.[0]?.state
+        ).toBe('completed')
+      )
+      useHubConnectionStore.getState().disconnectActive()
+      vi.restoreAllMocks()
+
+      // 5c. Deleted active conversation switches to another DM on sync -> reconciles the new DM once!
+      const fallbackDmId = 'conv_r980_fallback_dm'
+      seedConversationState({
+        relayJobs: [
+          {
+            jobId: 'grj_old_deleted',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 40_000
+          }
+        ]
+      })
+      useHubConnectionStore.setState((st) => ({
+        scopedData: {
+          ...st.scopedData,
+          [SCOPE_KEY]: {
+            ...st.scopedData[SCOPE_KEY]!,
+            directDmRelayJobsByConversationId: {
+              ...(st.scopedData[SCOPE_KEY]!.directDmRelayJobsByConversationId ?? {}),
+              [fallbackDmId]: [
+                {
+                  jobId: 'grj_fallback_stale',
+                  conversationId: fallbackDmId,
+                  targetRouteKey: GROK_ROUTE_KEY,
+                  state: 'running',
+                  jobPurpose: 'direct_dm',
+                  createdAtMs: now - 25_000
+                }
+              ]
+            }
+          }
+        }
+      }))
+
+      const reconciledConvIds: string[] = []
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        const relayMatch = /\/conversations\/([^/]+)\/relay-jobs$/.exec(url)
+        if (relayMatch) {
+          reconciledConvIds.push(relayMatch[1]!)
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              jobs: [
+                {
+                  jobId: 'grj_fallback_stale',
+                  conversationId: fallbackDmId,
+                  targetRouteKey: GROK_ROUTE_KEY,
+                  state: 'completed',
+                  jobPurpose: 'direct_dm',
+                  createdAtMs: now - 25_000,
+                  updatedAtMs: now - 5_000,
+                  completedAtMs: now - 5_000
+                }
+              ]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        if (url.includes('/conversations/previews')) {
+          // Server no longer has CONV_DM_ID (deleted); only fallbackDmId remains
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              previews: [
+                {
+                  conversationId: fallbackDmId,
+                  kind: 'dm',
+                  title: 'Fallback DM',
+                  pinned: false,
+                  lastVisibleSeq: 1,
+                  unreadCount: 0,
+                  lastActivityAtMs: now,
+                  primaryBotRoute: GROK_ROUTE
+                }
+              ]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        if (url.includes(`/conversations/${fallbackDmId}/snapshot`)) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              conversation: {
+                ...useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.conversationsById[CONV_DM_ID]!,
+                conversationId: fallbackDmId,
+                title: 'Fallback DM'
+              },
+              messages: [],
+              resumeCursor: 'cur_fallback_1'
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+        if (url.includes('/directory/bots/availability')) {
+          return new Response(JSON.stringify({ ok: true, bots: [{ bot: makeGrokDirBot() }] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+        }
+        if (url.includes('/nodes/status')) {
+          return new Response(JSON.stringify({ ok: true, nodes: [makeOnlineNode()] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          })
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            items: [],
+            devices: [],
+            templates: [],
+            workspaces: [],
+            contacts: [],
+            delegations: [],
+            connectors: [],
+            runs: [],
+            threads: []
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      })
+
+      await useHubConnectionStore.getState().syncActiveHub()
+      await vi.waitFor(() => expect(reconciledConvIds).toEqual([fallbackDmId]))
+      await vi.waitFor(() =>
+        expect(
+          useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+            fallbackDmId
+          ]?.[0]?.state
+        ).toBe('completed')
+      )
+
+      // Subsequent normal sync where activeConversationId stays fallbackDmId -> 0 additional reconcile calls!
+      await useHubConnectionStore.getState().syncActiveHub()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(reconciledConvIds).toEqual([fallbackDmId])
     } finally {
       vi.unstubAllGlobals()
     }

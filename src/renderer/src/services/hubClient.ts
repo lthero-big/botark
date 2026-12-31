@@ -2213,6 +2213,13 @@ export async function fetchHubConversationRelayJobs(
     ) {
       throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态条目格式异常')
     }
+    const itemConvId = (item as { conversationId?: unknown }).conversationId
+    if (
+      itemConvId !== undefined &&
+      (typeof itemConvId !== 'string' || itemConvId.trim() !== conversationId)
+    ) {
+      throw new HubClientError(502, 'INVALID_RELAY_JOBS_RESPONSE', '任务状态会话标识不匹配')
+    }
   }
   return response.jobs as HubConversationRelayJobRecord[]
 }
