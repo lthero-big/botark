@@ -29,6 +29,7 @@ describe('states of the page', () => {
     ['offline with a copy', granted({}, false), 'Mac 离线 · 最后更新 12月31日 14:20。可以查看，暂时不能修改。', true],
     ['offline without a copy', { access: 'granted', node: { ...node, online: false }, sections: { tasks: { refreshing: false } } }, '还没有同步过。打开 Mac 上的 BotArk 后会显示。', false],
     ['read failed', granted({ failure: 'read_failed' }), '更新失败，下面是 12月31日 14:20 的内容。', true],
+    ['held back for a suspected secret', granted({ failure: 'withheld' }), '新内容里疑似有密钥，没有上传。更新失败，下面是 12月31日 14:20 的内容。', true],
     ['not allowed', { access: 'not_granted', node, sections: {} }, '这台设备还没有获得允许，请在 Mac 上开启。', false],
     ['not turned on', { access: 'not_shared', node, sections: {} }, '还没有开启', false],
     ['another system', { access: 'not_shared', node: { ...node, platform: 'windows', macLogin: false }, sections: {} }, '目前只支持在 Mac 上运行的 Bot', false],

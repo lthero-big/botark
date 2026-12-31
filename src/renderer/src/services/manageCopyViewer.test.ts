@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ManageCopyRow, ManageNodeView, ManageStatusView } from './manageClient'
-import { CONFIRM_LIMIT_MS, ManageCopyViewer, RECHECK_MS, type ManageCopyApi } from './manageCopyViewer'
+import { ASK_AGAIN_MS, CONFIRM_LIMIT_MS, MAX_ASK_AGAIN_MS, ManageCopyViewer, RECHECK_MS, type ManageCopyApi } from './manageCopyViewer'
 
 const BOT = 'hub::grok::acct::bot'
 const scope = (dataType: 'tasks' | 'automations') => ({ nodeId: 'n1', platformAccount: 'pa', bot: BOT, dataType })
@@ -80,6 +80,73 @@ describe('shared copies on the page', () => {
     viewer.retry('tasks')
     await wait()
     expect(api.refresh).toHaveBeenCalledTimes(2)
+  })
+
+  it('asks again on the same page after a request that failed', async () => {
+    rows = [row('old', Date.now() - 3_600_000)]
+    api.refresh.mockRejectedValueOnce(offline)
+    viewer.start()
+    await wait()
+    expect(api.refresh).toHaveBeenCalledTimes(1)
+    expect(viewer.getView().sections.tasks?.refreshing).toBe(false)
+    await wait(RECHECK_MS)
+    expect(api.refresh).toHaveBeenCalledTimes(2)
+    expect(viewer.getView().sections.tasks?.refreshing).toBe(true)
+  })
+
+  it('asks again when a request was lost, ever more rarely, and stops once there is a newer copy', async () => {
+    // Accepted, then forgotten by a restart of the Hub: nothing is pending and nothing gets newer.
+    rows = [row('old', Date.now() - 3_600_000)]
+    viewer.start()
+    await wait()
+    await wait(ASK_AGAIN_MS - 1_000)
+    expect(api.refresh).toHaveBeenCalledTimes(1)
+    await wait(1_000 + RECHECK_MS)
+    expect(api.refresh).toHaveBeenCalledTimes(2)
+    await wait(ASK_AGAIN_MS + RECHECK_MS)
+    expect(api.refresh).toHaveBeenCalledTimes(2)
+    await wait(ASK_AGAIN_MS)
+    expect(api.refresh).toHaveBeenCalledTimes(3)
+    await wait(2 * 3_600_000)
+    const calls = api.refresh.mock.calls.length
+    expect(calls).toBeLessThanOrEqual(5 + 2 * 3_600_000 / MAX_ASK_AGAIN_MS)
+    await wait(MAX_ASK_AGAIN_MS + RECHECK_MS)
+    expect(api.refresh).toHaveBeenCalledTimes(calls + 1)
+
+    rows = [row('new')]
+    await wait(MAX_ASK_AGAIN_MS + RECHECK_MS)
+    expect(text()).toContain('new')
+    expect(api.refresh.mock.calls.length).toBeLessThanOrEqual(calls + 2)
+    const answered = api.refresh.mock.calls.length
+    await wait(3_600_000)
+    expect(api.refresh).toHaveBeenCalledTimes(answered)
+  })
+
+  it('sends one request however many reasons there are to look', async () => {
+    rows = [row('old', Date.now() - 3_600_000)]
+    let finish: () => void = () => undefined
+    api.refresh.mockImplementationOnce(() => new Promise((resolve) => { finish = () => resolve('requested') }))
+    viewer.start()
+    await wait()
+    for (let i = 0; i < 5; i++) viewer.notice('manage.changed')
+    await wait()
+    expect(api.refresh).toHaveBeenCalledTimes(1)
+    finish()
+    await wait()
+    expect(api.refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('asks at once when the page is looked at again, and for another source', async () => {
+    rows = [row('old', Date.now() - 3_600_000)]
+    viewer.start()
+    await wait()
+    viewer.resume()
+    await wait()
+    expect(api.refresh).toHaveBeenCalledTimes(2)
+    rows = [{ ...rows[0]!, scope: { ...rows[0]!.scope, platformAccount: 'pb' } }]
+    viewer.notice('manage.changed')
+    await wait()
+    expect(api.refresh).toHaveBeenCalledTimes(3)
   })
 
   it('never calls an unknown format an empty list', async () => {

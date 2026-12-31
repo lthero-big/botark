@@ -88,7 +88,9 @@ export function manageSectionMessage(view: ManageCopyView, type: ManageDataType)
       ? desktopCopy('Mac 上的 Grok 需要重新登录。', 'Grok needs a new sign-in on the Mac. ')
       : section.failure === 'format_unknown'
         ? desktopCopy('Grok 返回的内容无法识别。', 'Grok answered in an unknown format. ')
-        : ''
+        : section.failure === 'withheld'
+          ? desktopCopy('新内容里疑似有密钥，没有上传。', 'The new content seems to contain a secret and was not uploaded. ')
+          : ''
     return { tone: 'warning', retry: true, text: why + (time
       ? desktopCopy('更新失败，下面是 {0} 的内容。', 'Update failed. Showing the content from {0}.', [time])
       : desktopCopy('更新失败，还没有可以显示的内容。', 'Update failed. There is nothing to show yet.')) }

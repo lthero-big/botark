@@ -20,6 +20,9 @@ export const RECHECK_MS = 25_000
 /** Newer content is asked for when the last look of the Mac is older than this. */
 const STALE_MS = 60_000
 const PENDING_RECHECK_MS = 3_000
+/** A request nobody has answered with newer content is repeated after this, then ever later. */
+export const ASK_AGAIN_MS = 60_000
+export const MAX_ASK_AGAIN_MS = 10 * 60_000
 
 export type ManageAccess =
   | 'loading'
@@ -64,6 +67,15 @@ export interface ManageCopyViewerOptions {
   readonly now?: () => number
 }
 
+/** The last request for newer content of one list. */
+interface Asked {
+  readonly scope: string
+  /** The copy that was too old then. Once there is a newer one, the request is done for this visit. */
+  readonly checkedAtMs: number
+  readonly tries: number
+  readonly againAt: number
+}
+
 const EMPTY: ManageCopyView = { access: 'loading', sections: {} }
 
 const statusOf = (error: unknown): number => {
@@ -80,7 +92,7 @@ export class ManageCopyViewer {
   private readonly listeners = new Set<() => void>()
   private readonly now: () => number
   private readonly held = new Map<ManageDataType, { version: string; section: ManageSectionView }>()
-  private readonly asked = new Set<ManageDataType>()
+  private readonly asked = new Map<ManageDataType, Asked>()
   private generation = 0
   private confirmedAt = 0
   private running = false
@@ -121,6 +133,7 @@ export class ManageCopyViewer {
   /** The page became visible again. Its timers may have slept. */
   resume(): void {
     this.expire()
+    this.asked.clear()
     void this.check()
   }
 
@@ -247,15 +260,27 @@ export class ManageCopyViewer {
     const requested = new Set<ManageDataType>()
     for (const row of rows) {
       const type = row.scope.dataType
-      const stale = !row.copy || this.now() - row.copy.checkedAtMs > STALE_MS
-      if (type !== force && (!stale || !node?.online || row.refresh.pending || this.asked.has(type))) continue
-      // Once per visit. The Mac reports later changes by itself.
-      this.asked.add(type)
+      const checkedAtMs = row.copy?.checkedAtMs ?? 0
+      const scope = JSON.stringify([row.scope.nodeId, row.scope.platformAccount, row.scope.bot])
+      const last = this.asked.get(type)
+      const known = last?.scope === scope ? last : undefined
+      if (type !== force) {
+        if (this.now() - checkedAtMs <= STALE_MS || !node?.online || row.refresh.pending) continue
+        // Answered once per visit is enough: the Mac reports later changes by itself. Without an
+        // answer, for example because the Hub was restarted, it is asked again, ever more rarely.
+        if (known && (checkedAtMs > known.checkedAtMs || this.now() < known.againAt)) continue
+      }
       const state = await api.refresh(row.scope).catch((error: unknown) => {
         if ([401, 403].includes(statusOf(error))) throw error
-        return 'recent' as const
+        return undefined
       })
       if (gone()) return
+      const tries = known?.tries ?? 0
+      // A request that never arrived is repeated with the next regular look, but not forever.
+      const wait = (state ? ASK_AGAIN_MS : RECHECK_MS) * 2 ** Math.min(tries, 10)
+      this.asked.set(type, {
+        scope, checkedAtMs, tries: tries + 1, againAt: this.now() + Math.min(wait, MAX_ASK_AGAIN_MS)
+      })
       if (state === 'requested' || state === 'pending') requested.add(type)
     }
     if (requested.size) this.show(rows, node, requested)

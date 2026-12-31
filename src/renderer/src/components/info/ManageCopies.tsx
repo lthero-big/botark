@@ -103,7 +103,7 @@ function Message({ message, onRetry }: { message: ManageMessage; onRetry?: () =>
       {warning && <CloudOff className="size-4 shrink-0 text-status-attention" aria-hidden />}
       <span className="min-w-0 flex-1">{message.text}</span>
       {message.retry && onRetry && (
-        <Button size="sm" className="min-h-11" onClick={onRetry}>
+        <Button size="sm" className="min-h-11 min-w-11" onClick={onRetry}>
           <RefreshCw aria-hidden />
           {desktopCopy('重试', 'Retry')}
         </Button>
@@ -215,10 +215,10 @@ function StopSharing({ viewer }: { viewer: ManageCopyViewer }) {
             </p>
           )}
           <div className="mt-2 flex flex-wrap gap-2">
-            <Button variant="danger-confirm" className="min-h-11" disabled={busy} onClick={() => void stop()}>
+            <Button variant="danger-confirm" className="min-h-11 min-w-11" disabled={busy} onClick={() => void stop()}>
               {busy ? desktopCopy('正在清除…', 'Deleting…') : desktopCopy('停用并清除', 'Stop and delete')}
             </Button>
-            <Button className="min-h-11" disabled={busy} onClick={() => setAsking(false)}>
+            <Button className="min-h-11 min-w-11" disabled={busy} onClick={() => setAsking(false)}>
               {desktopCopy('取消', 'Cancel')}
             </Button>
           </div>
