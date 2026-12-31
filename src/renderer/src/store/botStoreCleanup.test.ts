@@ -101,6 +101,13 @@ describe('cleanupAccount per-account proxy credential hygiene', () => {
       const { bot, account } = seedAccount('grok', 'acc_grok_kept')
       const clearAuth = vi.fn(async () => { throw new Error(`Error invoking remote method 'x': Error: ${WITHDRAWAL_NOT_SAVED}`) })
       vi.stubGlobal('window', { electron: { grok: { clearAuth } }, localStorage: { removeItem: () => {} } })
+      // The only account of a bot cannot be removed from it.
+      if (action === 'removeAndClearAccount') {
+        const other: BotAccount = { ...account, id: 'acc_grok_other' }
+        useBotStore.setState((s) => ({
+          bots: s.bots.map((b) => ({ ...b, accountIds: [other.id, account.id] })), accounts: { ...s.accounts, [other.id]: other }
+        }))
+      }
       const store = useBotStore.getState()
       if (action === 'signOutAccount') await store.signOutAccount(account.id)
       else if (action === 'removeAndClearAccount') await store.removeAndClearAccount(bot.id, account.id)

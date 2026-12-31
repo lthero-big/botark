@@ -78,7 +78,7 @@ export function manageSectionMessage(view: ManageCopyView, type: ManageDataType)
       ? desktopCopy('新内容的格式无法识别，下面是之前的内容。请刷新网页。', 'The new content has an unknown format. Showing what was here before. Reload the page.')
       : desktopCopy('内容的格式无法识别，请刷新网页。', 'The content has an unknown format. Reload the page.') }
   }
-  if (section?.refreshing) {
+  if (section?.refreshing && online) {
     return { tone: 'info', text: time
       ? desktopCopy('正在更新', 'Updating')
       : desktopCopy('正在从 Mac 读取…', 'Reading from the Mac…') }

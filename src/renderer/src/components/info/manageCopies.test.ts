@@ -27,6 +27,7 @@ describe('states of the page', () => {
     ['loading', { access: 'loading', sections: {} }, '正在加载', false],
     ['updating', granted({ refreshing: true }), '正在更新', true],
     ['offline with a copy', granted({}, false), 'Mac 离线 · 最后更新 12月31日 14:20。可以查看，暂时不能修改。', true],
+    ['offline before a request was answered', granted({ refreshing: true }, false), 'Mac 离线 · 最后更新 12月31日 14:20。可以查看，暂时不能修改。', true],
     ['offline without a copy', { access: 'granted', node: { ...node, online: false }, sections: { tasks: { refreshing: false } } }, '还没有同步过。打开 Mac 上的 BotArk 后会显示。', false],
     ['read failed', granted({ failure: 'read_failed' }), '更新失败，下面是 12月31日 14:20 的内容。', true],
     ['held back for a suspected secret', granted({ failure: 'withheld' }), '新内容里疑似有密钥，没有上传。更新失败，下面是 12月31日 14:20 的内容。', true],

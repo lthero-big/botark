@@ -3,6 +3,7 @@
 
 mod manage_lab;
 
+use botark_hub::manage::Stage;
 use manage_lab::*;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
