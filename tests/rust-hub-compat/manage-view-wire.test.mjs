@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { CdpClient, findChromeBinary, getFreeLoopbackPort, launchHeadlessChrome } from '../../scripts/rust-hub-lab/e2e-web-verify.mjs'
 import { LocalExecutionNodeManager } from '../../src/main/desktopServer/localExecutionNode'
 import { ManageSyncService } from '../../src/main/desktopServer/manageSync/manageSyncService'
@@ -48,6 +48,11 @@ const text = () => page.eval('document.body.innerText')
 const click = async (selector) => {
   await page.waitFor(`Boolean(document.querySelector(${JSON.stringify(selector)}))`, selector)
   await page.eval(`document.querySelector(${JSON.stringify(selector)}).click()`)
+}
+// The header button opens and closes the panel.
+const openInfo = async () => {
+  await page.waitFor(`Boolean(document.querySelector('[data-testid="luna-header-capsule"]'))`, 'chat header')
+  await page.eval(`document.querySelector('[data-testid="luna-header-capsule"][aria-expanded="false"]')?.click()`)
 }
 const clickText = (label) => page.eval(`(() => {
   const button = [...document.querySelectorAll('[data-testid="manage-stop"] button')].find((b) => b.innerText.trim() === ${JSON.stringify(label)})
@@ -112,6 +117,14 @@ beforeAll(async () => {
   })
   await page.setViewport(1440, 900)
 }, 120_000)
+
+// All data here is synthetic, so what the page showed may go to the log.
+afterEach(async ({ task }) => {
+  if (task.result?.state !== 'fail' || !page) return
+  await shoot('failed').catch(() => undefined)
+  console.log('PAGE:', await text().catch(String), '\nERRORS:', pageErrors)
+  console.log('PROFILE:', await page.eval(`JSON.stringify(Object.keys(localStorage).map((k) => [k, (localStorage[k].match(/"capabilities":\\[[^\\]]*/) ?? [''])[0]]))`).catch(String))
+})
 
 afterAll(async () => {
   service?.stop()
@@ -225,7 +238,7 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
   await page.waitFor(`Boolean(document.querySelector('[data-testid="auth-me-summary"], [data-testid="chat-composer-input"], [data-testid="luna-hub-workspace"], [data-testid^="hub-conv-row-"]'))`, 'signed in')
   await page.eval(`document.querySelector('[data-testid="close-server-modal-btn"]')?.click()`)
   await click('[data-testid^="hub-conv-row-"]')
-  await click('[data-testid="luna-header-capsule"]')
+  await openInfo()
   await click('[data-tab="tasks"]')
   await wait(async () => expect(await text()).toContain('还没有开启'))
   await shoot('01-wide-not-turned-on')
@@ -272,7 +285,7 @@ it('allow, upload, look, look with the Mac off, stop and delete', async () => {
 
   // --- phone width ---
   await page.setViewport(390, 844, true)
-  await click('[data-testid="luna-header-capsule"]')
+  await openInfo()
   await page.waitFor(`Boolean(document.querySelector('[data-testid="manage-open-tasks"], [data-testid="manage-detail-tasks"]'))`, 'phone page')
   await page.eval(`document.querySelector('[data-testid="manage-detail-tasks"] button')?.click()`)
   await page.waitFor(`Boolean(document.querySelector('[data-testid="manage-open-tasks"]'))`, 'sections')

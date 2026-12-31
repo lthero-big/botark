@@ -519,7 +519,7 @@ test('ci.yml structure removes transition verify bridge, wires changes + schedul
   assert.match(ciYaml, /cargo test --locked/)
   assert.match(ciYaml, /cargo build --locked --bin botark-hub/)
   assert.match(ciYaml, /tests\/rust-hub-compat\/run-rust-parity\.mjs --bin-path rust\/botark-hub\/target\/debug\/botark-hub/)
-  assert.match(ciYaml, /needs:\s*\[changes, core-verify, web-preview, android, package, rust-hub\]/)
+  assert.match(ciYaml, /needs:\s*\[changes, core-verify, web-preview, android, package, rust-hub, manage-view\]/)
 
   // Triggers, permissions, concurrency
   assert.match(ciYaml, /pull-requests:\s*read/)
