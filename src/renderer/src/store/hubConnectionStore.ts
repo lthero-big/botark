@@ -1127,7 +1127,8 @@ const collabRetryInFlight = new Set<string>()
 const collabThreadMutateInFlight = new Set<string>()
 const collabRefreshDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const relayJobReconcileInFlight = new Map<string, Promise<void>>()
-const relayJobTouchedDuringReconcile = new Map<string, Set<string>>()
+const relayJobReconcileSeq = new Map<string, number>()
+const relayJobTouchedDuringReconcile = new Map<string, Set<Set<string>>>()
 
 function markRelayJobTouchedDuringReconcile(
   hubId: string,
@@ -1135,10 +1136,13 @@ function markRelayJobTouchedDuringReconcile(
   conversationId: string,
   jobId: string
 ): void {
-  const touched = relayJobTouchedDuringReconcile.get(
+  const activeSets = relayJobTouchedDuringReconcile.get(
     `${makeHubScopeKey(hubId, accountId)}::${conversationId}`
   )
-  if (touched) touched.add(jobId)
+  if (!activeSets) return
+  for (const touched of activeSets) {
+    touched.add(jobId)
+  }
 }
 let noticeSeq = 1
 let desktopVaultHydrated = false
@@ -1598,11 +1602,8 @@ export interface HubConnectionStoreState {
     apply?: (scope: ScopedHubData, result: T) => Partial<ScopedHubData>
   ) => Promise<T>
   readonly refreshNodes: () => Promise<void>
-  /** `quiet` is for automatic retries; `reconcileRelayJobs` is set only on WS connect/reconnect. */
-  readonly syncActiveHub: (options?: {
-    readonly quiet?: boolean
-    readonly reconcileRelayJobs?: boolean
-  }) => Promise<void>
+  /** `quiet` is for automatic retries, which would otherwise repeat the same error notice. */
+  readonly syncActiveHub: (options?: { readonly quiet?: boolean }) => Promise<void>
   readonly connectActiveWs: (conversationId?: string) => Promise<void>
   readonly selectConversation: (conversationId: string) => Promise<void>
   readonly continueConversationRelay: (conversationId: string) => Promise<boolean>
@@ -2149,22 +2150,36 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
   const reconcileConversationRelayJobsForScope = async (
     hubId: string,
     accountId: string,
-    conversationId: string
+    conversationId: string,
+    options?: { readonly forceFresh?: boolean }
   ): Promise<void> => {
     const scopeKey = makeHubScopeKey(hubId, accountId)
     const inflightKey = `${scopeKey}::${conversationId}`
-    const existing = relayJobReconcileInFlight.get(inflightKey)
-    if (existing) {
-      await existing
-      return
+    if (!options?.forceFresh) {
+      const existing = relayJobReconcileInFlight.get(inflightKey)
+      if (existing) {
+        await existing
+        return
+      }
     }
+    const reqSeq = (relayJobReconcileSeq.get(inflightKey) ?? 0) + 1
+    relayJobReconcileSeq.set(inflightKey, reqSeq)
+
     const touchedDuring = new Set<string>()
-    relayJobTouchedDuringReconcile.set(inflightKey, touchedDuring)
+    let activeSets = relayJobTouchedDuringReconcile.get(inflightKey)
+    if (!activeSets) {
+      activeSets = new Set()
+      relayJobTouchedDuringReconcile.set(inflightKey, activeSets)
+    }
+    activeSets.add(touchedDuring)
+
     const task = (async () => {
       try {
         const serverJobs = await runAuthed((auth) =>
           fetchHubConversationRelayJobs(auth, conversationId)
         )
+        // If a newer forced reconnect reconciliation superseded this request, discard stale results.
+        if (relayJobReconcileSeq.get(inflightKey) !== reqSeq) return
         if (!isScopeAccountActive(hubId, accountId)) return
         const activeProfile = get().getActiveProfile()
         const nowMs = Date.now() + (activeProfile?.clockOffsetMs ?? 0)
@@ -2189,8 +2204,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       } catch {
         // Keep existing local relay job state intact when reconciliation fails or returns malformed data.
       } finally {
-        relayJobReconcileInFlight.delete(inflightKey)
-        relayJobTouchedDuringReconcile.delete(inflightKey)
+        activeSets.delete(touchedDuring)
+        if (activeSets.size === 0) {
+          relayJobTouchedDuringReconcile.delete(inflightKey)
+        }
+        if (relayJobReconcileSeq.get(inflightKey) === reqSeq) {
+          relayJobReconcileInFlight.delete(inflightKey)
+        }
       }
     })()
     relayJobReconcileInFlight.set(inflightKey, task)
@@ -7129,9 +7149,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
               if (activeWs && activeWsScope === activeScopeKeyForSync) {
                 activeWs.subscribe(effectiveActiveConvId, snapshot.resumeCursor)
               }
-              if (options?.reconcileRelayJobs === true && snapshot.conversation.kind === 'dm') {
-                void reconcileConversationRelayJobsForScope(hubId, accountId, effectiveActiveConvId)
-              }
             }
           } catch (err) {
             const isRevoked = err instanceof HubClientError && isRevokedAuthError(err)
@@ -7256,12 +7273,23 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
               directoryRefreshPendingFor: scopeKey
             })
             if (get().getActiveScopeKey() === scopeKey) {
-              const latestActiveConvId = get().scopedData[scopeKey]?.activeConversationId
+              const latestScope = get().scopedData[scopeKey]
+              const latestActiveConvId = latestScope?.activeConversationId
               if (latestActiveConvId && latestActiveConvId !== targetConvId) {
-                const latestCursor = get().scopedData[scopeKey]?.cursorsByConversationId[latestActiveConvId]
+                const latestCursor = latestScope?.cursorsByConversationId[latestActiveConvId]
                 activeWs?.subscribe(latestActiveConvId, latestCursor)
               }
-              void get().syncActiveHub({ reconcileRelayJobs: true })
+              if (latestActiveConvId) {
+                const activeConvKind =
+                  latestScope?.conversationsById[latestActiveConvId]?.kind ??
+                  latestScope?.previews.find((p) => p.conversationId === latestActiveConvId)?.kind
+                if (activeConvKind === 'dm') {
+                  void reconcileConversationRelayJobsForScope(hubId, accountId, latestActiveConvId, {
+                    forceFresh: true
+                  })
+                }
+              }
+              void get().syncActiveHub()
             }
             updateAndPersist((st) => ({
               profiles: st.profiles.map((p) =>

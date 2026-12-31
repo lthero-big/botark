@@ -92,6 +92,23 @@ function localizeDirectoryExecution(execution: string): string {
   }
 }
 
+function localizeCloudShortReason(reason?: string): string | undefined {
+  switch (reason) {
+    case '已撤回':
+      return desktopCopy('已撤回', 'Revoked')
+    case '等待连接':
+      return desktopCopy('等待连接', 'Waiting to connect')
+    case '未连接':
+      return desktopCopy('未连接', 'Disconnected')
+    case '连接异常':
+      return desktopCopy('连接异常', 'Connection error')
+    case '暂不支持协作':
+      return desktopCopy('暂不支持协作', 'Collaboration unsupported')
+    default:
+      return desktopNotice(reason)
+  }
+}
+
 function localizeDirectoryVisibility(visibility: string): string {
   if (visibility === '仅本人跨端私有') {
     return desktopCopy('仅本人跨端私有', 'Private (owner only)')
@@ -264,7 +281,7 @@ export function BotDetailOverview({
             {isCloud
               ? summary.isHealthyNormal
                 ? desktopCopy('正常', 'Healthy')
-                : desktopNotice(summary.shortReason)
+                : localizeCloudShortReason(summary.shortReason)
               : localizedConnector}
           </DetailRow>
           <DetailRow label={desktopCopy('可见范围', 'Visibility')}>

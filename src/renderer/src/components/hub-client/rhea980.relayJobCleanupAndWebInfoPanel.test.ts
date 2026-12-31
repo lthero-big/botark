@@ -1033,81 +1033,341 @@ describe('RHEA-980 Part A: DM relay job cleanup, dismissal, real timestamps & se
     ).toEqual(['j_ws_empty_race'])
   })
 
-  it('P2-3: generic syncActiveHub does NOT call /relay-jobs; only reconnect sync and DM open reconcile', async () => {
-    seedConversationState({
-      relayJobs: [
-        {
-          jobId: 'grj_sync_check',
-          conversationId: CONV_DM_ID,
-          targetRouteKey: GROK_ROUTE_KEY,
-          state: 'running',
-          jobPurpose: 'direct_dm',
-          createdAtMs: Date.now() - 10_000
-        }
-      ]
-    })
+  it('P2-3 & P1 reconnect: generic syncActiveHub never reconciles; real WS onReady reconciles even when sync is superseded or node goes offline, and supersedes pre-disconnect pending /relay-jobs', async () => {
+    const now = Date.now()
+    const createdSockets: Array<{
+      readyState: number
+      sent: string[]
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onclose?: (ev: { code: number; reason: string }) => void
+      onerror?: () => void
+      send: (data: string) => void
+      close: () => void
+    }> = []
 
-    let relayJobsCalls = 0
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
-      if (url.endsWith(`/conversations/${CONV_DM_ID}/relay-jobs`)) {
-        relayJobsCalls += 1
-        return new Response(JSON.stringify({ ok: true, jobs: [] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
+    class FakeWs {
+      static OPEN = 1
+      readyState = 1
+      sent: string[] = []
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onclose?: (ev: { code: number; reason: string }) => void
+      onerror?: () => void
+      constructor() {
+        createdSockets.push(this)
+      }
+      send(data: string) {
+        this.sent.push(data)
+      }
+      close() {
+        this.readyState = 3
+      }
+    }
+
+    vi.stubGlobal('WebSocket', FakeWs)
+    try {
+      const setupFetchMock = (opts: {
+        onRelayJobs?: (callIdx: number) => Promise<Response> | Response
+        holdDirectory?: () => Promise<void>
+      }) => {
+        let relayJobsCalls = 0
+        vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+          if (url.endsWith(`/conversations/${CONV_DM_ID}/relay-jobs`)) {
+            relayJobsCalls += 1
+            if (opts.onRelayJobs) return await opts.onRelayJobs(relayJobsCalls)
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                jobs: [
+                  {
+                    jobId: 'grj_reconnect_stale',
+                    conversationId: CONV_DM_ID,
+                    targetRouteKey: GROK_ROUTE_KEY,
+                    state: 'completed',
+                    jobPurpose: 'direct_dm',
+                    createdAtMs: now - 30_000,
+                    updatedAtMs: now - 5_000,
+                    completedAtMs: now - 5_000
+                  }
+                ]
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          }
+          if (url.includes('/ws/tickets')) {
+            return new Response(JSON.stringify({ ok: true, ticket: 'ws-tok-r980' }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            })
+          }
+          if (url.includes(`/conversations/${CONV_DM_ID}/snapshot`)) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                conversation: useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.conversationsById[CONV_DM_ID],
+                messages: [],
+                resumeCursor: 'cur_sync_1'
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          }
+          if (url.includes('/conversations/previews')) {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                previews: useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.previews
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            )
+          }
+          if (url.includes('/directory/bots/availability')) {
+            if (opts.holdDirectory) await opts.holdDirectory()
+            return new Response(JSON.stringify({ ok: true, bots: [{ bot: makeGrokDirBot() }] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            })
+          }
+          if (url.includes('/nodes/status')) {
+            return new Response(JSON.stringify({ ok: true, nodes: [makeOnlineNode()] }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' }
+            })
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              items: [],
+              devices: [],
+              templates: [],
+              workspaces: [],
+              contacts: [],
+              delegations: [],
+              connectors: [],
+              runs: [],
+              threads: []
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
         })
+        return () => relayJobsCalls
       }
-      if (url.includes(`/conversations/${CONV_DM_ID}/snapshot`)) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            conversation: useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.conversationsById[CONV_DM_ID],
-            messages: [],
-            resumeCursor: 'cur_sync_1'
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
-      }
-      if (url.includes('/conversations/previews')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            previews: useHubConnectionStore.getState().scopedData[SCOPE_KEY]!.previews
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
-      }
-      if (url.includes('/directory/bots/availability')) {
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            bots: [{ bot: makeGrokDirBot() }]
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        )
-      }
-      if (url.includes('/nodes/status')) {
-        return new Response(JSON.stringify({ ok: true, nodes: [makeOnlineNode()] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' }
-        })
-      }
-      return new Response(JSON.stringify({ ok: true, items: [], devices: [], templates: [], workspaces: [], contacts: [], delegations: [], connectors: [], runs: [], threads: [] }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' }
+
+      // 1. Generic syncActiveHub() / quiet sync NEVER calls /relay-jobs
+      seedConversationState({
+        relayJobs: [
+          {
+            jobId: 'grj_reconnect_stale',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 30_000
+          }
+        ]
       })
-    })
+      const getCount1 = setupFetchMock({})
+      await useHubConnectionStore.getState().syncActiveHub()
+      await useHubConnectionStore.getState().syncActiveHub({ quiet: true })
+      await new Promise((r) => setTimeout(r, 20))
+      expect(getCount1()).toBe(0)
+      vi.restoreAllMocks()
 
-    // Generic full sync / directory retry MUST NOT hit /relay-jobs
-    await useHubConnectionStore.getState().syncActiveHub()
-    await useHubConnectionStore.getState().syncActiveHub({ quiet: true })
-    await new Promise((r) => setTimeout(r, 20))
-    expect(relayJobsCalls).toBe(0)
+      // 2. Real WS onReady superseded by a concurrent normal syncActiveHub(): /relay-jobs STILL runs!
+      seedConversationState({
+        wsStatus: 'reconnecting',
+        relayJobs: [
+          {
+            jobId: 'grj_reconnect_stale',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 30_000
+          }
+        ]
+      })
+      let releaseFirstDir!: () => void
+      let dirCalls = 0
+      const getCount2 = setupFetchMock({
+        holdDirectory: () => {
+          dirCalls += 1
+          if (dirCalls === 1) {
+            return new Promise<void>((resolve) => { releaseFirstDir = resolve })
+          }
+          return Promise.resolve()
+        }
+      })
+      await useHubConnectionStore.getState().connectActiveWs(CONV_DM_ID)
+      const ws1 = createdSockets[createdSockets.length - 1]!
+      ws1.onmessage?.({ data: JSON.stringify({ type: 'ws.ready', latestConfigSeq: 1 }) })
+      // Immediately supersede the onReady sync with a concurrent normal syncActiveHub()
+      const competingSync = useHubConnectionStore.getState().syncActiveHub()
+      await vi.waitFor(() => expect(releaseFirstDir).toBeTypeOf('function'))
+      releaseFirstDir()
+      await competingSync
+      await vi.waitFor(() => expect(getCount2()).toBe(1))
+      await vi.waitFor(() =>
+        expect(
+          useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+            CONV_DM_ID
+          ]?.[0]?.state
+        ).toBe('completed')
+      )
+      useHubConnectionStore.getState().disconnectActive()
+      vi.restoreAllMocks()
 
-    // Reconnect sync (`reconcileRelayJobs: true`) DOES hit /relay-jobs once
-    await useHubConnectionStore.getState().syncActiveHub({ reconcileRelayJobs: true })
-    await new Promise((r) => setTimeout(r, 20))
-    expect(relayJobsCalls).toBe(1)
+      // 3. Real WS onReady while a config.changed (node offline) arrives mid-sync: /relay-jobs STILL runs!
+      seedConversationState({
+        wsStatus: 'reconnecting',
+        relayJobs: [
+          {
+            jobId: 'grj_reconnect_stale',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 30_000
+          }
+        ]
+      })
+      let releaseOfflineDir!: () => void
+      let offlineDirCalls = 0
+      const getCount3 = setupFetchMock({
+        holdDirectory: () => {
+          offlineDirCalls += 1
+          if (offlineDirCalls === 1) {
+            return new Promise<void>((resolve) => { releaseOfflineDir = resolve })
+          }
+          return Promise.resolve()
+        }
+      })
+      await useHubConnectionStore.getState().connectActiveWs(CONV_DM_ID)
+      const ws2 = createdSockets[createdSockets.length - 1]!
+      ws2.onmessage?.({ data: JSON.stringify({ type: 'ws.ready', latestConfigSeq: 1 }) })
+      // Node goes offline mid-sync via config.changed (triggers refreshNodes / competing sync)
+      ws2.onmessage?.({
+        data: JSON.stringify({
+          type: 'event',
+          kind: 'event',
+          hubId: HUB_ID,
+          conversationId: '__hub__',
+          opaqueCursor: 'cur-cfg-2',
+          event: {
+            eventId: 'ev-node-offline',
+            conversationId: '__hub__',
+            visibleSeq: 2,
+            type: 'config.changed',
+            actorId: 'u-owner',
+            occurredAtMs: now,
+            payload: { configSeq: 2, entityType: 'node', status: 'offline' }
+          }
+        })
+      })
+      await vi.waitFor(() => expect(releaseOfflineDir).toBeTypeOf('function'))
+      releaseOfflineDir()
+      await vi.waitFor(() => expect(getCount3()).toBe(1))
+      await vi.waitFor(() =>
+        expect(
+          useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+            CONV_DM_ID
+          ]?.[0]?.state
+        ).toBe('completed')
+      )
+      useHubConnectionStore.getState().disconnectActive()
+      vi.restoreAllMocks()
+
+      // 4. Pre-disconnect /relay-jobs still pending when WS reconnects: reconnect issues a NEW request and ignores the old stale response!
+      seedConversationState({
+        wsStatus: 'reconnecting',
+        relayJobs: [
+          {
+            jobId: 'grj_reconnect_stale',
+            conversationId: CONV_DM_ID,
+            targetRouteKey: GROK_ROUTE_KEY,
+            state: 'running',
+            jobPurpose: 'direct_dm',
+            createdAtMs: now - 30_000,
+            updatedAtMs: now - 20_000
+          }
+        ]
+      })
+      let resolvePreDisconnect!: (res: Response) => void
+      const getCount4 = setupFetchMock({
+        onRelayJobs: (callIdx) => {
+          if (callIdx === 1) {
+            return new Promise<Response>((resolve) => { resolvePreDisconnect = resolve })
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              jobs: [
+                {
+                  jobId: 'grj_reconnect_stale',
+                  conversationId: CONV_DM_ID,
+                  targetRouteKey: GROK_ROUTE_KEY,
+                  state: 'completed',
+                  jobPurpose: 'direct_dm',
+                  createdAtMs: now - 30_000,
+                  updatedAtMs: now - 2_000,
+                  completedAtMs: now - 2_000
+                }
+              ]
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          )
+        }
+      })
+
+      // Launch a pre-disconnect reconcile whose HTTP response hangs
+      const preDisconnectPromise = useHubConnectionStore.getState().reconcileConversationRelayJobs(CONV_DM_ID)
+      await vi.waitFor(() => expect(resolvePreDisconnect).toBeTypeOf('function'))
+      expect(getCount4()).toBe(1)
+
+      // WS reconnects while pre-disconnect GET is still in flight -> must NOT reuse old promise; must issue call #2!
+      await useHubConnectionStore.getState().connectActiveWs(CONV_DM_ID)
+      const ws3 = createdSockets[createdSockets.length - 1]!
+      ws3.onmessage?.({ data: JSON.stringify({ type: 'ws.ready', latestConfigSeq: 3 }) })
+      await vi.waitFor(() => expect(getCount4()).toBe(2))
+      await vi.waitFor(() =>
+        expect(
+          useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+            CONV_DM_ID
+          ]?.[0]?.state
+        ).toBe('completed')
+      )
+
+      // Even when the pre-disconnect GET finally resolves later with stale `running`, it MUST be discarded!
+      resolvePreDisconnect(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            jobs: [
+              {
+                jobId: 'grj_reconnect_stale',
+                conversationId: CONV_DM_ID,
+                targetRouteKey: GROK_ROUTE_KEY,
+                state: 'running',
+                jobPurpose: 'direct_dm',
+                createdAtMs: now - 30_000,
+                updatedAtMs: now - 20_000
+              }
+            ]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      await preDisconnectPromise
+      expect(
+        useHubConnectionStore.getState().scopedData[SCOPE_KEY]?.directDmRelayJobsByConversationId?.[
+          CONV_DM_ID
+        ]?.[0]?.state
+      ).toBe('completed')
+      useHubConnectionStore.getState().disconnectActive()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('P2-5: keeps group chat 12-item retention cap isolated from DM and fixes slice(-0) when 24 in-flight jobs exist', () => {
@@ -1530,6 +1790,45 @@ describe('RHEA-980 Part B: Web InfoPanel reuses BotDetailDrawer directory overvi
       expect(enGrokOverview).toContain('ConnectionSigned in & ready')
       expect(enGrokOverview).toContain('VisibilityPrivate (owner only)')
       expect(/\p{Script=Han}/u.test(enGrokOverview)).toBe(false)
+
+      // English locale: ALL 4 abnormal cloud Bot connection states localize cleanly with ZERO CJK
+      const cloudAbnormalCases: Array<{
+        label: string
+        botPatch: Partial<HubBotDirectoryItem>
+        wsStatus: 'connected' | 'disconnected'
+        expectedEn: string
+      }> = [
+        { label: 'revoked', botPatch: { enabled: false }, wsStatus: 'connected', expectedEn: 'ConnectionRevoked' },
+        { label: 'waiting', botPatch: { enabled: true, onlineStatus: 'online' }, wsStatus: 'disconnected', expectedEn: 'ConnectionWaiting to connect' },
+        { label: 'offline', botPatch: { enabled: true, onlineStatus: 'offline' }, wsStatus: 'connected', expectedEn: 'ConnectionDisconnected' },
+        { label: 'error', botPatch: { enabled: true, onlineStatus: 'error' }, wsStatus: 'connected', expectedEn: 'ConnectionConnection error' }
+      ]
+      for (const tc of cloudAbnormalCases) {
+        seedConversationState({
+          bots: [{ ...cloudBot, ...tc.botPatch }],
+          nodes: [],
+          connectors: [
+            {
+              connectorId: 'conn-1',
+              providerId: 'gemini',
+              accountId: ACCOUNT_ID,
+              botId: 'gem-cloud-1',
+              config: {}
+            } as never
+          ],
+          wsStatus: tc.wsStatus
+        })
+        usePrefsStore.setState({ locale: 'en' })
+        const abnormalMount = mount(
+          createElement(
+            InfoPanel as React.FC<{ overrideBot?: Bot; overrideRouteKey?: string }>,
+            { overrideBot: cloudProxy, overrideRouteKey: cloudRouteKey }
+          )
+        )
+        const text = findByTestId(abnormalMount.container, 'info-panel-bot-overview')!.textContent ?? ''
+        expect(text, `cloud abnormal case: ${tc.label}`).toContain(tc.expectedEn)
+        expect(/\p{Script=Han}/u.test(text), `no CJK in ${tc.label}: ${text}`).toBe(false)
+      }
     } finally {
       Object.defineProperty(window, 'location', { configurable: true, value: prevLocation })
     }
