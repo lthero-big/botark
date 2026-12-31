@@ -27,6 +27,7 @@ import {
   GrokSessionsSection,
   GrokTasksAndSubagentsSection
 } from '@/components/grok/GrokInfoSections'
+import { GrokSharingSection } from '@/components/grok/GrokSharingSection'
 import {
   HarkBillingSection,
   HarkComputerSection,
@@ -99,6 +100,7 @@ import { BotDetailOverview } from '@/components/unified-bot/BotDetailDrawer'
 import { IconButton } from '@/components/ui/IconButton'
 import { InlineEdit } from '@/components/ui/InlineEdit'
 import { useGlide } from '@/hooks/useGlide'
+import { useNarrowViewport } from '@/hooks/useNarrowViewport'
 import { isElectron, isPureWebBrowser } from '@/lib/bridge'
 import { HubBotSettingsEditor, useCanRenameHubBots } from '@/components/unified-bot/HubBotSettingsEditor'
 import { cn } from '@/lib/cn'
@@ -111,6 +113,14 @@ import { useHubConnectionStore } from '@/store/hubConnectionStore'
 import { useUnifiedSurfaceStore } from '@/store/unifiedSurfaceStore'
 import type { Bot, BotAccount } from '@/types'
 import { AccountList } from './AccountList'
+import {
+  ManageCopyDetail,
+  ManageNavRows,
+  ManageTabs,
+  ManageUnsupported,
+  useManageCopies,
+  type ManageTab
+} from './ManageCopies'
 import { MemoryEditor } from './MemoryEditor'
 import { EmptyLine, Section, SectionsCollapsed } from './Section'
 import {
@@ -534,6 +544,10 @@ function OpenInfoPanel({
     matchedHubLocality: matchedHubBot?.locality,
     hasLocalStoreBot
   })
+  const manage = useManageCopies(hideDesktopLocalControls ? matchedHubBot : undefined)
+  const narrow = useNarrowViewport()
+  const [openManageTab, setManageTab] = useState<ManageTab>('overview')
+  const manageTab = manage?.supported ? openManageTab : 'overview'
   const [diagnosticsExpanded, setDiagnosticsExpanded] = useState(false)
   const coordinationRoomId = useRooms((s) => s.rooms.find((r) => r.coordinatorId === bot.id)?.id)
   const inspector = getPlatformInspector(bot.platformId)
@@ -564,14 +578,16 @@ function OpenInfoPanel({
       </PaneHeader>
 
       <div className="min-h-0 flex-1 overflow-y-auto pb-4">
-        <BotHero
-          key={overrideRouteKey ?? bot.id}
-          bot={bot}
-          account={activeAccount}
-          readOnlyRemote={hideDesktopLocalControls}
-          hasLocalStoreBot={hasLocalStoreBot}
-          hubRouteKey={overrideRouteKey}
-        />
+        {!(narrow && manageTab !== 'overview') && (
+          <BotHero
+            key={overrideRouteKey ?? bot.id}
+            bot={bot}
+            account={activeAccount}
+            readOnlyRemote={hideDesktopLocalControls}
+            hasLocalStoreBot={hasLocalStoreBot}
+            hubRouteKey={overrideRouteKey}
+          />
+        )}
         {!hideDesktopLocalControls && (
           <Tabs
             tabs={inspector.tabs}
@@ -581,9 +597,21 @@ function OpenInfoPanel({
           />
         )}
 
-        <div key={`${bot.id}:${activeTab}`} className="animate-veil-in">
-          {hideDesktopLocalControls ? (
+        {manage?.supported && !narrow && <ManageTabs tab={manageTab} onChange={setManageTab} />}
+
+        <div key={`${bot.id}:${activeTab}:${manageTab}`} className="animate-veil-in">
+          {manage?.supported && manageTab !== 'overview' ? (
+            <ManageCopyDetail
+              key={manageTab}
+              view={manage.view}
+              viewer={manage.viewer}
+              type={manageTab}
+              onBack={narrow ? () => setManageTab('overview') : undefined}
+            />
+          ) : hideDesktopLocalControls ? (
             <>
+              {manage?.supported && narrow && <ManageNavRows view={manage.view} onOpen={setManageTab} />}
+              {manage?.supported === false && <ManageUnsupported />}
               <Section title={desktopCopy('Bot 信息', 'Bot info')}>
                 <div className="space-y-2" data-testid="info-panel-bot-details">
                   <BotDetailOverview
@@ -730,6 +758,7 @@ function OpenInfoPanel({
               {bot.platformId === 'grok' && bot.activeAccountId && (
                 <>
                   <GrokAccountAuthSection accountId={bot.activeAccountId} />
+                  <GrokSharingSection bot={bot} />
                   <ApprovalsSection accountId={bot.activeAccountId} platformId="grok" />
                   <GrokSessionsSection
                     accountId={bot.activeAccountId}
