@@ -487,12 +487,41 @@ impl HubEngine {
             "open": open.is_ok(),
             "code": open.err().map(|e| e.code.as_str()),
         });
+        // Tells a Mac that logged in before the platform was reported correctly from any other.
+        out["macLogin"] = json!(is_mac(
+            &inner,
+            &ctx.tenant_id,
+            &ctx.actor_id,
+            &ctx.device_id
+        ));
+        out["nodes"] = json!(Self::manage_nodes(&inner, &core, ctx));
         if open.is_ok() {
             out["startGeneration"] = json!(core.start_generation());
             out["recoveryGeneration"] = json!(core.recovery_generation());
             out["reloginRequired"] = json!(!Self::manage_fresh_login(&inner, &core, ctx));
         }
         Ok(out)
+    }
+
+    fn manage_node_online(node: &HubExecutionNodeStatus) -> bool {
+        node.status == "online" && now_ms() - node.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
+    }
+
+    /// The owner's computers and what each lacks to share anything.
+    fn manage_nodes(inner: &HubInner, core: &ManageCore, ctx: &RequestContext) -> Vec<Value> {
+        let nodes = inner.event_log.execution_nodes.iter();
+        nodes
+            .filter(|n| n.tenant_id == ctx.tenant_id && n.owner_id == ctx.actor_id)
+            .map(|n| {
+                json!({
+                    "nodeId": n.node_id,
+                    "platform": n.platform,
+                    "online": Self::manage_node_online(n),
+                    "macLogin": is_mac(inner, &n.tenant_id, &n.owner_id, &n.device_id),
+                    "supported": core.node_capable(&n.tenant_id, &n.node_id, &n.device_id),
+                })
+            })
+            .collect()
     }
 
     /// Logged in with a password or a provider after the last reset. Refreshing does not count, so
@@ -576,6 +605,8 @@ impl HubEngine {
         if !Self::manage_fresh_login(inner, core, ctx) {
             return Err(ManageCode::ReloginRequired.into());
         }
+        let mut wanted = request.grantees.iter().flat_map(|g| &g.actions);
+        wanted.try_for_each(|a| core.may_offer(*a))?;
         let bot = live_bot(inner, key).filter(|b| b.route.account_id == ctx.account_id);
         let mut users = inner.users_state.users.iter();
         let version = users
@@ -708,7 +739,7 @@ impl HubEngine {
         })
     }
 
-    pub fn manage_commit_upload(&self, ctx: &RequestContext, upload: &str) -> HubResult<CopyInfo> {
+    pub fn manage_commit_upload(&self, ctx: &RequestContext, upload: &str) -> HubResult<Committed> {
         let mut notices = Vec::new();
         let info = self.with_manage(ctx, "upload.publish", None, true, |inner, core| {
             let (key, requested_by) = core
@@ -721,10 +752,17 @@ impl HubEngine {
                     return Err(e);
                 }
             }
-            let info = core.commit_upload(upload, &ctx.device_id)?;
-            notices = Self::manage_notices(core, &key, &info);
-            Ok(info)
+            let done = core.commit_upload(upload, &ctx.device_id)?;
+            if let Committed::Published(info) = &done {
+                notices = Self::manage_notices(core, &key, info.snapshot_seq, info.published_at_ms);
+            }
+            Ok(done)
         })?;
+        self.manage_send(notices);
+        Ok(info)
+    }
+
+    fn manage_send(&self, notices: Vec<ManageNotice>) {
         let inner = self.inner.read().unwrap();
         for notice in notices {
             for s in inner.ws_sessions.values() {
@@ -736,17 +774,16 @@ impl HubEngine {
                 }
             }
         }
-        Ok(info)
     }
 
-    fn manage_notices(core: &ManageCore, key: &ScopeKey, info: &CopyInfo) -> Vec<ManageNotice> {
+    fn manage_notices(core: &ManageCore, key: &ScopeKey, seq: u64, at: i64) -> Vec<ManageNotice> {
         let Some(scope) = core.scope(key) else {
             return Vec::new();
         };
         let frame = json!({
             "type": "manage.changed",
-            "snapshotSeq": info.snapshot_seq,
-            "atMs": info.published_at_ms,
+            "snapshotSeq": seq,
+            "atMs": at,
         })
         .to_string();
         core.grants()
@@ -802,7 +839,13 @@ impl HubEngine {
                 .iter()
                 .filter(|s| s.key.tenant == ctx.tenant_id && s.key.owner == ctx.actor_id)
                 .filter(|s| may(inner, core, &s.key, Action::Read, &ctx.device_id).is_ok())
-                .map(|s| json!({ "scope": s.key.reference(), "copy": core.copy_info(&s.key).ok() }))
+                .map(|s| {
+                    json!({
+                        "scope": s.key.reference(),
+                        "copy": core.copy_info(&s.key).ok(),
+                        "refresh": core.refresh_view(&s.key),
+                    })
+                })
                 .collect();
             Ok(json!({
                 "ok": true,
@@ -843,12 +886,104 @@ impl HubEngine {
         Ok((info, content))
     }
 
+    // --- refresh ---------------------------------------------------------
+
+    /// A page wants newer content. Several pages asking at once are one request.
+    pub fn manage_ask_refresh(
+        &self,
+        ctx: &RequestContext,
+        scope: &ScopeRef,
+    ) -> HubResult<RefreshState> {
+        let key = key_of(ctx, scope);
+        let bot = Some(scope.bot.as_str());
+        let state = self.with_manage(ctx, "refresh.ask", bot, false, |inner, core| {
+            may(inner, core, &key, Action::Read, &ctx.device_id)?;
+            let mut nodes = inner.event_log.execution_nodes.iter();
+            let online = nodes.any(|n| {
+                n.tenant_id == key.tenant
+                    && n.node_id == key.source_node
+                    && Self::manage_node_online(n)
+                    && core.node_capable(&n.tenant_id, &n.node_id, &n.device_id) == Some(true)
+            });
+            if !online {
+                return Ok(RefreshState::Offline);
+            }
+            core.ask_refresh(&key, &ctx.device_id)
+        })?;
+        if state == RefreshState::Requested {
+            self.manage_signal.notify_waiters();
+        }
+        Ok(state)
+    }
+
+    pub fn manage_take_refreshes(
+        &self,
+        ctx: &RequestContext,
+        node: &str,
+    ) -> HubResult<Vec<RefreshJob>> {
+        self.with_manage(ctx, "refresh.claim", None, false, |inner, core| {
+            own_node(inner, ctx, node)?;
+            Ok(
+                core.take_refreshes(&ctx.tenant_id, node, &ctx.device_id, |core, key, by| {
+                    may(inner, core, key, Action::Read, by).is_ok()
+                }),
+            )
+        })
+    }
+
+    pub fn manage_refresh_failed(
+        &self,
+        ctx: &RequestContext,
+        scope: &ScopeRef,
+        epoch: &str,
+        failure: ReadFailure,
+    ) -> HubResult<()> {
+        let key = key_of(ctx, scope);
+        let bot = Some(scope.bot.as_str());
+        let mut notices = Vec::new();
+        self.with_manage(ctx, "refresh.failed", bot, false, |inner, core| {
+            source(inner, core, &key, ctx)?;
+            core.refresh_failed(&key, epoch, &ctx.device_id, failure)?;
+            let seq = core.copy_info(&key).map_or(0, |c| c.snapshot_seq);
+            notices = Self::manage_notices(core, &key, seq, now_ms());
+            Ok(())
+        })?;
+        self.manage_send(notices);
+        Ok(())
+    }
+
+    /// For the calls every Mac makes anyway. `capable` is what this one declares. The answer goes
+    /// into the response only for a Mac that declares support, so an old one sees no difference.
+    pub fn manage_pending(
+        &self,
+        ctx: &RequestContext,
+        node: &str,
+        capable: bool,
+        once: bool,
+    ) -> Option<bool> {
+        let inner = self.inner.read().unwrap();
+        let mut core = self.manage_core()?;
+        let mut nodes = inner.event_log.execution_nodes.iter();
+        let own = nodes.any(|n| {
+            n.tenant_id == ctx.tenant_id && n.node_id == node && n.device_id == ctx.device_id
+        });
+        if own {
+            core.node_seen(&ctx.tenant_id, node, &ctx.device_id, capable);
+        }
+        capable.then(|| {
+            core.ensure_open(inner.security_state.manage_fence).is_ok()
+                && own_node(&inner, ctx, node).is_ok()
+                && core.refresh_waiting(&ctx.tenant_id, node, &ctx.device_id, once)
+        })
+    }
+
     // --- operations ------------------------------------------------------
 
     pub fn manage_submit_op(&self, ctx: &RequestContext, request: &SubmitOp) -> HubResult<OpView> {
         let key = key_of(ctx, &request.scope);
         let bot = Some(request.scope.bot.as_str());
         let view = self.with_manage(ctx, "op.submit", bot, true, |inner, core| {
+            core.may_offer(request.action.action())?;
             may(inner, core, &key, request.action.action(), &ctx.device_id)?;
             if live_bot(inner, &key).is_none_or(|b| b.provider_id != "grok") {
                 return Err(ManageCode::InvalidRequest.into());

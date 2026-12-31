@@ -14,12 +14,13 @@ mod audit;
 mod copies;
 mod io;
 mod ops;
+mod refresh;
 mod state;
 mod types;
 
 pub use audit::{FILES as AUDIT_FILES, FILE_LIMIT as AUDIT_FILE_LIMIT};
 pub use copies::{
-    BeginUpload, ChunkSpec, CopyInfo, DigestItem, UploadStatus, ACCOUNT_COPY_LIMIT,
+    BeginUpload, ChunkSpec, Committed, CopyInfo, DigestItem, UploadStatus, ACCOUNT_COPY_LIMIT,
     BUCKET_CAPACITY, BUCKET_PER_MINUTE, CHUNK_BYTES, COPY_TTL_MS, INDEX_FLUSH_MS,
     NODE_STAGING_LIMIT, STAGING_IDLE_MS,
 };
@@ -27,6 +28,9 @@ pub use io::{FaultHook, IoStats, Stage};
 pub use ops::{
     AutomationKind, ClaimedOp, OpAction, OpOutcome, OpState, OpView, PermitView, SubmitOp,
     LEASE_MS, MAX_OPS_PER_ACCOUNT, OP_KEEP_MS, PENDING_MS, PERMIT_MS, RELEASE_AFTER_MS,
+};
+pub use refresh::{
+    ReadFailure, RefreshJob, RefreshState, RefreshView, REFRESH_COOLDOWN_MS, REFRESH_PER_MINUTE,
 };
 pub use state::{Intent, LockReason, ManageCore, Phase, RevokeSpec};
 pub use types::*;
@@ -55,6 +59,9 @@ pub struct ManageTestConfig {
     pub boot_id: Option<String>,
     /// Added to both clocks.
     pub clock_offset_ms: Arc<AtomicI64>,
+    /// Accept grants and operations that change something. Until the Mac can carry them out,
+    /// no deployment can switch this on.
+    pub allow_changes: bool,
     /// Called around every durable write. Returning true fails that step.
     pub fault: FaultHook,
 }

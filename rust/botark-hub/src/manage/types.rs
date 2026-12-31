@@ -42,6 +42,8 @@ pub enum ManageCode {
     CannotProveUnsent,
     NotReleasable,
     InvalidState,
+    /// Changing things is not offered yet.
+    ActionUnavailable,
 }
 
 impl ManageCode {
@@ -81,6 +83,7 @@ impl ManageCode {
             CannotProveUnsent => "manage_cannot_prove_unsent",
             NotReleasable => "manage_not_releasable",
             InvalidState => "manage_invalid_state",
+            ActionUnavailable => "manage_action_unavailable",
         }
     }
 

@@ -8,6 +8,7 @@ use super::audit::AuditLog;
 use super::copies::{Copies, CopyIndex};
 use super::io::{self, sys, Io};
 use super::ops::{OpRecord, OpState, Target};
+use super::refresh::Refreshes;
 use super::types::*;
 use super::ManageConfig;
 use crate::crypto::{
@@ -368,6 +369,7 @@ pub struct ManageCore {
     pub(super) ops_since: HashMap<String, i64>,
     pub(super) op_limiter: crate::security::RateLimiter,
     pub(super) copies: Copies,
+    pub(super) refreshes: Refreshes,
     pub(super) audit: AuditLog,
 }
 
@@ -465,6 +467,7 @@ impl ManageCore {
             ops_since: HashMap::new(),
             op_limiter: crate::security::RateLimiter::new(10, 60_000),
             copies,
+            refreshes: Refreshes::new(),
             paths,
             cfg,
         })
@@ -472,6 +475,13 @@ impl ManageCore {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    pub fn may_offer(&self, action: Action) -> ManageResult<()> {
+        if action == Action::Read || self.cfg.test.allow_changes {
+            return Ok(());
+        }
+        Err(ManageCode::ActionUnavailable.into())
     }
 
     pub fn start_generation(&self) -> &str {
@@ -1018,6 +1028,7 @@ impl ManageCore {
         if self.ensure_open(fence).is_err() {
             return;
         }
+        self.clean_refreshes();
         let results = [
             self.cancel_orphaned_ops(),
             self.expire_ops(),

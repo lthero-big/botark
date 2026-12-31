@@ -197,6 +197,8 @@ pub struct Lab {
     pub crash: Arc<Crash>,
     /// Whether the next start turns management on.
     pub enabled: bool,
+    /// Whether grants and operations that change something are accepted.
+    pub allow_changes: bool,
     pub written: Written,
     pub clock: Arc<AtomicI64>,
     pub boot: String,
@@ -285,6 +287,7 @@ impl Lab {
             running: None,
             crash: Default::default(),
             enabled: true,
+            allow_changes: true,
             written: Default::default(),
             clock: Default::default(),
             boot: format!("boot-{id}"),
@@ -338,6 +341,7 @@ impl Lab {
             dir("permit"),
         );
         cfg.test.allow_self_owned_permit = true;
+        cfg.test.allow_changes = self.allow_changes;
         cfg.test.boot_id = Some(self.boot.clone());
         cfg.test.clock_offset_ms = self.clock.clone();
         let crash = self.crash.clone();
@@ -495,6 +499,19 @@ impl Lab {
 
     pub async fn post(&self, who: &Login, path: &str, body: Value) -> (u16, Value) {
         self.call("POST", who, path, body).await
+    }
+
+    /// Declares what the client can do, as the desktop app does.
+    pub async fn post_as(
+        &self,
+        who: &Login,
+        path: &str,
+        body: Value,
+        capabilities: &str,
+    ) -> (u16, Value) {
+        let request = self.request("POST", &who.token, path);
+        let request = request.header("x-hub-capabilities", capabilities);
+        Self::answer(request.json(&body)).await
     }
 
     pub async fn get(&self, who: &Login, path: &str) -> (u16, Value) {
