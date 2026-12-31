@@ -578,6 +578,7 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
     RES_ANDROID: 'success',
     RES_PACKAGE: 'success',
     RES_RUST_HUB: 'success',
+    RES_MANAGE_VIEW: 'success',
     RUN_WEB: 'true',
     RUN_SITE: 'true',
     RUN_ANDROID: 'true',
@@ -619,7 +620,8 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
       RES_WEB: 'success',
       RES_ANDROID: 'skipped',
       RES_PACKAGE: 'skipped',
-      RES_RUST_HUB: 'skipped'
+      RES_RUST_HUB: 'skipped',
+      RES_MANAGE_VIEW: 'skipped'
     }).status,
     0,
     'web-only PR with android, package & rust-hub skipped must pass'
@@ -634,7 +636,8 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
       RES_WEB: 'skipped',
       RES_ANDROID: 'skipped',
       RES_PACKAGE: 'skipped',
-      RES_RUST_HUB: 'success'
+      RES_RUST_HUB: 'success',
+      RES_MANAGE_VIEW: 'success'
     }).status,
     0,
     'pure Rust PR with web/android/package skipped and rust-hub succeeded must pass'
@@ -650,6 +653,7 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
       RES_ANDROID: 'skipped',
       RES_PACKAGE: 'skipped',
       RES_RUST_HUB: 'skipped',
+      RES_MANAGE_VIEW: 'skipped',
       REASON: 'pure_brand_icons_asset_check_only(files=3)'
     }).status,
     0,
@@ -663,7 +667,7 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
 
   // Fail-closed rejection cases (MUST exit non-zero)
   const mustFailCases = [
-    ['changes failure', { RES_CHANGES: 'failure', RES_WEB: 'skipped', RES_ANDROID: 'skipped', RES_PACKAGE: 'skipped', RES_RUST_HUB: 'skipped' }],
+    ['changes failure', { RES_CHANGES: 'failure', RES_WEB: 'skipped', RES_ANDROID: 'skipped', RES_PACKAGE: 'skipped', RES_RUST_HUB: 'skipped', RES_MANAGE_VIEW: 'skipped' }],
     ['changes cancelled', { RES_CHANGES: 'cancelled' }],
     ['core-verify failure', { RES_CORE: 'failure' }],
     ['core-verify cancelled', { RES_CORE: 'cancelled' }],
@@ -676,6 +680,7 @@ test('ci.yml CI Gate bash script enforces strict Fail-Closed matrix without fals
     ['triggered package failure (e.g. 1 of 3 OS failed)', { RUN_DESKTOP: 'true', RES_PACKAGE: 'failure' }],
     ['triggered package skipped', { RUN_DESKTOP: 'true', RES_PACKAGE: 'skipped' }],
     ['triggered rust-hub skipped (false green attempt)', { RUN_RUST_HUB: 'true', RES_RUST_HUB: 'skipped' }],
+    ['triggered browser run failure', { RUN_RUST_HUB: 'true', RES_MANAGE_VIEW: 'failure' }],
     ['triggered rust-hub failure', { RUN_RUST_HUB: 'true', RES_RUST_HUB: 'failure' }],
     ['triggered rust-hub cancelled', { RUN_RUST_HUB: 'true', RES_RUST_HUB: 'cancelled' }],
     ['non-triggered rust-hub failed abnormally', { RUN_RUST_HUB: 'false', RES_RUST_HUB: 'failure' }],

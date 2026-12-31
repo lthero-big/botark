@@ -596,21 +596,6 @@ jobs:
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/rust-hub-compat/manage-sandbox-check.sh "$PWD/rust/botark-hub/target/debug/botark-hub"
       - name: Install OAuth wire test dependencies
         run: npm ci --ignore-scripts --no-audit
-      - name: Shared Grok copies from the Mac service to a real browser (synthetic data)
-        env:
-          BOTARK_RUST_HUB_BIN: ${{ github.workspace }}/rust/botark-hub/target/debug/botark-hub
-          BOTARK_E2E_SCREENSHOT_DIR: ${{ runner.temp }}/manage-view
-        run: |
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-          npm run build:web
-          npx vitest run --config tests/rust-hub-compat/vitest.config.mts manage-view-wire
-      - uses: actions/upload-artifact@v7
-        if: ${{ always() }}
-        with:
-          name: manage-view-screenshots
-          path: ${{ runner.temp }}/manage-view
-          retention-days: 14
-          if-no-files-found: ignore
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -634,9 +619,52 @@ jobs:
       - name: Dual-stack Hub parity verification (ephemeral loopback)
         run: node --experimental-strip-types tests/rust-hub-compat/run-rust-parity.mjs --bin-path rust/botark-hub/target/debug/botark-hub
 
+  # Apart from the long cargo tests, so that neither waits for the other.
+  manage-view:
+    name: Shared Grok Copies (Mac service to a real browser)
+    needs: changes
+    if: ${{ success() && needs.changes.outputs.run_rust_hub == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/botark-hub/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('rust/botark-hub/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Build the Hub and the web app
+        run: |
+          cargo build --locked --manifest-path rust/botark-hub/Cargo.toml --bin botark-hub & hub=$!
+          (npm ci --ignore-scripts --no-audit && npm run build:web) & web=$!
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          wait "$hub"
+          wait "$web"
+      - name: Allow, upload, look, look with the Mac off, stop (synthetic data)
+        env:
+          BOTARK_RUST_HUB_BIN: ${{ github.workspace }}/rust/botark-hub/target/debug/botark-hub
+          BOTARK_E2E_SCREENSHOT_DIR: ${{ runner.temp }}/manage-view
+        run: npx vitest run --config tests/rust-hub-compat/vitest.config.mts manage-view-wire
+      - uses: actions/upload-artifact@v7
+        if: ${{ always() }}
+        with:
+          name: manage-view-screenshots
+          path: ${{ runner.temp }}/manage-view
+          retention-days: 14
+          if-no-files-found: ignore
+
   ci-gate:
     name: CI Gate
-    needs: [changes, core-verify, web-preview, android, package, rust-hub]
+    needs: [changes, core-verify, web-preview, android, package, rust-hub, manage-view]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -648,6 +676,7 @@ jobs:
           RES_ANDROID: ${{ needs.android.result }}
           RES_PACKAGE: ${{ needs.package.result }}
           RES_RUST_HUB: ${{ needs.rust-hub.result }}
+          RES_MANAGE_VIEW: ${{ needs.manage-view.result }}
           RUN_WEB: ${{ needs.changes.outputs.run_web }}
           RUN_SITE: ${{ needs.changes.outputs.run_site }}
           RUN_ANDROID: ${{ needs.changes.outputs.run_android }}
@@ -731,6 +760,7 @@ jobs:
           check_conditional "Android build & unit tests" "$RUN_ANDROID" "$RES_ANDROID"
           check_conditional "Package (macos/windows/ubuntu)" "$RUN_DESKTOP" "$RES_PACKAGE"
           check_conditional "Rust Hub Verify (Cargo & Dual-Stack Parity)" "$RUN_RUST_HUB" "$RES_RUST_HUB"
+          check_conditional "Shared Grok Copies (Mac service to a real browser)" "$RUN_RUST_HUB" "$RES_MANAGE_VIEW"
 
           {
             echo "### BotArk CI Gate Summary (Fail-Closed Layered CI)"
@@ -744,6 +774,7 @@ jobs:
             echo "| Android build & unit tests | \`$RUN_ANDROID\` | \`$RES_ANDROID\` |"
             echo "| Package (3 OS) | \`$RUN_DESKTOP\` | \`$RES_PACKAGE\` |"
             echo "| Rust Hub Verify (Cargo & Dual-Stack Parity) | \`$RUN_RUST_HUB\` | \`$RES_RUST_HUB\` |"
+            echo "| Shared Grok Copies (Mac service to a real browser) | \`$RUN_RUST_HUB\` | \`$RES_MANAGE_VIEW\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           [ "$fail" -eq 0 ]
