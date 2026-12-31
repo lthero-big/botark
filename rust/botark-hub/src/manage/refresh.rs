@@ -20,6 +20,8 @@ pub enum ReadFailure {
     ReadFailed,
     FormatUnknown,
     LoginRequired,
+    /// Something in it looks like a secret and could not be told apart from the rest.
+    Withheld,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

@@ -137,6 +137,168 @@ async fn only_a_mac_that_declares_support_sees_the_flag() {
     assert!(poll(&lab, "", 0).await.get("manageOpsPending").is_none());
 }
 
+/// Not even `false`: for other systems nothing may look different, whatever they declare.
+#[tokio::test]
+async fn other_systems_never_see_the_flag() {
+    let mut lab = Lab::new().await;
+    for platform in ["windows", "linux"] {
+        let (st, v) = lab.post(&lab.mac, "/auth/logout", json!({})).await;
+        assert_eq!(st, 200, "{v}");
+        lab.mac = lab.login(platform).await;
+        let node = format!("node-r1038-{platform}");
+        let body = json!({
+            "nodeId": node, "displayName": platform, "platform": platform,
+            "status": "online", "exposedBotKeys": []
+        });
+        let (st, v) = lab
+            .post_as(&lab.mac, "/nodes/status", body, "manage-v1")
+            .await;
+        assert_eq!(st, 200, "{v}");
+        assert!(v.get("manageOpsPending").is_none(), "{platform} {v}");
+        let path = format!("/nodes/{node}/collab-jobs/claim");
+        let body = json!({ "exposedBotKeys": [], "waitMs": 0 });
+        let (st, v) = lab.post_as(&lab.mac, &path, body, "manage-v1").await;
+        assert_eq!(st, 200, "{v}");
+        assert!(v.get("manageOpsPending").is_none(), "{platform} {v}");
+    }
+}
+
+fn grant_both(lab: &Lab, to: &Login) -> Value {
+    json!({
+        "scopes": [scope_of(&lab.bots[0], "tasks"), scope_of(&lab.bots[0], "automations")],
+        "grantees": [{ "deviceId": to.device, "actions": READ }]
+    })
+}
+
+/// Who may look, for every shared scope.
+async fn viewers(lab: &Lab) -> Vec<Vec<String>> {
+    let (st, v) = lab.get(&lab.mac, "/manage/grants").await;
+    assert_eq!(st, 200, "{v}");
+    let scopes = v["scopes"].as_array().unwrap().iter();
+    scopes
+        .map(|s| {
+            let grantees = s["grantees"].as_array().unwrap().iter();
+            grantees
+                .map(|g| g["deviceId"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+/// Two types that are switched on together never end up with different viewers, wherever the
+/// change is cut off.
+#[tokio::test]
+async fn several_scopes_change_together() {
+    let mut lab = Lab::new().await;
+    let (st, v) = lab
+        .post(&lab.mac, "/manage/grants", grant_both(&lab, &lab.web))
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["epochs"].as_array().unwrap().len(), 2);
+    assert_eq!(viewers(&lab).await, vec![vec![lab.web.device.clone()]; 2]);
+
+    // One part that does not fit: nothing of it happens.
+    let mut wrong = grant_both(&lab, &lab.phone);
+    wrong["scopes"][1]["bot"] = json!(lab.bots[1]);
+    let (st, v) = lab.post(&lab.mac, "/manage/grants", wrong).await;
+    assert_eq!((st, code(&v)), (400, "manage_invalid_request"));
+    let mut twice = grant_both(&lab, &lab.phone);
+    twice["scopes"][1] = twice["scopes"][0].clone();
+    assert_eq!(lab.post(&lab.mac, "/manage/grants", twice).await.0, 400);
+    let foreign = grant_both(&lab, &lab.admin);
+    assert_eq!(lab.post(&lab.mac, "/manage/grants", foreign).await.0, 400);
+    assert_eq!(viewers(&lab).await, vec![vec![lab.web.device.clone()]; 2]);
+
+    // The power goes at every write of the table while the viewer is replaced.
+    for nth in 0..4 {
+        for stage in [Stage::Before, Stage::Synced] {
+            let writes = std::sync::atomic::AtomicUsize::new(0);
+            lab.crash.when(move |kind, at| {
+                kind == "grants" && at == stage && writes.fetch_add(1, Ordering::SeqCst) == nth
+            });
+            let body = grant_both(&lab, &lab.phone);
+            let (st, _) = lab.post(&lab.mac, "/manage/grants", body).await;
+            let cut = lab.crash.happened();
+            assert!(cut || st == 200, "{nth} {st}");
+            lab.restart().await;
+            lab.hub().manage_tick();
+            let after = viewers(&lab).await;
+            assert_eq!(after.len(), 2, "{nth} {after:?}");
+            assert_eq!(after[0], after[1], "{nth}");
+            // And the Mac can finish or undo it.
+            let body = grant_both(&lab, &lab.web);
+            let (st, v) = lab.post(&lab.mac, "/manage/grants", body).await;
+            assert_eq!(st, 200, "{v}");
+            assert_eq!(viewers(&lab).await, vec![vec![lab.web.device.clone()]; 2]);
+        }
+    }
+}
+
+/// What a Mac keeps for a logout the Hub did not hear of: good for that logout, nothing else.
+#[tokio::test]
+async fn a_withdraw_ticket_ends_one_login_and_can_do_nothing_else() {
+    let mut lab = Lab::new().await;
+    for who in [&lab.web, &lab.phone, &lab.admin] {
+        let (st, v) = lab.post(who, "/manage/withdraw-ticket", json!({})).await;
+        assert_eq!((st, code(&v)), (403, "manage_source_only"), "{v}");
+    }
+    assert_eq!(lab.status(&lab.mac).await["withdrawTicket"], true);
+    let (st, v) = lab
+        .post(&lab.mac, "/manage/withdraw-ticket", json!({}))
+        .await;
+    assert_eq!(st, 200, "{v}");
+    let ticket = v["ticket"].as_str().unwrap().to_string();
+    let scope = scope_of(&lab.bots[0], "tasks");
+    share(&lab, &scope, b"{\"v\":1}").await;
+
+    // It is not a login.
+    let nobody = Login {
+        token: ticket.clone(),
+        refresh: ticket.clone(),
+        device: lab.mac.device.clone(),
+    };
+    assert_eq!(lab.get(&nobody, "/directory/bots").await.0, 401);
+    assert_eq!(lab.get(&nobody, "/manage/copies").await.0, 401);
+    assert!(lab.refresh(&nobody).await.0 >= 400);
+    let anyone = Login {
+        token: String::new(),
+        ..nobody
+    };
+    for wrong in ["", "x", &ticket[..ticket.len() - 4]] {
+        let body = json!({ "hubId": HUB, "ticket": wrong });
+        let (st, v) = lab.post(&anyone, "/manage/withdraw", body).await;
+        assert_eq!((st, code(&v)), (403, "manage_withdraw_invalid"), "{v}");
+    }
+    let body = json!({ "hubId": "hub-other", "ticket": ticket });
+    let (st, v) = lab.post(&anyone, "/manage/withdraw", body).await;
+    assert_eq!((st, code(&v)), (400, "manage_invalid_request"), "{v}");
+    lab.assert_readable(&lab.web, &scope, b"{\"v\":1}").await;
+
+    // Still good after a restart, and as often as needed.
+    lab.restart().await;
+    let body = json!({ "hubId": HUB, "ticket": ticket });
+    for _ in 0..2 {
+        let (st, v) = lab.post(&anyone, "/manage/withdraw", body.clone()).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(!v.to_string().contains(&lab.mac.device), "{v}");
+    }
+    lab.assert_unreadable(&lab.web, &scope).await;
+    assert_eq!(lab.copy_files(), 0);
+    assert_eq!(lab.get(&lab.mac, "/directory/bots").await.0, 401);
+
+    // The next login of the same Mac is another one.
+    lab.mac = lab.login("mac").await;
+    lab.report_node(&lab.mac).await;
+    share(&lab, &scope, b"{\"v\":2}").await;
+    assert_eq!(
+        lab.post(&anyone, "/manage/withdraw", body).await.0,
+        200,
+        "the old one is over already"
+    );
+    lab.assert_readable(&lab.web, &scope, b"{\"v\":2}").await;
+    lab.chat_works(&lab.web).await;
+}
+
 #[tokio::test]
 async fn nothing_changes_while_management_is_off() {
     let mut lab = Lab::new().await;
@@ -301,6 +463,21 @@ async fn an_entry_with_a_secret_is_never_published() {
     assert_eq!(lab.copy_files(), 1);
     let hidden = json!({ "v": 1, "items": [{ "title": "fine" }, { "hidden": true }] });
     lab.publish(&scope, &epoch, 3, hidden.to_string().as_bytes())
+        .await;
+
+    // Outside the list there is no entry to hide. The Mac is told so and can say why.
+    let odd = json!({ "v": 1, "items": [], "note": content["items"][1]["title"] });
+    let upload = lab
+        .stage(&scope, &epoch, 4, odd.to_string().as_bytes())
+        .await;
+    let (_, v) = lab.commit(&upload).await;
+    assert_eq!((&v["copy"], &v["secretItems"]), (&Value::Null, &json!([])));
+    let body = json!({ "scope": scope, "epoch": epoch, "failure": "withheld" });
+    let (st, v) = lab.post(&lab.mac, "/manage/refresh/failed", body).await;
+    assert_eq!(st, 200, "{v}");
+    let row = copies(&lab, &lab.web).await.remove(0);
+    assert_eq!(row["refresh"]["failure"], "withheld", "{row}");
+    lab.assert_readable(&lab.web, &scope, hidden.to_string().as_bytes())
         .await;
 }
 

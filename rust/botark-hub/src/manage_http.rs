@@ -33,6 +33,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(&p("status"), get(status))
         .route(&p("grants"), get(list_grants).post(set_grants))
         .route(&p("disable"), post(disable))
+        .route(&p("withdraw-ticket"), post(withdraw_ticket))
+        .route(&p("withdraw"), post(withdraw))
         .route(&p("uploads"), post(begin_upload))
         .route(
             &p("uploads/{upload}/chunks/{n}"),
@@ -124,6 +126,26 @@ async fn disable(
     ok(state
         .hub
         .manage_disable(&ctx, &parse::<DisableRequest>(body)?)?)
+}
+
+async fn withdraw_ticket(State(state): State<AppState>, headers: HeaderMap) -> HubResult<Response> {
+    let ctx = writer(&state, &headers)?;
+    ok(json!({ "ok": true, "ticket": state.hub.manage_withdraw_ticket(&ctx)? }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Withdraw {
+    hub_id: String,
+    ticket: String,
+}
+
+/// Without a login: the login is what is gone. The ticket can only end the one it was made for,
+/// and doing that twice changes nothing, so there is no replay check either.
+async fn withdraw(State(state): State<AppState>, body: Body) -> HubResult<Response> {
+    let w: Withdraw = parse(body)?;
+    state.hub.manage_withdraw(&w.hub_id, &w.ticket)?;
+    ok(json!({ "ok": true }))
 }
 
 async fn begin_upload(

@@ -17,6 +17,8 @@ pub enum ManageCode {
     StorageFailed,
     NotAuthorized,
     SourceOnly,
+    /// The Hub knows no such login (any more), so there is nothing left to withdraw.
+    WithdrawInvalid,
     ReloginRequired,
     InvalidRequest,
     EpochMismatch,
@@ -58,6 +60,7 @@ impl ManageCode {
             StorageFailed => "manage_storage_failed",
             NotAuthorized => "manage_not_authorized",
             SourceOnly => "manage_source_only",
+            WithdrawInvalid => "manage_withdraw_invalid",
             ReloginRequired => "manage_relogin_required",
             InvalidRequest => "manage_invalid_request",
             EpochMismatch => "manage_epoch_mismatch",
@@ -94,7 +97,9 @@ impl ManageCode {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             StorageFailed => StatusCode::INTERNAL_SERVER_ERROR,
-            NotAuthorized | SourceOnly | ReloginRequired | PermitDenied => StatusCode::FORBIDDEN,
+            NotAuthorized | SourceOnly | WithdrawInvalid | ReloginRequired | PermitDenied => {
+                StatusCode::FORBIDDEN
+            }
             InvalidRequest | OpTooOld => StatusCode::BAD_REQUEST,
             TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             StagingFull | RateLimited => StatusCode::TOO_MANY_REQUESTS,
