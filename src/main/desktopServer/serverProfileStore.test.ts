@@ -7,6 +7,7 @@ vi.mock('electron', () => ({
   app: { getLocale: () => 'en' }
 }))
 
+import { SERVER_NOT_REMOVED } from '@shared/desktopServerBridge'
 import {
   DESKTOP_SERVER_CREDENTIALS_FILE,
   DESKTOP_SERVER_PROFILES_FILE,
@@ -125,6 +126,20 @@ describe('DesktopServerProfileStore', () => {
     const activeRes = await store.setActiveSelection({ hubId: 'hub-work', accountId: 'acc-work' })
     expect(activeRes.ok).toBe(true)
     expect(activeRes.active.namespaceKey).toBe('hub-work::acc-work')
+
+    // The logins are deleted, then the list of servers cannot be written: said as it is, can be repeated
+    const writing = vi.spyOn(store as unknown as { writeDisk: () => Promise<void> }, 'writeDisk')
+    writing.mockRejectedValueOnce(new Error('ENOSPC'))
+    await expect(store.removeProfile('hub-home')).rejects.toThrow(SERVER_NOT_REMOVED)
+    expect((await store.getSessionStatus({ hubId: 'hub-home', accountId: 'acc-home' })).hasSession).toBe(false)
+    expect(store.getProfile('hub-home')).toBeTruthy()
+    expect(await store.removeProfile('hub-home')).toEqual({ ok: true, hubId: 'hub-home', purgedNamespaces: [] })
+    expect(store.getProfile('hub-home')).toBeFalsy()
+    await store.upsertProfile({ hubId: 'hub-home', displayName: 'Home Hub', endpointUrl: 'https://home.botark.example' })
+    await store.saveSessionCredential({
+      hubId: 'hub-home', accountId: 'acc-home', deviceId: 'dev-home-01', deviceKeyFingerprint: 'fp-home-01',
+      sessionId: 'sess-home-01', accessToken: 'secret-access-token-home', accessExpiresAtMs: 1_700_000_900_000, scopes: ['sync:read']
+    })
 
     // Removing hub-work purges ONLY hub-work::* namespaces and clears active selection
     const removed = await store.removeProfile('hub-work')

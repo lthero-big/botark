@@ -11,6 +11,7 @@ import {
 import {
   isValidDesktopHubId,
   normalizeCertFingerprintSha256,
+  SERVER_NOT_REMOVED,
   validateDesktopServerEndpoint,
   type DesktopSafeStorageHealthView,
   type DesktopServerActiveSelection,
@@ -409,6 +410,8 @@ export class DesktopServerProfileStore {
         activeHubId: clearActive ? null : disk.activeHubId,
         activeAccountId: clearActive ? null : disk.activeAccountId,
         profiles: nextProfiles
+      }).catch((cause: unknown) => {
+        throw new Error(SERVER_NOT_REMOVED, { cause })
       })
 
       return { ok: true, hubId: cleanId, purgedNamespaces }

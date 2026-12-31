@@ -1,7 +1,8 @@
-import type {
-  DesktopServerAbortScopeInput,
-  DesktopServerProfilesBridge,
-  DesktopServerSessionStatusView
+import {
+  SERVER_NOT_REMOVED,
+  type DesktopServerAbortScopeInput,
+  type DesktopServerProfilesBridge,
+  type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
 import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 
@@ -453,8 +454,13 @@ export function setDesktopActiveSelection(
 /** The main process could not delete a login from the disk. */
 export const LOGIN_NOT_DELETED = '没有完成：这台电脑删除不了本机保存的登录信息，账号仍然保留。请检查磁盘空间后重试。'
 
+/** The same, after the Hub has ended the login. */
+export const ENDED_LOGIN_NOT_DELETED =
+  '服务器上已经退出，但这台电脑删除不了本机保存的登录信息，账号暂时保留。请检查磁盘空间后再退出一次。'
+
 const whyKept = (error: unknown): string =>
-  error instanceof Error && error.message.includes(WITHDRAWAL_NOT_SAVED) ? WITHDRAWAL_NOT_SAVED : LOGIN_NOT_DELETED
+  [WITHDRAWAL_NOT_SAVED, SERVER_NOT_REMOVED].find((known) => error instanceof Error && error.message.includes(known)) ??
+  LOGIN_NOT_DELETED
 
 /**
  * Undefined once the login is gone, also if there was none. Otherwise it is still there, nothing
@@ -477,24 +483,30 @@ export async function clearDesktopSessionFromMain(
   return undefined
 }
 
-/** Like `clearDesktopSessionFromMain`, for a server with all its logins. */
+/**
+ * Like `clearDesktopSessionFromMain`, for a server with all its logins. `SERVER_NOT_REMOVED` means
+ * that the logins are gone and only the server is still there.
+ */
 export async function removeDesktopProfileFromMain(
   hubId: string,
   bridgeOverride?: DesktopServerProfilesBridge
 ): Promise<string | undefined> {
   const cleanHubId = hubId.trim()
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
+  let kept: string | undefined
   try {
     // `ok: false` means that the main process does not know this server.
     await bridge?.remove(cleanHubId)
   } catch (error) {
-    return whyKept(error)
+    kept = whyKept(error)
+    if (kept !== SERVER_NOT_REMOVED) return kept
   }
   const prefix = `${cleanHubId}::`
   for (const key of Array.from(verifiedVaultScopes)) {
     if (key.startsWith(prefix)) verifiedVaultScopes.delete(key)
   }
   activeAccountByHubId.delete(cleanHubId)
+  if (kept) return kept
   for (const [origin, mappedHubId] of Array.from(endpointToHubId.entries())) {
     if (mappedHubId === cleanHubId) endpointToHubId.delete(origin)
   }

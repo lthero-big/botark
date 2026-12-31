@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
-import type { DesktopServerProfilesBridge } from '@shared/desktopServerBridge'
+import { SERVER_NOT_REMOVED, type DesktopServerProfilesBridge } from '@shared/desktopServerBridge'
 import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { desktopAuthFailure } from '@/services/hubClient'
 import {
@@ -259,6 +259,52 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     await again
     expect(useHubConnectionStore.getState().getActiveSession()).toBeNull()
     expect(useHubConnectionStore.getState().profiles).toHaveLength(action === 'logout' ? 1 : 0)
+  })
+
+  it('remove: says that only the server is left when just its logins could be deleted', async () => {
+    const { remove } = setup(HOUR)
+    remove.mockRejectedValueOnce(new Error(`Error invoking remote method 'x': Error: ${SERVER_NOT_REMOVED}`))
+    expect(await useHubConnectionStore.getState().removeProfile('srv_offline')).toBe(false)
+    const st = useHubConnectionStore.getState()
+    expect(st).toMatchObject({ activeProfileId: 'srv_offline', activeAccountId: null })
+    expect(st.scopedData[SCOPE]).toBeUndefined()
+    expect(st.profiles).toMatchObject([{ id: 'srv_offline', accounts: [], lastError: SERVER_NOT_REMOVED }])
+    expect(st.notice).toMatchObject({ kind: 'error', text: SERVER_NOT_REMOVED })
+
+    expect(await st.removeProfile('srv_offline')).toBe(true)
+    expect(useHubConnectionStore.getState()).toMatchObject({ profiles: [], activeProfileId: null })
+  })
+
+  it('a login ended by the Hub: says that it is still stored here until it is deleted, and can retry', async () => {
+    const { clearSession } = setup(HOUR)
+    let fail: () => void = () => undefined
+    clearSession.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('EACCES')) }))
+    const left = () => useHubConnectionStore.getState().profiles[0]
+    useHubConnectionStore.getState().handleSessionRevoked(HUB, ACCOUNT, 'device_revoked')
+    // Cleared at once, without claiming what is not known yet.
+    expect(useHubConnectionStore.getState()).toMatchObject({ wsStatus: 'revoked', activeAccountId: null })
+    expect(useHubConnectionStore.getState().scopedData[SCOPE]).toBeUndefined()
+    expect(left()).toMatchObject({ accounts: [], undeletedLogins: [ACCOUNT] })
+    expect(left()?.lastError).toContain('设备授权已被撤销')
+    expect(left()?.lastError).not.toContain('凭据')
+    expect(useHubConnectionStore.getState().notice?.text).not.toContain('令牌')
+
+    fail()
+    await vi.waitFor(() => expect(useHubConnectionStore.getState().notice?.kind).toBe('error'))
+    expect(useHubConnectionStore.getState().notice?.text).toContain('重试删除')
+    expect(left()?.undeletedLogins).toEqual([ACCOUNT])
+
+    expect(await useHubConnectionStore.getState().deleteEndedLogins('srv_offline')).toBe(true)
+    expect(clearSession).toHaveBeenCalledTimes(2)
+    expect(left()?.undeletedLogins).toBeUndefined()
+  })
+
+  it('never deletes a newer login of the same account', async () => {
+    const { clearSession } = setup(HOUR)
+    useHubConnectionStore.setState((st) => ({ profiles: st.profiles.map((p) => ({ ...p, undeletedLogins: [ACCOUNT] })) }))
+    expect(await useHubConnectionStore.getState().deleteEndedLogins('srv_offline')).toBe(true)
+    expect(clearSession).not.toHaveBeenCalled()
+    expect(useHubConnectionStore.getState().profiles[0]).toMatchObject({ undeletedLogins: undefined, accounts: [{ accountId: ACCOUNT }] })
   })
 
   it('keeps the status the Hub sent and names other local failures as they are', () => {

@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildDesktopCspHeader,
+  SERVER_NOT_REMOVED,
   type DesktopServerProfilesBridge,
   type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
@@ -551,6 +552,9 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     // Removing Hub profile removes endpointToHubId cache too
     vi.mocked(bridge.remove).mockRejectedValueOnce(new Error('EACCES'))
     expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBe(LOGIN_NOT_DELETED)
+    expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBe('hub_rust_18852')
+    vi.mocked(bridge.remove).mockRejectedValueOnce(new Error(`Error: ${SERVER_NOT_REMOVED}`))
+    expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBe(SERVER_NOT_REMOVED)
     expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBe('hub_rust_18852')
     // Not known there at all: nothing is left to delete
     vi.mocked(bridge.remove).mockResolvedValueOnce({ ok: false, hubId: 'hub_rust_18852', purgedNamespaces: [] })
