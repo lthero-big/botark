@@ -1384,6 +1384,7 @@ const recordLocalConversationOpened = (scopeKey: string, conversationId: string)
   return seq
 }
 let snapshotRequestSeq = 0
+let messageContextReqSeq = 0
 const latestSnapshotReqSeqByConv = new Map<string, number>()
 const beginSnapshotRequest = (_scopeKey: string, _conversationId: string): number => {
   return ++snapshotRequestSeq
@@ -2154,6 +2155,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     options?: { readonly forceFresh?: boolean }
   ): Promise<void> => {
     const scopeKey = makeHubScopeKey(hubId, accountId)
+    if (get().getActiveScopeKey() !== scopeKey) return
     const inflightKey = `${scopeKey}::${conversationId}`
     if (!options?.forceFresh) {
       const existing = relayJobReconcileInFlight.get(inflightKey)
@@ -4056,9 +4058,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       if (session.mustChangePassword || session.user?.mustChangePassword) {
         return { ok: false, error: '请先完成强制密码修改后再访问消息' }
       }
+      const profileId = profile.id
       const hubId = profile.hubId
       const accountId = session.accountId
       const scopeKey = makeHubScopeKey(hubId, accountId)
+      const startActiveConvId = get().scopedData[scopeKey]?.activeConversationId ?? null
+      const startOpenSeq = localConversationOpenSeq
+      const reqSeq = ++messageContextReqSeq
 
       try {
         const resp = await runAuthed((auth) =>
@@ -4067,14 +4073,40 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             after: options?.after ?? CONTEXT_DEFAULT_AFTER
           })
         )
+        const latestState = get()
+        const switchedAccount =
+          latestState.activeProfileId !== profileId ||
+          latestState.activeAccountId !== accountId ||
+          latestState.getActiveScopeKey() !== scopeKey
+        const liveActiveConvId = latestState.scopedData[scopeKey]?.activeConversationId ?? null
+        const switchedConversation =
+          messageContextReqSeq !== reqSeq ||
+          localConversationOpenSeq !== startOpenSeq ||
+          (startActiveConvId !== null && liveActiveConvId !== startActiveConvId)
+        if (switchedAccount || switchedConversation) {
+          return {
+            ok: false,
+            code: 'CONTEXT_LOAD_SUPERSEDED',
+            error: '当前账号或会话已切换'
+          }
+        }
+
         const sortedMessages = [...resp.messages].sort((a, b) => a.seq - b.seq)
+        let switchedFromAnotherConv = false
+        let targetConvKind: ConversationKind | undefined
         updateScopeData(hubId, accountId, (prev) => {
+          switchedFromAnotherConv = prev.activeConversationId !== conversationId
           const existingConv = prev.conversationsById[conversationId]
           const existingPreview = prev.previews.find((p) => p.conversationId === conversationId)
+          const resolvedKind: ConversationKind =
+            resp.conversationKind === 'dm' || resp.conversationKind === 'group'
+              ? resp.conversationKind
+              : existingConv?.kind ?? existingPreview?.kind ?? 'group'
+          targetConvKind = resolvedKind
           const fallbackConv: HubConversationView = existingConv ?? {
             tenantId: session.tenantId,
             conversationId,
-            kind: resp.conversationKind === 'dm' ? 'dm' : 'group',
+            kind: resolvedKind,
             title: resp.conversationTitle || existingPreview?.title || conversationId,
             participants: [],
             latestSeq: resp.window.latestVisibleSeq,
@@ -4123,6 +4155,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             }
           }
         }))
+
+        if (
+          switchedFromAnotherConv &&
+          targetConvKind === 'dm' &&
+          get().activeProfileId === profileId &&
+          get().activeAccountId === accountId &&
+          get().getActiveScopeKey() === scopeKey
+        ) {
+          void reconcileConversationRelayJobsForScope(hubId, accountId, conversationId)
+        }
 
         return {
           ok: true,
