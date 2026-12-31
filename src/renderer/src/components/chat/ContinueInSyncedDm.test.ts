@@ -104,6 +104,7 @@ beforeEach(async () => {
       )
     }
     if (url.includes('ticket')) return Promise.resolve(json({ ok: true, ticket: 'x' }))
+    if (url.endsWith('/relay-jobs')) return Promise.resolve(json({ ok: true, jobs: [] }))
     acks.push(url)
     return Promise.resolve(json({ ok: true }))
   })
