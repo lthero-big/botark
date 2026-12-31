@@ -11,6 +11,7 @@ pub mod friend_mcp;
 pub mod google_jwks;
 pub mod grok_routine;
 pub mod hub_state;
+pub mod manage;
 pub mod models;
 pub mod oauth;
 pub mod prompt_templates;
