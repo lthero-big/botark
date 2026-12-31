@@ -390,6 +390,7 @@ export function LunaChatPane({
   const setPendingPermalinkJump = useHubConnectionStore((s) => s.setPendingPermalinkJump)
   const setAmbiguousPermalinkPrompt = useHubConnectionStore((s) => s.setAmbiguousPermalinkPrompt)
   const loadMessageContext = useHubConnectionStore((s) => s.loadMessageContext)
+  const markExplicitNavigation = useHubConnectionStore((s) => s.markExplicitNavigation)
   const loadMoreContextHistory = useHubConnectionStore((s) => s.loadMoreContextHistory)
   const exitContextWindowMode = useHubConnectionStore((s) => s.exitContextWindowMode)
   const resolveMessageReferences = useHubConnectionStore((s) => s.resolveMessageReferences)
@@ -1322,6 +1323,7 @@ export function LunaChatPane({
       if (destConvId === activeConvId) {
         const idx = visibleTimeline.findIndex((entry) => entry.msg.messageId === targetMessageId)
         if (idx >= 0) {
+          markExplicitNavigation()
           pushOrigin()
           const neededWindow = visibleTimeline.length - idx + 20
           if (neededWindow > renderWindowSize) {
@@ -1358,6 +1360,7 @@ export function LunaChatPane({
       visibleTimeline,
       renderWindowSize,
       pushNavigationReturn,
+      markExplicitNavigation,
       loadMessageContext,
       focusAndHighlightMessage,
       showNotice

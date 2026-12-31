@@ -1488,6 +1488,7 @@ export interface HubConnectionStoreState {
     messageId: string
   ) => void
   readonly showNotice: (kind: HubNotice['kind'], text: string) => void
+  readonly markExplicitNavigation: () => void
 
   // Active bot run lifecycle helpers
   readonly updateConversationActiveRun: (run: ActiveHubBotRun) => void
@@ -2043,7 +2044,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           prev.offlineNodeAlert?.conversationId === conversationId ? prev.offlineNodeAlert : null
       }))
     }
-    if (!shouldActivate) activate()
+    let pendingNavSeq: number | null = null
+    if (!shouldActivate) {
+      activate()
+    } else if (shouldActivate()) {
+      pendingNavSeq = bumpExplicitNavigationSeq(scopeKey)
+    }
 
     let snapshot: Awaited<ReturnType<typeof fetchConversationSnapshot>> | undefined
     const snapReqSeq = beginSnapshotRequest(scopeKey, conversationId)
@@ -2121,6 +2127,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     if (get().getActiveScopeKey() !== scopeKey) return false
     if (shouldActivate) {
       if (!shouldActivate()) return false
+      if (
+        pendingNavSeq !== null &&
+        (explicitNavigationSeqByScope.get(scopeKey) ?? 0) !== pendingNavSeq
+      ) {
+        return false
+      }
       activate()
     } else if (get().scopedData[scopeKey]?.activeConversationId !== conversationId) {
       return false
@@ -4055,6 +4067,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
 
     showNotice: (kind, text) => pushNotice(kind, text),
 
+    markExplicitNavigation: () => {
+      const scopeKey = get().getActiveScopeKey()
+      if (scopeKey) {
+        bumpExplicitNavigationSeq(scopeKey)
+      }
+    },
+
     loadMessageContext: async (conversationId, messageId, options) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
@@ -4070,14 +4089,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       const scopeKey = makeHubScopeKey(hubId, accountId)
       const startActiveConvId = get().scopedData[scopeKey]?.activeConversationId ?? null
       const navSeq = bumpExplicitNavigationSeq(scopeKey)
-
-      try {
-        const resp = await runAuthed((auth) =>
-          fetchHubMessageContext(auth, conversationId, messageId, {
-            before: options?.before ?? CONTEXT_DEFAULT_BEFORE,
-            after: options?.after ?? CONTEXT_DEFAULT_AFTER
-          })
-        )
+      const isSuperseded = (): boolean => {
         const latestState = get()
         const switchedAccount =
           latestState.activeProfileId !== profileId ||
@@ -4087,7 +4099,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const switchedConversation =
           (explicitNavigationSeqByScope.get(scopeKey) ?? 0) !== navSeq ||
           (startActiveConvId !== null && liveActiveConvId !== startActiveConvId)
-        if (switchedAccount || switchedConversation) {
+        return switchedAccount || switchedConversation
+      }
+
+      try {
+        const resp = await runAuthed((auth) =>
+          fetchHubMessageContext(auth, conversationId, messageId, {
+            before: options?.before ?? CONTEXT_DEFAULT_BEFORE,
+            after: options?.after ?? CONTEXT_DEFAULT_AFTER
+          })
+        )
+        if (isSuperseded()) {
           return {
             ok: false,
             code: 'CONTEXT_LOAD_SUPERSEDED',
@@ -4178,6 +4200,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           targetDeleted: resp.targetDeleted
         }
       } catch (err) {
+        if (isSuperseded()) {
+          return {
+            ok: false,
+            code: 'CONTEXT_LOAD_SUPERSEDED',
+            error: '当前账号或会话已切换'
+          }
+        }
         const code = err instanceof HubClientError ? err.code : undefined
         const friendly =
           err instanceof HubClientError
@@ -6769,6 +6798,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       if (!profile?.hubId || !session) {
         return { ok: false, error: '尚未连接服务器' }
       }
+      const dmScopeKey = makeHubScopeKey(profile.hubId, session.accountId)
+      const startNavSeq = (shouldActivate?.() ?? true) ? bumpExplicitNavigationSeq(dmScopeKey) : null
       const routeKey = targetRouteKey ?? buildBotRouteKey(targetRoute)
       openingDirectDmInFlightCount += 1
       set({ openingDirectDm: true })
@@ -6784,9 +6815,12 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const convId = conv.conversationId
         // The DM is always stored under the account that asked for it, but never becomes active
         // for another account or after the caller says the user has moved on.
-        const dmScopeKey = makeHubScopeKey(profile.hubId, session.accountId)
         recordLocalConversationOpened(dmScopeKey, convId)
+        const supersededBeforeDirect =
+          startNavSeq !== null &&
+          (explicitNavigationSeqByScope.get(dmScopeKey) ?? 0) !== startNavSeq
         const activate =
+          !supersededBeforeDirect &&
           get().getActiveScopeKey() === dmScopeKey &&
           (shouldActivate?.() ?? true)
         if (activate && !shouldActivate) {

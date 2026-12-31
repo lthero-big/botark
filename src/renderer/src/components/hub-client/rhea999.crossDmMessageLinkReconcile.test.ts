@@ -2013,4 +2013,266 @@ describe('RHEA-999: cross-DM message link reconciliation via loadMessageContext'
     ).toBe('completed')
     expect(useHubConnectionStore.getState().notice).toBeNull()
   })
+
+  it('R2-P2-1: clicking a loaded in-conversation reference in A while cross-DM jump B is in flight cancels B with 0 reconciliations', async () => {
+    const staleJobB = makeStaleRunningJob(CONV_DM_B, 'grj_local_override_b')
+    const targetMsgB = makeMsg({
+      id: 'm_local_override_b',
+      conversationId: CONV_DM_B,
+      seq: 1,
+      kind: 'human',
+      text: 'Stale target B',
+      createdAtMs: staleJobB.createdAtMs
+    })
+    const localMsgA1 = makeMsg({
+      id: 'm_local_a_1',
+      conversationId: CONV_DM_A,
+      seq: 1,
+      kind: 'human',
+      text: 'Loaded original message in A',
+      createdAtMs: Date.now() - 20_000
+    })
+    const refToB: HubMessageReference = {
+      sourceHubId: HUB_ID,
+      sourceConversationId: CONV_DM_B,
+      sourceMessageId: 'm_local_override_b'
+    }
+    const refToLocalA: HubMessageReference = {
+      sourceHubId: HUB_ID,
+      sourceConversationId: CONV_DM_A,
+      sourceMessageId: 'm_local_a_1'
+    }
+    const msgA2 = makeMsg({
+      id: 'm_local_a_2',
+      conversationId: CONV_DM_A,
+      seq: 2,
+      kind: 'human',
+      text: 'Links to B and local A',
+      createdAtMs: Date.now() - 10_000,
+      references: [refToB, refToLocalA]
+    })
+
+    seedMultiConvState({
+      activeConversationId: CONV_DM_A,
+      relayJobsByConv: { [CONV_DM_B]: [staleJobB] },
+      messagesByConv: { [CONV_DM_A]: [localMsgA1, msgA2] },
+      resolvedRefs: {
+        [`${HUB_ID}::${CONV_DM_B}::m_local_override_b::`]: {
+          ref: refToB,
+          status: 'resolved',
+          reasonCode: 'OK',
+          preview: {
+            hubId: HUB_ID,
+            conversationId: CONV_DM_B,
+            conversationTitle: 'Synth DM B',
+            conversationKind: 'dm',
+            messageId: 'm_local_override_b',
+            seq: 1,
+            authorId: 'u-owner',
+            authorKind: 'human',
+            authorDisplayName: 'Owner',
+            createdAtMs: targetMsgB.createdAtMs,
+            textPreview: targetMsgB.text,
+            hasMoreText: false,
+            permalink: `https://hub.r999.invalid/c/${CONV_DM_B}/m/m_local_override_b`,
+            attachments: []
+          }
+        },
+        [`${HUB_ID}::${CONV_DM_A}::m_local_a_1::`]: {
+          ref: refToLocalA,
+          status: 'resolved',
+          reasonCode: 'OK',
+          preview: {
+            hubId: HUB_ID,
+            conversationId: CONV_DM_A,
+            conversationTitle: 'Synth DM A',
+            conversationKind: 'dm',
+            messageId: 'm_local_a_1',
+            seq: 1,
+            authorId: 'u-owner',
+            authorKind: 'human',
+            authorDisplayName: 'Owner',
+            createdAtMs: localMsgA1.createdAtMs,
+            textPreview: localMsgA1.text,
+            hasMoreText: false,
+            permalink: `https://hub.r999.invalid/c/${CONV_DM_A}/m/m_local_a_1`,
+            attachments: []
+          }
+        }
+      }
+    })
+
+    let releaseContextB!: () => void
+    const contextBGate = new Promise<void>((r) => {
+      releaseContextB = r
+    })
+    const relayUrls: string[] = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/relay-jobs')) {
+        relayUrls.push(url)
+        return Response.json({ ok: true, jobs: [] })
+      }
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_local_override_b/context`)) {
+        await contextBGate
+        return Response.json({
+          ok: true,
+          hubId: HUB_ID,
+          conversationId: CONV_DM_B,
+          conversationTitle: 'Synth DM B',
+          conversationKind: 'dm',
+          targetMessageId: 'm_local_override_b',
+          targetSeq: 1,
+          targetDeleted: false,
+          messages: [targetMsgB],
+          window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+        })
+      }
+      return Response.json({ ok: true })
+    })
+
+    const mounted = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const cardB = findByTestId(mounted.container, 'cross-ref-card-m_local_override_b')!
+    const cardLocalA = findByTestId(mounted.container, 'cross-ref-card-m_local_a_1')!
+    expect(cardB).toBeTruthy()
+    expect(cardLocalA).toBeTruthy()
+
+    // 1. Click cross-DM jump to B (held in flight)
+    act(() => {
+      clickNode(cardB)
+    })
+    await vi.waitFor(() =>
+      expect(
+        vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_local_override_b/context'))
+      ).toBe(true)
+    )
+
+    // 2. Click already-loaded message reference inside A (local fast path)
+    act(() => {
+      clickNode(cardLocalA)
+    })
+
+    // 3. Release stale B response -> must NOT pull user away from A, 0 reconciliations, no warning
+    await act(async () => {
+      releaseContextB()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_A)
+    expect(relayUrls).toEqual([])
+    expect(useHubConnectionStore.getState().notice).toBeNull()
+  })
+
+  it('R2-P2-2: late 404 from a superseded loadMessageContext stays silent after switching away, while an active 404 still shows warning', async () => {
+    const refToB: HubMessageReference = {
+      sourceHubId: HUB_ID,
+      sourceConversationId: CONV_DM_B,
+      sourceMessageId: 'm_late_404'
+    }
+    const msgA = makeMsg({
+      id: 'm_a_late_404',
+      conversationId: CONV_DM_A,
+      seq: 1,
+      kind: 'human',
+      text: 'Link that will 404 late',
+      createdAtMs: Date.now() - 10_000,
+      references: [refToB]
+    })
+
+    seedMultiConvState({
+      activeConversationId: CONV_DM_A,
+      messagesByConv: { [CONV_DM_A]: [msgA] },
+      resolvedRefs: {
+        [`${HUB_ID}::${CONV_DM_B}::m_late_404::`]: {
+          ref: refToB,
+          status: 'resolved',
+          reasonCode: 'OK',
+          preview: {
+            hubId: HUB_ID,
+            conversationId: CONV_DM_B,
+            conversationTitle: 'Synth DM B',
+            conversationKind: 'dm',
+            messageId: 'm_late_404',
+            seq: 1,
+            authorId: 'u-owner',
+            authorKind: 'human',
+            authorDisplayName: 'Owner',
+            createdAtMs: Date.now() - 20_000,
+            textPreview: 'Will 404',
+            hasMoreText: false,
+            permalink: `https://hub.r999.invalid/c/${CONV_DM_B}/m/m_late_404`,
+            attachments: []
+          }
+        }
+      }
+    })
+
+    let releaseLate404!: () => void
+    const late404Gate = new Promise<void>((r) => {
+      releaseLate404 = r
+    })
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_late_404/context`)) {
+        await late404Gate
+        return new Response(
+          JSON.stringify({ ok: false, code: 'MESSAGE_UNAVAILABLE', error: 'Not found' }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_active_404/context`)) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'MESSAGE_UNAVAILABLE', error: 'Not found' }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes(`/conversations/${CONV_GROUP_G}/snapshot`)) {
+        return Response.json({
+          ok: true,
+          conversation: useHubConnectionStore.getState().scopedData[SCOPE_A]!.conversationsById[CONV_GROUP_G],
+          messages: [],
+          resumeCursor: 'cur_g_late404'
+        })
+      }
+      return Response.json({ ok: true })
+    })
+
+    const mounted = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const cardB = findByTestId(mounted.container, 'cross-ref-card-m_late_404')!
+    act(() => {
+      clickNode(cardB)
+    })
+    await vi.waitFor(() =>
+      expect(
+        vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_late_404/context'))
+      ).toBe(true)
+    )
+
+    // User switches to Group G before the 404 arrives
+    await act(async () => {
+      await useHubConnectionStore.getState().selectConversation(CONV_GROUP_G)
+    })
+    await act(async () => {
+      releaseLate404()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_GROUP_G)
+    expect(useHubConnectionStore.getState().notice).toBeNull()
+
+    // Now an active (non-superseded) 404 MUST still show the warning notice
+    await act(async () => {
+      useHubConnectionStore.getState().setPendingPermalinkJump({
+        hubId: HUB_ID,
+        conversationId: CONV_DM_B,
+        messageId: 'm_active_404',
+        origin: 'https://hub.r999.invalid'
+      })
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(useHubConnectionStore.getState().notice?.kind).toBe('warning')
+    expect(useHubConnectionStore.getState().notice?.text).toContain('消息不可用或无访问权限')
+  })
 })
