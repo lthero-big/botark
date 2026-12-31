@@ -3,6 +3,7 @@ import type {
   DesktopServerProfilesBridge,
   DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 
 export interface DesktopBridgeSessionLike {
   readonly accountId: string
@@ -449,25 +450,35 @@ export function setDesktopActiveSelection(
   return pending.then(active => latestSelection === pending && !!active)
 }
 
-export function clearDesktopSessionFromMain(
+/** False if the login is still there, see `WITHDRAWAL_NOT_SAVED`. */
+export async function clearDesktopSessionFromMain(
   ref: { readonly hubId: string; readonly accountId: string },
   bridgeOverride?: DesktopServerProfilesBridge
-): void {
+): Promise<boolean> {
   const cleanHubId = ref.hubId.trim()
   const cleanAccountId = ref.accountId.trim()
-  verifiedVaultScopes.delete(makeScopeKey(cleanHubId, cleanAccountId))
-  if (activeAccountByHubId.get(cleanHubId) === cleanAccountId) {
-    activeAccountByHubId.delete(cleanHubId)
-  }
+  const scope = makeScopeKey(cleanHubId, cleanAccountId)
+  const verified = verifiedVaultScopes.delete(scope)
+  const active = activeAccountByHubId.get(cleanHubId) === cleanAccountId
+  if (active) activeAccountByHubId.delete(cleanHubId)
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return
-  void bridge.clearSession({ hubId: cleanHubId, accountId: cleanAccountId }).catch(() => undefined)
+  if (!bridge) return true
+  const cleared = await bridge.clearSession({ hubId: cleanHubId, accountId: cleanAccountId }).then(() => true, clearedAnyway)
+  if (!cleared) {
+    if (verified) verifiedVaultScopes.add(scope)
+    if (active && !activeAccountByHubId.has(cleanHubId)) activeAccountByHubId.set(cleanHubId, cleanAccountId)
+  }
+  return cleared
 }
 
-export function removeDesktopProfileFromMain(
+/** Any other failure was never reported here and still is not. */
+const clearedAnyway = (error: unknown): boolean => !(error instanceof Error && error.message.includes(WITHDRAWAL_NOT_SAVED))
+
+/** False if the logins are still there, see `WITHDRAWAL_NOT_SAVED`. */
+export async function removeDesktopProfileFromMain(
   hubId: string,
   bridgeOverride?: DesktopServerProfilesBridge
-): void {
+): Promise<boolean> {
   const cleanHubId = hubId.trim()
   const prefix = `${cleanHubId}::`
   for (const key of Array.from(verifiedVaultScopes)) {
@@ -480,6 +491,6 @@ export function removeDesktopProfileFromMain(
     }
   }
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return
-  void bridge.remove(cleanHubId).catch(() => undefined)
+  if (!bridge) return true
+  return bridge.remove(cleanHubId).then(() => true, clearedAnyway)
 }

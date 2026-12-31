@@ -7,6 +7,7 @@ import {
   type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
 import type { HubProfile } from '@shared/hub/types'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import {
   clearDesktopSessionFromMain,
   DESKTOP_VAULT_TOKEN_SENTINEL,
@@ -539,11 +540,16 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     )
 
     // Clearing active session removes activeAccountByHubId cache
-    clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)
+    // A login the main process had to keep stays usable
+    vi.mocked(bridge.clearSession).mockRejectedValueOnce(new Error(WITHDRAWAL_NOT_SAVED))
+    expect(await clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)).toBe(false)
+    expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBe('acc_b')
+
+    void clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)
     expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBeNull()
 
     // Removing Hub profile removes endpointToHubId cache too
-    removeDesktopProfileFromMain('hub_rust_18852', bridge)
+    void removeDesktopProfileFromMain('hub_rust_18852', bridge)
     expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBeNull()
   })
 })

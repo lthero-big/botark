@@ -68,6 +68,11 @@ export function shareBlockText(block: ManageShareBlock): string {
 function readText(state: ManageReadState): string {
   if (state === 'login_required') return desktopCopy('Grok 需要重新登录。', 'Grok needs a new sign-in.')
   if (state === 'format_unknown') return desktopCopy('Grok 返回的内容无法识别。', 'Grok answered in an unknown format.')
+  if (state === 'withheld') {
+    return desktopCopy(
+      '最新内容里疑似有密钥，没有上传。其他设备看到的仍是之前的内容。',
+      'The latest content seems to contain a secret and was not uploaded. Other devices still see what was there before.')
+  }
   return desktopCopy('没有读取成功，请重试。', 'Reading failed. Try again.')
 }
 
@@ -115,9 +120,11 @@ function ShareDialog({ shareRef, sharing, state, onClose }: {
   const list = Array.isArray(devices) ? (devices as readonly HubManagedDevice[]) : []
   const selected = list.filter((device) => chosen.has(device.deviceId)).map((device) => device.deviceId)
   const readable = preview?.tasks.state === 'ok' && preview.automations.state === 'ok'
+  const previewId = preview?.previewId
   const allow = async (): Promise<void> => {
+    if (!previewId) return
     setBusy(true)
-    const result = await sharing.allow(shareRef, selected).catch(() => ({ ok: false, code: 'failed' }) as const)
+    const result = await sharing.allow(shareRef, selected, previewId).catch(() => ({ ok: false, code: 'failed' }) as const)
     setBusy(false)
     const text = resultText(result)
     setError(text)
@@ -134,7 +141,7 @@ function ShareDialog({ shareRef, sharing, state, onClose }: {
           <Button onClick={onClose}>{desktopCopy('取消', 'Cancel')}</Button>
           <Button
             variant="primary"
-            disabled={busy || !readable || selected.length === 0}
+            disabled={busy || !previewId || selected.length === 0}
             onClick={() => void allow()}
           >
             {busy ? desktopCopy('正在保存…', 'Saving…') : desktopCopy('允许并开始同步', 'Allow and start syncing')}
@@ -190,7 +197,10 @@ function ShareDialog({ shareRef, sharing, state, onClose }: {
               </div>
             )
           })}
-          {preview && !readable && <Button size="sm" onClick={load}>{desktopCopy('重试', 'Retry')}</Button>}
+          {readable && !previewId && <p className="mb-1.5 text-status-error">{shareBlockText('offline')}</p>}
+          {preview && !busy && (!previewId || error) && (
+            <Button size="sm" onClick={load}>{desktopCopy('重新预览', 'Preview again')}</Button>
+          )}
         </section>
         {error && <p role="alert" className="text-status-error">{error}</p>}
       </div>
@@ -212,6 +222,7 @@ function Sharing({ sharing, shareRef }: { sharing: ManageSharingBridge; shareRef
   const [state, setState] = useState<ManageShareState>()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
   const refresh = useCallback(() => {
     sharing.getState(shareRef).then(setState, () => undefined)
   }, [sharing, shareRef])
@@ -225,10 +236,12 @@ function Sharing({ sharing, shareRef }: { sharing: ManageSharingBridge; shareRef
     <SharingView
       state={state}
       busy={busy}
+      failed={failed}
       onChoose={() => setOpen(true)}
       onStop={() => {
         setBusy(true)
-        void sharing.disable(shareRef).catch(() => undefined).finally(() => {
+        setFailed(false)
+        void sharing.disable(shareRef).catch(() => setFailed(true)).finally(() => {
           setBusy(false)
           refresh()
         })
@@ -241,9 +254,11 @@ function Sharing({ sharing, shareRef }: { sharing: ManageSharingBridge; shareRef
   )
 }
 
-export function SharingView({ state, busy, onChoose, onStop, children }: {
+export function SharingView({ state, busy, failed, onChoose, onStop, children }: {
   state: ManageShareState
   busy: boolean
+  /** Stopping could not even be saved here. */
+  failed?: boolean
   onChoose: () => void
   onStop: () => void
   children?: React.ReactNode
@@ -272,6 +287,13 @@ export function SharingView({ state, busy, onChoose, onStop, children }: {
         )}
         {block && block !== 'unavailable' && (
           <p role="status" data-testid="grok-sharing-block" className="text-status-attention">{shareBlockText(block)}</p>
+        )}
+        {failed && (
+          <p role="alert" className="text-status-error">
+            {desktopCopy(
+              '没有停用：这台 Mac 保存不了设置，仍在同步。请检查磁盘空间后重试。',
+              'Not stopped: this Mac could not save the setting and is still syncing. Check the disk space and try again.')}
+          </p>
         )}
         <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={busy || Boolean(block)} onClick={onChoose}>

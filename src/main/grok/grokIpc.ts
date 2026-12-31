@@ -8,6 +8,7 @@ import {
   type GrokSetAccessTokenRequest
 } from '@shared/ipc'
 import { grokManageCategory, parseGrokManageRequest } from '@shared/grokManage'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { handleDispatchAccountPurged } from '../mcp/dispatchIpc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { cancelAllGrokLogins, cancelGrokLogin, onGrokAuthCaptured, openGrokLoginWindow } from './grokLogin'
@@ -172,6 +173,13 @@ export function registerGrokIpc(): void {
 
   ipcMain.handle(GROK_CHANNELS.clearAuth, async (_event, accountId: unknown) => {
     if (typeof accountId !== 'string') throw new TypeError('Invalid accountId')
+    try {
+      grokAccountListener()?.accountGone(accountId)
+    } catch {
+      // The login stays, and with it the chance to withdraw what other devices can see.
+      console.warn('[manage-sync] withdrawal not saved, the login was kept')
+      throw new Error(WITHDRAWAL_NOT_SAVED)
+    }
     const cancelLogins = () => accountId === '*' ? cancelAllGrokLogins() : cancelGrokLogin(accountId)
     cancelLogins()
     for (const request of activeRequests.values()) {
@@ -179,12 +187,6 @@ export function registerGrokIpc(): void {
     }
     getGrokMainSessionCoordinator().releaseByAccount(accountId)
     getGrokMainSessionCoordinator().clearAuthoritativeAgents(accountId)
-    try {
-      grokAccountListener()?.accountGone(accountId)
-    } catch {
-      // Nothing is uploaded without a login, and another user is noticed by the fingerprint.
-      console.warn('[manage-sync] withdrawal not saved')
-    }
     await clearGrokCredentials(accountId, () => {
       cancelLogins()
       if (accountId !== '*') broadcastAuthEvent({ accountId, signedIn: false })

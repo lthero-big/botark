@@ -146,6 +146,10 @@ export function parseManageContent<T extends ManageDataType>(type: T, json: stri
 
 // ---------------- between the Mac window and its main process ----------------
 
+/** A logout was refused because its withdrawal could not be saved. Shown to the user as it is. */
+export const WITHDRAWAL_NOT_SAVED =
+  '没有退出：这台 Mac 保存不了撤销记录，也联系不上服务器，现在退出会让其他设备继续看到已同步的内容。请检查磁盘空间，或联网后再退出。'
+
 export interface ManageShareRef {
   readonly hubId: string
   readonly accountId: string
@@ -166,7 +170,13 @@ export type ManageShareBlock =
   /** This login was recorded with another platform, or before the server was reset. */
   | 'relogin'
 
-export type ManageReadState = 'ok' | 'read_failed' | 'format_unknown' | 'login_required'
+export type ManageReadState =
+  | 'ok'
+  | 'read_failed'
+  | 'format_unknown'
+  | 'login_required'
+  /** Not uploaded: something in it looks like a secret and could not be left out by itself. */
+  | 'withheld'
 
 export interface ManageShareState {
   readonly block?: ManageShareBlock
@@ -180,6 +190,8 @@ export interface ManageShareState {
 }
 
 export interface ManageSharePreview {
+  /** Needed to allow. Missing if something could not be read or changed while it was read. */
+  readonly previewId?: string
   readonly tasks: { readonly state: ManageReadState; readonly content?: ManageContent<'tasks'> }
   readonly automations: { readonly state: ManageReadState; readonly content?: ManageContent<'automations'> }
 }
@@ -191,8 +203,8 @@ export type ManageShareResult =
 export interface ManageSharingBridge {
   getState(ref: ManageShareRef): Promise<ManageShareState>
   preview(ref: ManageShareRef): Promise<ManageSharePreview>
-  /** The complete list of devices that may look. */
-  allow(ref: ManageShareRef, grantees: readonly string[]): Promise<ManageShareResult>
+  /** The complete list of devices that may look, for exactly what that preview showed. */
+  allow(ref: ManageShareRef, grantees: readonly string[], previewId: string): Promise<ManageShareResult>
   disable(ref: ManageShareRef): Promise<ManageShareResult>
   onChanged(listener: () => void): () => void
 }

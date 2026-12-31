@@ -81,9 +81,11 @@ export function registerManageSyncIpc(
   handle(MANAGE_SHARING_CHANNELS.getState, (ref) => service.getState(ref))
   handle(MANAGE_SHARING_CHANNELS.preview, (ref) => service.preview(ref))
   handle(MANAGE_SHARING_CHANNELS.disable, (ref) => service.disable(ref))
-  handle(MANAGE_SHARING_CHANNELS.allow, (ref, grantees) => {
-    if (!Array.isArray(grantees)) throw new TypeError('Invalid sharing request')
-    return service.allow(ref, grantees as string[])
+  handle(MANAGE_SHARING_CHANNELS.allow, (ref, raw) => {
+    const input = asObj(raw)
+    const { grantees, previewId } = input ?? {}
+    if (!Array.isArray(grantees) || typeof previewId !== 'string') throw new TypeError('Invalid sharing request')
+    return service.allow(ref, grantees as string[], previewId)
   })
   service.onChanged(() => {
     const win = getMainWindow()

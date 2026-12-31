@@ -3,7 +3,7 @@ import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/c
 import { getBridge } from '@/lib/bridge'
 import { emitManageNotice } from '@/services/manageClient'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
-import { MANAGE_CAPABILITY } from '@shared/manageSync'
+import { MANAGE_CAPABILITY, WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
@@ -5298,7 +5298,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         purgeMemory(target.hubId)
         webAuth.notifyProfileRemoved(target.hubId, target.accounts.map((a) => a.accountId))
         abortDesktopHubScope({ hubId: target.hubId })
-        removeDesktopProfileFromMain(target.hubId)
+        void removeDesktopProfileFromMain(target.hubId).then((removed) => {
+          if (!removed) pushNotice('error', WITHDRAWAL_NOT_SAVED)
+        })
       }
       const removingActive = get().activeProfileId === profileId
       if (removingActive) {
@@ -6102,12 +6104,16 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       } catch {
         confirmed = false
       }
+      // The Mac keeps the login if it could not note what the Hub has to be told later.
+      if (!(await clearDesktopSessionFromMain({ hubId, accountId }))) {
+        pushNotice('error', WITHDRAWAL_NOT_SAVED)
+        return false
+      }
       clearPendingRefreshAttempt({ hubId, accountId })
       webAuth.notifyLogout({ hubId, accountId })
 
       teardownActiveWs(true)
       abortDesktopHubScope({ hubId, accountId })
-      clearDesktopSessionFromMain({ hubId, accountId })
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
       const debounceTimer = configSyncDebounceTimers.get(key)
@@ -6454,7 +6460,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       webAuth.notifyRevoked({ hubId, accountId }, reason || 'revoked')
       const key = makeHubScopeKey(hubId, accountId)
       abortDesktopHubScope({ hubId, accountId })
-      clearDesktopSessionFromMain({ hubId, accountId })
+      void clearDesktopSessionFromMain({ hubId, accountId }).then((cleared) => {
+        if (!cleared) pushNotice('error', WITHDRAWAL_NOT_SAVED)
+      })
       if (activeWsScope === key || get().getActiveScopeKey() === key) {
         teardownActiveWs(true)
       }

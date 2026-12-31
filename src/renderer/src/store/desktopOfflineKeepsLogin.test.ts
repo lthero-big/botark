@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopServerProfilesBridge } from '@shared/desktopServerBridge'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { desktopAuthFailure } from '@/services/hubClient'
 import {
   DESKTOP_VAULT_TOKEN_SENTINEL,
@@ -226,6 +227,19 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     await connect()
     expect(refreshSession).toHaveBeenCalledTimes(1)
     expectLoginKept(clearSession)
+  })
+
+  it('logout: stays logged in, with the reason, when the Mac could not save the withdrawal', async () => {
+    const { clearSession } = setup(HOUR)
+    clearSession.mockRejectedValueOnce(new Error(`Error invoking remote method 'x': Error: ${WITHDRAWAL_NOT_SAVED}`))
+    expect(await useHubConnectionStore.getState().logoutCurrentUser()).toBe(false)
+    const kept = useHubConnectionStore.getState()
+    expect(kept.profiles[0]?.accounts).toHaveLength(1)
+    expect(kept.activeAccountId).toBe(ACCOUNT)
+    expect(kept.notice).toMatchObject({ kind: 'error', text: WITHDRAWAL_NOT_SAVED })
+
+    await useHubConnectionStore.getState().logoutCurrentUser()
+    expect(useHubConnectionStore.getState().getActiveSession()).toBeNull()
   })
 
   it('keeps the status the Hub sent and names other local failures as they are', () => {

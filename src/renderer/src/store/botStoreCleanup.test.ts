@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { adapterRegistry } from '@adapters/registry'
 import { flushWorkspacePersistence, useBotStore } from '@/store/botStore'
 import type { Bot, BotAccount } from '@/types'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 
 function seedAccount(platformId: Bot['platformId'], accountId: string) {
   const bot: Bot = {
@@ -94,6 +95,19 @@ describe('cleanupAccount per-account proxy credential hygiene', () => {
     expect(setProxy).toHaveBeenCalledTimes(2)
     expect(setProxy).toHaveBeenLastCalledWith(keepAccount.id, { mode: 'direct' })
   })
+
+  it.each(['signOutAccount', 'removeAndClearAccount', 'removeBot', 'clearAllCredentials'] as const)(
+    'says that a Grok login was kept because its withdrawal could not be saved: %s', async (action) => {
+      const { bot, account } = seedAccount('grok', 'acc_grok_kept')
+      const clearAuth = vi.fn(async () => { throw new Error(`Error invoking remote method 'x': Error: ${WITHDRAWAL_NOT_SAVED}`) })
+      vi.stubGlobal('window', { electron: { grok: { clearAuth } }, localStorage: { removeItem: () => {} } })
+      const store = useBotStore.getState()
+      if (action === 'signOutAccount') await store.signOutAccount(account.id)
+      else if (action === 'removeAndClearAccount') await store.removeAndClearAccount(bot.id, account.id)
+      else if (action === 'removeBot') await store.removeBot(bot.id)
+      else await expect(store.clearAllCredentials()).rejects.toThrow(WITHDRAWAL_NOT_SAVED)
+      expect(useBotStore.getState().accounts[account.id]).toMatchObject({ statusDetail: WITHDRAWAL_NOT_SAVED })
+    })
 
   it('clears shared per-account proxy credentials for non-Muse accounts on sign-out', async () => {
     const { account } = seedAccount('hark', 'acc_hark_proxy')

@@ -25,8 +25,11 @@ import {
   type ManageScope,
   type ManageShare,
   type ManageSyncStore,
-  type PendingLogout
+  type PendingLogout,
+  type PendingRevoke,
+  type StoredTicket
 } from './manageSyncStore'
+import { openTicket, sealTicket } from './withdrawTicket'
 
 const BASE = '/api/hub/v1'
 const CHUNK_BYTES = 128 * 1024
@@ -34,6 +37,10 @@ const CHUNK_BYTES = 128 * 1024
 export const UPLOAD_COOLDOWN_MS = 60_000
 export const CHECK_INTERVAL_MS = 30 * 60_000
 const RETRY_MS = 60_000
+const MAX_LOGOUT_RETRY_MS = 30 * 60_000
+const DAY_MS = 24 * 60 * 60_000
+/** The Hub drops a copy 30 days after the last contact. Later there is nothing left to withdraw. */
+export const WITHDRAWAL_LIFETIME_MS = 31 * DAY_MS
 const MAX_GRANTEES = 20
 
 type GrokListKindHere = 'tasks' | 'automations' | 'routines'
@@ -52,6 +59,7 @@ export interface ManageSyncDeps {
   readonly readList: <K extends GrokListKindHere>(
     kind: K, localAccountId: string, agentId: string, signal: AbortSignal
   ) => Promise<ManageListResult<K>>
+  /** Encryption with the keychain of the system. Both throw while it is not available. */
   readonly seal: (text: string) => Promise<string>
   readonly open: (sealed: string) => Promise<string>
   readonly send?: typeof sendSecureHubJsonRequest
@@ -76,6 +84,14 @@ interface Connection {
   readonly endpoint: ManageEndpoint
   readonly secret: DecryptedDesktopSessionSecret
   readonly signal: AbortSignal
+}
+
+/** Whose lists a preview showed, and which login may allow them. */
+interface Source {
+  readonly identity: string
+  readonly deviceId: string
+  readonly nodeId: string
+  readonly boundTo: string
 }
 
 interface HubScope {
@@ -104,6 +120,8 @@ interface Slot {
 
 const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex')
 const accountKey = (ref: { hubId: string; accountId: string }): string => `${ref.hubId}::${ref.accountId}`
+const sameAccount = (a: { hubId: string; accountId: string }, b: { hubId: string; accountId: string }): boolean =>
+  accountKey(a) === accountKey(b)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512
 /** Worth another try soon. Anything else waits for the next regular check. */
 const RETRY_CODES = new Set([
@@ -132,7 +150,14 @@ export class ManageSyncService {
   private readonly send: typeof sendSecureHubJsonRequest
   private readonly listeners = new Set<() => void>()
   private readonly offered = new Map<string, boolean>()
-  private readonly previewed = new Set<string>()
+  /** The latest usable preview of each bot. */
+  private readonly previews = new Map<string, { readonly id: string; readonly source: Source }>()
+  /** Counts whatever makes a preview that is being read worthless. */
+  private revision = 0
+  /** Logins that are being deleted right now: neither used nor taken for still active. */
+  private readonly leaving = new Set<string>()
+  private ticketFor?: string
+  private logoutTries = 0
   private readonly slots = new Map<string, Slot>()
   private readonly reads = new Map<string, { state: ManageReadState; syncedAtMs?: number }>()
   private queue: Promise<unknown> = Promise.resolve()
@@ -191,62 +216,91 @@ export class ManageSyncService {
     if (any) this.kick()
   }
 
-  /** The Grok login is going away. Saved here before the logout continues. */
+  /**
+   * The Grok login is going away. Saved here before the logout continues; throws if that failed,
+   * and then the login has to stay, or nobody would know any more what to withdraw.
+   */
   grokAccountGone(localAccountId: string): void {
     const gone = (id: string): boolean => localAccountId === '*' || id === localAccountId
-    this.previewed.clear()
+    this.dropPreviews()
     this.interrupt()
-    this.deps.state.update((state) => {
-      const shares = state.shares.filter((share) => gone(share.localAccountId))
-      const refs = new Map(shares.map((share) => [`${accountKey(share)}::${share.nodeId}`, share]))
-      return {
-        shares: state.shares.filter((share) => !shares.includes(share)),
+    try {
+      const { shares, accountRefs } = this.deps.state.read()
+      const ended = shares.filter((share) => gone(share.localAccountId))
+      if (!ended.length && !Object.keys(accountRefs).some(gone)) return
+      this.deps.state.update((state) => ({
+        shares: state.shares.filter((share) => !ended.includes(share)),
         accountRefs: Object.fromEntries(Object.entries(state.accountRefs).filter(([id]) => !gone(id))),
+        // One per bot, although it covers the whole Grok account: each bot shows its own state.
         revokes: [
           ...state.revokes,
-          ...[...refs.values()].map((share) => ({
-            id: newManageId(), hubId: share.hubId, accountId: share.accountId, bot: share.bot,
-            request: { kind: 'platformAccount' as const, nodeId: share.nodeId, platformAccount: share.platformAccount }
+          ...ended.map((share) => this.revokeOf(share, {
+            kind: 'platformAccount', nodeId: share.nodeId, platformAccount: share.platformAccount
           }))
         ]
-      }
-    })
-    this.emit()
-    this.kick()
-  }
-
-  /**
-   * The Hub login is about to be deleted from this Mac. If the Hub could not be told, the copies
-   * would stay, so the login is kept, encrypted, for the logout request and nothing else.
-   */
-  async hubLoggingOut(hubId: string, accountId?: string): Promise<void> {
-    this.interrupt()
-    const accounts = new Set(this.shares()
-      .filter((share) => share.hubId === hubId && (accountId === undefined || share.accountId === accountId))
-      .map((share) => share.accountId))
-    for (const account of accounts) {
-      const secret = await this.deps.profiles.readSessionSecretForMain({ hubId, accountId: account })
-      const profile = this.deps.profiles.getProfile(hubId)
-      if (!secret || !profile) continue
-      const logout: PendingLogout = {
-        hubId,
-        accountId: account,
-        sessionId: secret.sessionId,
-        endpoint: endpointOf(profile),
-        sealed: await this.deps.seal(JSON.stringify({
-          accessToken: secret.accessToken,
-          refreshToken: secret.refreshToken,
-          deviceId: secret.deviceId,
-          deviceKeyFingerprint: secret.deviceKeyFingerprint
-        }))
-      }
-      this.deps.state.update(({ logouts }) => ({
-        logouts: [...logouts.filter((l) => l.sessionId !== logout.sessionId), logout]
       }))
+      this.forget(ended)
+    } finally {
+      this.emit()
+      this.kick()
     }
   }
 
-  /** Continue after `hubLoggingOut`, when the login is gone. */
+  /**
+   * The Hub login is about to be deleted from this Mac. Everything it shared, and everything whose
+   * withdrawal is still waiting, is noted first, with the ticket that can only end this login.
+   * Throws if that could not be saved and the Hub could not be told right now either. The login
+   * then has to stay. `hubLogoutDone` has to follow in every other case.
+   */
+  async hubLoggingOut(hubId: string, accountId?: string): Promise<void> {
+    if (!this.deps.isMac) return
+    const ours = (ref: { hubId: string; accountId: string }): boolean =>
+      ref.hubId === hubId && (accountId === undefined || ref.accountId === accountId)
+    const leaving = this.leavingKey(hubId, accountId)
+    this.dropPreviews()
+    this.leaving.add(leaving)
+    this.interrupt()
+    try {
+      const before = this.deps.state.read()
+      if (![...before.shares, ...before.tickets, ...before.revokes].some(ours)) return
+      const owing = new Set([...before.shares, ...before.revokes].filter(ours).map(accountKey))
+      const tickets = before.tickets.filter((ticket) => ours(ticket) && owing.has(accountKey(ticket)))
+      const shares = before.shares.filter(ours)
+      try {
+        this.deps.state.update((state) => ({
+          shares: state.shares.filter((share) => !ours(share)),
+          tickets: state.tickets.filter((ticket) => !ours(ticket)),
+          revokes: [...state.revokes, ...this.scopeRevokes(shares)],
+          logouts: [
+            ...state.logouts.filter((l) => !tickets.some((t) => t.deviceId === l.deviceId)),
+            ...tickets.map((ticket) => ({ ...ticket, savedAtMs: this.now() }))
+          ]
+        }))
+        this.forget(shares)
+      } catch (error) {
+        // What stays in the file belongs to an ended login; the next one withdraws it again.
+        const signal = AbortSignal.timeout(10_000)
+        const told = await Promise.all([...owing].map(async (key) => {
+          const ticket = tickets.find((t) => accountKey(t) === key)
+          return ticket !== undefined && await this.withdraw(ticket, signal, true)
+        }))
+        if (!told.every(Boolean)) throw error
+      }
+    } catch (error) {
+      this.leaving.delete(leaving)
+      this.kick()
+      throw error
+    } finally {
+      this.emit()
+    }
+  }
+
+  hubLogoutDone(hubId: string, accountId?: string): void {
+    this.leaving.delete(this.leavingKey(hubId, accountId))
+    this.kick()
+  }
+
+  /** Something may have to be done. */
   kick(): void {
     if (!this.deps.isMac || this.stopped) return
     this.again = true
@@ -284,61 +338,90 @@ export class ManageSyncService {
 
   async preview(ref: ManageShareRef): Promise<ManageSharePreview> {
     const signal = new AbortController().signal
+    const key = this.previewKey(ref)
+    const revision = this.revision
+    this.previews.delete(key)
+    const before = await this.source(ref)
     const tasks = await this.read('tasks', ref, signal)
     const automations = await this.read('automations', ref, signal)
-    if (tasks.state === 'ok' && automations.state === 'ok') this.previewed.add(this.previewKey(ref))
-    return { tasks, automations }
+    const after = await this.source(ref)
+    if (revision !== this.revision || JSON.stringify(before) !== JSON.stringify(after)) {
+      // Possibly the lists of two different users.
+      return { tasks: { state: 'read_failed' }, automations: { state: 'read_failed' } }
+    }
+    if (!after || tasks.state !== 'ok' || automations.state !== 'ok') return { tasks, automations }
+    const previewId = newManageId()
+    this.previews.set(key, { id: previewId, source: after })
+    return { previewId, tasks, automations }
   }
 
-  allow(ref: ManageShareRef, grantees: readonly string[]): Promise<ManageShareResult> {
+  allow(ref: ManageShareRef, grantees: readonly string[], previewId: string): Promise<ManageShareResult> {
     return this.exclusive(async () => {
-      const devices = [...new Set(grantees)]
+      const devices = [...new Set(grantees)].sort()
       if (![ref.bot, ref.localAccountId, ref.agentId].every(isId) || devices.length === 0 ||
           devices.length > MAX_GRANTEES || !devices.every(isId)) return { ok: false, code: 'invalid_request' }
-      const before = this.find(ref)
-      const same = before && before.localAccountId === ref.localAccountId && before.agentId === ref.agentId
-      if (!same && !this.previewed.has(this.previewKey(ref))) return { ok: false, code: 'preview_required' }
+      const key = this.previewKey(ref)
+      const preview = this.previews.get(key)
+      if (!preview || preview.id !== previewId) return { ok: false, code: 'preview_required' }
       const abort = (this.current = new AbortController())
-      const connection = await this.connect(abort.signal)
-      if (!connection || accountKey(connection) !== accountKey(ref)) return { ok: false, code: 'unavailable' }
+      const stillSeen = async (): Promise<boolean> =>
+        JSON.stringify(await this.source(ref)) === JSON.stringify(preview.source) &&
+        this.previews.get(key) === preview && !abort.signal.aborted
+      const refuse = (): ManageShareResult => {
+        if (this.previews.get(key) === preview) this.previews.delete(key)
+        return { ok: false, code: 'preview_required' }
+      }
       try {
-        if (before && !this.sameSource(before, ref, connection)) this.retire([before])
+        const connection = await this.connect(abort.signal)
+        if (!connection || !sameAccount(connection, ref)) return { ok: false, code: 'unavailable' }
+        if (!(await stillSeen())) return refuse()
+        const { identity, deviceId, nodeId } = preview.source
+        const before = this.find(ref)
+        if (before && (before.localAccountId !== ref.localAccountId || before.agentId !== ref.agentId ||
+            before.identity !== identity || before.deviceId !== deviceId || before.nodeId !== nodeId)) this.retire([before])
+        await this.drainLogouts(abort.signal)
         await this.drainRevokes(connection)
         const block = await this.block(connection)
         if (block) return { ok: false, code: block }
-        const identity = await this.deps.identity(ref.localAccountId)
-        if (!identity) return { ok: false, code: 'login_required' }
         const status = await this.call(connection, 'GET', '/manage/status')
+        await this.ensureTicket(connection)
+        if (!(await stillSeen())) return refuse()
         const known = this.find(ref)
         const share: ManageShare = {
           hubId: ref.hubId,
           accountId: ref.accountId,
-          deviceId: connection.secret.deviceId,
-          nodeId: connection.nodeId,
+          deviceId,
+          nodeId,
           bot: ref.bot,
           localAccountId: ref.localAccountId,
           agentId: ref.agentId,
           platformAccount: this.deps.state.platformRef(ref.localAccountId),
           identity,
           recoveryGeneration: String(status['recoveryGeneration'] ?? ''),
-          grantees: devices
+          grantees: known?.grantees ?? [],
+          changing: true
         }
-        if (abort.signal.aborted) return { ok: false, code: 'failed' }
         // Here first: whatever the Hub may already have accepted when something fails can then
-        // be withdrawn, also after a crash.
+        // be compared or withdrawn, also after a crash.
         this.replaceShare(share)
         try {
-          for (const dataType of MANAGE_DATA_TYPES) {
-            await this.call(connection, 'POST', '/manage/grants', {
-              scope: this.scope(share, dataType),
-              grantees: devices.map((deviceId) => ({ deviceId, actions: ['read'] }))
-            })
-            this.slot(share, dataType).dirty = true
-          }
+          // Both lists in one request, so that no device ever sees only one of them.
+          await this.call(connection, 'POST', '/manage/grants', {
+            scopes: MANAGE_DATA_TYPES.map((dataType) => this.scope(share, dataType)),
+            grantees: devices.map((device) => ({ deviceId: device, actions: ['read'] }))
+          })
         } catch (error) {
-          if (!known || abort.signal.aborted) this.retire([share])
+          // Something new is taken back. A change of devices is looked up on the Hub next.
+          if (!known) this.retireIfPresent(share)
           throw error
         }
+        if (!(await stillSeen())) {
+          this.retireIfPresent(share)
+          return refuse()
+        }
+        this.replaceShare({ ...share, grantees: devices, changing: undefined })
+        this.previews.delete(key)
+        for (const dataType of MANAGE_DATA_TYPES) this.slot(share, dataType).dirty = true
         return { ok: true }
       } catch {
         return { ok: false, code: 'failed' }
@@ -351,6 +434,7 @@ export class ManageSyncService {
 
   /** Takes effect here at once. `pending` means the Hub has not confirmed it yet. */
   async disable(ref: ManageShareRef): Promise<ManageShareResult> {
+    this.dropPreviews()
     this.interrupt()
     const share = this.find(ref)
     if (share) this.retire([share])
@@ -396,22 +480,31 @@ export class ManageSyncService {
     return { nodeId: share.nodeId, platformAccount: share.platformAccount, bot: share.bot, dataType }
   }
 
+  private revokeOf(share: ManageShare, request: ManageRevokeRequest): PendingRevoke {
+    return {
+      id: newManageId(), hubId: share.hubId, accountId: share.accountId, deviceId: share.deviceId,
+      bot: share.bot, savedAtMs: this.now(), request
+    }
+  }
+
+  private scopeRevokes(shares: readonly ManageShare[]): PendingRevoke[] {
+    return shares.flatMap((share) => MANAGE_DATA_TYPES.map((dataType) =>
+      this.revokeOf(share, { kind: 'scope', scope: this.scope(share, dataType) })))
+  }
+
   /** Stops sharing here and notes what the Hub has to be told, in one write. */
   private retire(gone: readonly ManageShare[]): void {
     if (gone.length === 0) return
-    const requests = gone.flatMap((share) => MANAGE_DATA_TYPES.map((dataType) => ({
-      share, request: { kind: 'scope' as const, scope: this.scope(share, dataType) }
-    })))
     this.deps.state.update((state) => ({
-      shares: state.shares.filter((share) => !gone.some((g) => accountKey(g) === accountKey(share) && g.bot === share.bot)),
-      revokes: [
-        ...state.revokes,
-        ...requests.map(({ share, request }) => ({
-          id: newManageId(), hubId: share.hubId, accountId: share.accountId, bot: share.bot, request
-        }))
-      ]
+      shares: state.shares.filter((share) => !gone.some((g) => sameAccount(g, share) && g.bot === share.bot)),
+      revokes: [...state.revokes, ...this.scopeRevokes(gone)]
     }))
     this.forget(gone)
+  }
+
+  /** Unless something else has withdrawn it meanwhile. */
+  private retireIfPresent(share: ManageShare): void {
+    if (this.find(share)) this.retire([share])
   }
 
   private forget(gone: readonly ManageShare[]): void {
@@ -436,9 +529,33 @@ export class ManageSyncService {
     return JSON.stringify([ref.hubId, ref.accountId, ref.bot, ref.localAccountId, ref.agentId])
   }
 
-  private sameSource(share: ManageShare, ref: ManageShareRef, connection: Connection): boolean {
-    return share.localAccountId === ref.localAccountId && share.agentId === ref.agentId &&
-      share.deviceId === connection.secret.deviceId && share.nodeId === connection.nodeId
+  /** Undefined while nobody is logged in, here or there, or the bot is linked to something else. */
+  private async source(ref: ManageShareRef): Promise<Source | undefined> {
+    const node = this.deps.node()
+    if (!node || !sameAccount(node, ref) || this.isLeaving(node)) return undefined
+    const binding = this.deps.binding(ref.bot)
+    if (binding && (binding.localAccountId !== ref.localAccountId ||
+        (binding.selectedAgentId && binding.selectedAgentId !== ref.agentId))) return undefined
+    const secret = await this.deps.profiles.readSessionSecretForMain(node)
+    const identity = await this.deps.identity(ref.localAccountId)
+    if (!secret || !identity) return undefined
+    return {
+      identity, deviceId: secret.deviceId, nodeId: node.nodeId,
+      boundTo: JSON.stringify([binding?.localAccountId ?? null, binding?.selectedAgentId ?? null])
+    }
+  }
+
+  private dropPreviews(): void {
+    this.revision++
+    this.previews.clear()
+  }
+
+  private leavingKey(hubId: string, accountId: string | undefined): string {
+    return accountKey({ hubId, accountId: accountId ?? '*' })
+  }
+
+  private isLeaving(ref: { hubId: string; accountId: string }): boolean {
+    return this.leaving.has(accountKey(ref)) || this.leaving.has(this.leavingKey(ref.hubId, undefined))
   }
 
   // ---------------- queue ----------------
@@ -480,12 +597,14 @@ export class ManageSyncService {
   private async cycle(): Promise<void> {
     const abort = (this.current = new AbortController())
     try {
+      this.expire()
       await this.drainLogouts(abort.signal)
       const connection = await this.connect(abort.signal)
       if (!connection) return
       this.retire(await this.outdated(connection))
       await this.drainRevokes(connection)
       const allowed = await this.fetchAllowed(connection)
+      if (allowed && this.shares().some((share) => sameAccount(share, connection))) await this.ensureTicket(connection)
       if (allowed) await this.sync(connection, allowed)
       // Closed for now. Asking again costs the Hub nothing but a look.
       else if (this.shares().length) this.wakeIn(5 * RETRY_MS)
@@ -502,7 +621,7 @@ export class ManageSyncService {
 
   private async connect(signal: AbortSignal): Promise<Connection | undefined> {
     const node = this.deps.node()
-    if (!this.deps.isMac || !node || this.offered.get(node.hubId) !== true) return undefined
+    if (!this.deps.isMac || !node || this.isLeaving(node) || this.offered.get(node.hubId) !== true) return undefined
     const profile = this.deps.profiles.getProfile(node.hubId)
     const secret = await this.deps.profiles.readSessionSecretForMain(node)
     return profile && secret ? { ...node, endpoint: endpointOf(profile), secret, signal } : undefined
@@ -554,6 +673,8 @@ export class ManageSyncService {
     } catch (error) {
       return error instanceof ManageHubError && error.status === 404 ? 'unavailable' : 'offline'
     }
+    // Without the ticket a logout while offline could not be made up for.
+    if (status['withdrawTicket'] !== true) return 'unavailable'
     if (status['macLogin'] !== true) return 'relogin'
     if (status['open'] !== true) {
       return status['code'] === 'manage_awaiting_confirmation' ? 'awaiting_confirmation' : 'locked'
@@ -561,51 +682,107 @@ export class ManageSyncService {
     return status['reloginRequired'] === true ? 'relogin' : undefined
   }
 
-  /** Finishes logouts the Hub was not told about. Needs no other login. */
-  private async drainLogouts(signal: AbortSignal): Promise<void> {
-    const done = (logout: PendingLogout): void => {
-      this.deps.state.update(({ logouts }) => ({ logouts: logouts.filter((l) => l.sessionId !== logout.sessionId) }))
+  /** Withdrawals so old that the Hub has dropped the copies by itself. */
+  private expire(): void {
+    const { revokes, logouts } = this.deps.state.read()
+    const current = (entry: { savedAtMs: number }): boolean => this.now() - entry.savedAtMs < WITHDRAWAL_LIFETIME_MS
+    if (![...revokes, ...logouts].every(current)) {
+      this.deps.state.update((state) => ({
+        revokes: state.revokes.filter(current), logouts: state.logouts.filter(current)
+      }))
     }
-    for (const logout of this.deps.state.read().logouts) {
-      const active = await this.deps.profiles.readSessionSecretForMain(logout)
-      // The logout was not carried out after all, for example because the app was closed.
-      if (active?.sessionId === logout.sessionId) {
-        done(logout)
-        continue
-      }
-      try {
-        await this.logOut(logout, signal)
-        done(logout)
-      } catch (error) {
-        const status = error instanceof ManageHubError ? error.status : -1
-        // Refused for good: revoked already, or expired. In the second case the next login of
-        // this account withdraws the shares by name.
-        const clock = error instanceof ManageHubError && error.code === 'REPLAY_DETECTED'
-        if (status === -1 || (status >= 400 && status < 500 && status !== 429 && !clock)) done(logout)
-        else this.wakeIn(RETRY_MS)
-      }
+    if (revokes.length || logouts.length) this.wakeIn(DAY_MS)
+  }
+
+  private hasTicket(connection: Connection): boolean {
+    return this.deps.state.read().tickets.some((ticket) =>
+      sameAccount(ticket, connection) && ticket.deviceId === connection.secret.deviceId)
+  }
+
+  /** Before anything is shared: what a later logout needs, for the present address of the Hub. */
+  private async ensureTicket(connection: Connection): Promise<void> {
+    const { hubId, accountId, endpoint, secret: { deviceId } } = connection
+    const wanted = JSON.stringify([hubId, accountId, deviceId, endpoint])
+    if (this.ticketFor === wanted && this.hasTicket(connection)) return
+    try {
+      const { ticket } = await this.call(connection, 'POST', '/manage/withdraw-ticket', {})
+      if (typeof ticket !== 'string' || !ticket || ticket.length > 4096) throw new ManageHubError('bad_response', 502)
+      const sealed = await sealTicket({ hubId, accountId, deviceId, endpoint, ticket }, this.deps.seal)
+      if (connection.signal.aborted) throw new ManageHubError('aborted')
+      this.deps.state.update(({ tickets }) => ({
+        tickets: [...tickets.filter((t) => !sameAccount(t, connection)), { hubId, accountId, deviceId, sealed }]
+      }))
+      this.ticketFor = wanted
+    } catch (error) {
+      if (connection.signal.aborted || !this.hasTicket(connection)) throw error
     }
   }
 
-  private async logOut(logout: PendingLogout, signal: AbortSignal): Promise<void> {
-    const kept = asObj(JSON.parse(await this.deps.open(logout.sealed))) ?? {}
-    const end = (token: unknown): Promise<unknown> =>
-      this.request(logout.endpoint, logout.hubId, String(token), 'POST', '/auth/logout', {}, signal)
+  /** True once the Hub has said that this login is over. Everything else means: not known. */
+  private async withdraw(stored: StoredTicket, signal: AbortSignal, whileLoggedIn = false): Promise<boolean> {
     try {
-      await end(kept['accessToken'])
-      return
+      const { hubId, accountId, deviceId, endpoint, ticket } = await openTicket(stored.sealed, this.deps.open)
+      if (hubId !== stored.hubId || accountId !== stored.accountId || deviceId !== stored.deviceId) return false
+      // Asked only now that the keychain is known to answer: a login that merely could not be read
+      // must not be ended.
+      if (!whileLoggedIn && await this.isLoggedIn(stored)) return false
+      await this.request(endpoint, hubId, undefined, 'POST', '/manage/withdraw', { hubId, ticket }, signal)
+      return true
     } catch (error) {
-      if (!(error instanceof ManageHubError) || error.status !== 401 || !kept['refreshToken']) throw error
+      return error instanceof ManageHubError && error.status === 403 && error.code === 'manage_withdraw_invalid'
     }
-    const fresh = await this.request(logout.endpoint, logout.hubId, undefined, 'POST', '/sessions/refresh', {
-      refreshToken: kept['refreshToken'], deviceId: kept['deviceId'], publicKeyFingerprint: kept['deviceKeyFingerprint']
-    }, signal)
-    const next = { ...kept, accessToken: fresh['accessToken'], refreshToken: fresh['refreshToken'] ?? kept['refreshToken'] }
-    const sealed = await this.deps.seal(JSON.stringify(next))
-    this.deps.state.update(({ logouts }) => ({
-      logouts: logouts.map((l) => (l.sessionId === logout.sessionId ? { ...l, sealed } : l))
-    }))
-    await end(next.accessToken)
+  }
+
+  private async isLoggedIn(login: { hubId: string; accountId: string; deviceId: string }): Promise<boolean> {
+    return (await this.deps.profiles.readSessionSecretForMain(login))?.deviceId === login.deviceId
+  }
+
+  /** Logins that ended without a logout here, for example expired ones, while something is still shared. */
+  private async noteEnded(): Promise<void> {
+    for (const ticket of this.deps.state.read().tickets) {
+      const same = (entry: { hubId: string; accountId: string; deviceId: string }): boolean =>
+        sameAccount(entry, ticket) && entry.deviceId === ticket.deviceId
+      const { shares, revokes } = this.deps.state.read()
+      if (this.isLeaving(ticket) || ![...shares, ...revokes].some(same) || await this.isLoggedIn(ticket)) continue
+      try {
+        await openTicket(ticket.sealed, this.deps.open)
+      } catch {
+        // Without the keychain a login cannot be read either; that does not mean it is gone.
+        continue
+      }
+      if (await this.isLoggedIn(ticket)) continue
+      const gone = this.deps.state.read().shares.filter(same)
+      this.deps.state.update((state) => ({
+        shares: state.shares.filter((share) => !same(share)),
+        tickets: state.tickets.filter((t) => !same(t)),
+        revokes: [...state.revokes, ...this.scopeRevokes(gone)],
+        logouts: [...state.logouts.filter((l) => !same(l)), { ...ticket, savedAtMs: this.now() }]
+      }))
+      this.forget(gone)
+    }
+  }
+
+  /** Finishes logouts the Hub was not told about. Needs no other login. */
+  private async drainLogouts(signal: AbortSignal): Promise<void> {
+    await this.noteEnded()
+    let waiting = false
+    for (const logout of this.deps.state.read().logouts) {
+      if (this.isLeaving(logout)) continue
+      const same = (entry: { hubId: string; accountId: string; deviceId: string }): boolean =>
+        sameAccount(entry, logout) && entry.deviceId === logout.deviceId
+      if (await this.isLoggedIn(logout)) {
+        // The logout was not carried out after all, for example because the app was closed. The
+        // login itself submits what is waiting.
+        this.deps.state.update(({ logouts }) => ({ logouts: logouts.filter((l) => !same(l)) }))
+      } else if (await this.withdraw(logout, signal)) {
+        // With the login, everything it had allowed has ended.
+        this.deps.state.update(({ logouts, revokes }) => ({
+          logouts: logouts.filter((l) => !same(l)), revokes: revokes.filter((r) => !same(r))
+        }))
+      } else waiting = true
+    }
+    if (waiting) this.wakeIn(Math.min(RETRY_MS * 2 ** this.logoutTries++, MAX_LOGOUT_RETRY_MS))
+    else this.logoutTries = 0
   }
 
   /** Shares whose login, node, Grok user or agent is no longer the one the user allowed. */
@@ -623,12 +800,18 @@ export class ManageSyncService {
     return gone
   }
 
-  /** Returns only when the Hub has confirmed every one. */
+  /** Returns only when the Hub has confirmed every one. Nothing else happens for the account before. */
   private async drainRevokes(connection: Connection): Promise<void> {
-    for (const revoke of this.deps.state.read().revokes) {
-      if (accountKey(revoke) !== accountKey(connection)) continue
+    for (;;) {
+      const revoke = this.deps.state.read().revokes.find((r) => sameAccount(r, connection))
+      if (!revoke) break
       await this.call(connection, 'POST', '/manage/disable', { ...revoke.request } satisfies ManageRevokeRequest)
       this.deps.state.update(({ revokes }) => ({ revokes: revokes.filter((r) => r.id !== revoke.id) }))
+    }
+    // All that an earlier login had allowed was among them, so its logout is settled as well.
+    const settled = (l: PendingLogout): boolean => sameAccount(l, connection) && l.deviceId !== connection.secret.deviceId
+    if (this.deps.state.read().logouts.some(settled)) {
+      this.deps.state.update(({ logouts }) => ({ logouts: logouts.filter((l) => !settled(l)) }))
     }
   }
 
@@ -655,19 +838,30 @@ export class ManageSyncService {
     }
     // This Mac has the last word: what it does not know about must not stay allowed.
     for (const request of strangers) await this.call(connection, 'POST', '/manage/disable', { ...request })
-    const known = (share: ManageShare): HubScope[] =>
-      MANAGE_DATA_TYPES.flatMap((type) => allowed.get(this.slotKey(share, type)) ?? [])
-    const ended = mine.filter((share) => known(share).length === 0)
-    const devices = (share: ManageShare): string[] => [...new Set(known(share).flatMap((s) => s.grantees))].sort()
-    const changed = mine.some((share) => !ended.includes(share) && devices(share).join() !== [...share.grantees].sort().join())
-    if (ended.length || changed) {
+    const keys = (share: ManageShare): string[] => MANAGE_DATA_TYPES.map((type) => this.slotKey(share, type))
+    const viewers = (share: ManageShare): string[] => keys(share).map((key) =>
+      JSON.stringify([...new Set(allowed.get(key)?.grantees)].sort()))
+    // Switched off from another device: nothing to tell the Hub, and nothing may be sent.
+    const ended = mine.filter((share) => !share.changing && !keys(share).some((key) => allowed.has(key)))
+    // Both lists always have the same viewers. Anything else, or something new that was never
+    // confirmed, is taken back completely instead of being shown as if it were in order.
+    const broken = mine.filter((share) => !ended.includes(share) && (
+      !keys(share).every((key) => allowed.has(key)) || new Set(viewers(share)).size !== 1 ||
+      (share.changing && share.grantees.length === 0)))
+    for (const share of broken) for (const key of keys(share)) allowed.delete(key)
+    this.retire(broken)
+    const confirmed = new Map(mine.filter((share) => !ended.includes(share) && !broken.includes(share))
+      .map((share) => [share, JSON.parse(viewers(share)[0] ?? '[]') as string[]]))
+    if (ended.length || [...confirmed].some(([share, now]) => share.changing || now.join() !== [...share.grantees].sort().join())) {
       this.deps.state.update((state) => ({
-        shares: state.shares.flatMap((share) =>
-          ended.includes(share) ? [] : mine.includes(share) ? [{ ...share, grantees: devices(share) }] : [share])
+        shares: state.shares.flatMap((share) => {
+          const grantees = confirmed.get(share)
+          return ended.includes(share) ? [] : grantees ? [{ ...share, grantees, changing: undefined }] : [share]
+        })
       }))
-      // Switched off from another device: nothing to tell the Hub, and nothing may be sent.
       this.forget(ended)
     }
+    if (broken.length) await this.drainRevokes(connection)
     return allowed
   }
 
@@ -822,18 +1016,24 @@ export class ManageSyncService {
       }
       const found = secrets.flatMap((index) => upload.content.items[index] ?? [])
       if (found.length === 0) {
-        this.noteRead(share, 'format_unknown')
-        await this.call(connection, 'POST', '/manage/refresh/failed', {
-          scope: hub.scope, epoch: hub.epoch, failure: 'format_unknown'
-        })
+        await this.withhold(connection, share, hub)
         return false
       }
       for (const item of found) slot.hidden.add(sha256(JSON.stringify(item)))
       const items = upload.content.items.map((item) => (found.includes(item) ? { hidden: true as const } : item))
       slot.upload = this.prepare(hub.epoch, { ...upload.content, items }, upload.requestedBy)
     }
+    if (slot.upload && slot.upload.epoch === hub.epoch) await this.withhold(connection, share, hub)
     slot.upload = undefined
     return true
+  }
+
+  /** Read and understood, but the Hub sees a secret that cannot be left out by itself. */
+  private async withhold(connection: Connection, share: ManageShare, hub: HubScope): Promise<void> {
+    this.noteRead(share, 'withheld')
+    await this.call(connection, 'POST', '/manage/refresh/failed', {
+      scope: hub.scope, epoch: hub.epoch, failure: 'withheld'
+    })
   }
 
   /** The positions of entries the Hub refused, if any; nothing is published then. */

@@ -732,7 +732,8 @@ const bridge: BotHubBridge = {
   manageSharing: {
     getState: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.getState, ref),
     preview: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.preview, ref),
-    allow: (ref, grantees) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.allow, ref, grantees),
+    allow: (ref, grantees, previewId) =>
+      ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.allow, ref, { grantees, previewId }),
     disable: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.disable, ref),
     onChanged: (listener) => {
       const handler = () => listener()

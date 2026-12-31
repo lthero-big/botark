@@ -17,6 +17,7 @@ import { createId } from '@shared/id'
 import { classifyOutboxSendError, outboxMessageId, outboxQueueKey, type OutboxPauseReason } from '@shared/outbox'
 import type { MobileSendCommand, MobileSendResult } from '@shared/mobileSync'
 import { asObj, trimStr } from '@shared/parse'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { createSeed } from '@/data/seed'
 import { desktopNotice } from '@/lib/desktopCopy'
 import { t } from '@/lib/i18n'
@@ -429,6 +430,9 @@ export const SIDEBAR_MIN = 240
 export const SIDEBAR_MAX = 400
 export const SIDEBAR_DEFAULT = 280
 
+const isWithdrawalNotSaved = (error: unknown): boolean =>
+  error instanceof Error && error.message.includes(WITHDRAWAL_NOT_SAVED)
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? formatDeliveryError(error, 'Something went wrong.') : 'Something went wrong.'
 }
@@ -567,7 +571,7 @@ export const useBotStore = create<BotHubState>()(
   const cueRosterGenerations = new Map<string, symbol>()
   const accountConnections = new Map<string, { transport?: Promise<ConnectionStatus> }>()
   const cueCredentialImports = new Map<string, Promise<unknown>>()
-  const accountCleanup = new Map<string, Promise<void>>()
+  const accountCleanup = new Map<string, Promise<boolean>>()
   let workspaceGeneration = Symbol()
   let credentialCleanup: Promise<void> | undefined
   const invalidateAccount = (id: string) => {
@@ -863,7 +867,8 @@ export const useBotStore = create<BotHubState>()(
       return shallow(account, next) ? state : { accounts: { ...state.accounts, [accountId]: next } }
     })
 
-  const cleanupAccount = (account: BotAccount): Promise<void> => {
+  /** False if the login had to stay, see `WITHDRAWAL_NOT_SAVED`. */
+  const cleanupAccount = (account: BotAccount): Promise<boolean> => {
     const { id: accountId, platformId } = account
     const pending = accountCleanup.get(accountId)
     if (pending) return pending
@@ -901,8 +906,11 @@ export const useBotStore = create<BotHubState>()(
           }
         }
         patchAccount(accountId, { status: 'offline', statusDetail: 'Signed out', unread: 0 })
+        return true
       } catch (error) {
-        patchAccount(accountId, { statusDetail: errorMessage(error) })
+        const kept = isWithdrawalNotSaved(error)
+        patchAccount(accountId, { statusDetail: kept ? WITHDRAWAL_NOT_SAVED : errorMessage(error) })
+        return !kept
       } finally {
         await bridge?.muse?.setProxy?.(accountId, { mode: 'direct' }).catch(() => undefined)
       }
@@ -914,6 +922,14 @@ export const useBotStore = create<BotHubState>()(
     accountCleanup.set(accountId, job)
     patchAccount(accountId, { pending: true })
     return job
+  }
+
+  /** Puts a removed account back in the list, so that the user sees why and can try again. */
+  const showKeptLogin = (account: BotAccount): void => {
+    set((state) => ({
+      accounts: { ...state.accounts, [account.id]: { ...account, pending: false, statusDetail: WITHDRAWAL_NOT_SAVED } }
+    }))
+    flushWorkspacePersistence()
   }
 
   const cueHistoryRequests = new Map<string, symbol | undefined>()
@@ -1910,7 +1926,10 @@ export const useBotStore = create<BotHubState>()(
       invalidateCueRoster(bot, bot.accountIds)
       const orphaned = bot.accountIds.filter((id) => !state.bots.some((b) => b.id !== botId && b.accountIds.includes(id)))
       for (const accountId of orphaned) invalidateAccount(accountId)
-      const cleanup = orphaned.flatMap((id) => state.accounts[id] ? [cleanupAccount(state.accounts[id]!)] : [])
+      const cleanup = orphaned.flatMap((id) => {
+        const account = state.accounts[id]
+        return account ? [cleanupAccount(account).then((done) => { if (!done) showKeptLogin(account) })] : []
+      })
       const ordered = state.groups.flatMap((g) => state.bots.filter((b) => b.groupId === g.id))
       const index = ordered.findIndex((b) => b.id === botId)
       const neighbour = ordered[index + 1] ?? ordered[index - 1]
@@ -2934,7 +2953,10 @@ export const useBotStore = create<BotHubState>()(
       const cleanup = cleanupAccount(account)
       set((state) => ({ accounts: omitKey(state.accounts, accountId), activity: omitKey(state.activity, accountId) }))
       flushWorkspacePersistence()
-      await cleanup
+      if (!(await cleanup)) {
+        showKeptLogin(account)
+        return
+      }
       if (account.platformId === 'gemini') await electronBridge()?.gemini?.clearHistory(accountId)
       if (account.platformId === 'qwen') await electronBridge()?.qwen?.clearHistory(accountId)
       if (account.platformId === 'doubao') await electronBridge()?.doubao?.clearHistory(accountId)
@@ -4181,7 +4203,10 @@ export const useBotStore = create<BotHubState>()(
         await Promise.all(allAccounts.map((acc) => get().signOutAccount(acc.id)))
         await Promise.allSettled(cueCredentialImports.values())
         await bridge?.dot?.clearAuth?.('*').catch(() => undefined)
-        await bridge?.grok?.clearAuth?.('*').catch(() => undefined)
+        let kept: Error | undefined
+        await bridge?.grok?.clearAuth?.('*').catch((error: unknown) => {
+          if (isWithdrawalNotSaved(error)) kept = new Error(WITHDRAWAL_NOT_SAVED)
+        })
         await bridge?.cue?.clearAuth?.('*').catch(() => undefined)
         await bridge?.gemini?.clearAuth?.('*').catch(() => undefined)
         await bridge?.geminiWeb?.clearAuth?.('*').catch(() => undefined)
@@ -4197,6 +4222,7 @@ export const useBotStore = create<BotHubState>()(
         } catch {
           /* ignore */
         }
+        if (kept) throw kept
       }).finally(() => {
         credentialCleanup = undefined
         flushWorkspacePersistence()

@@ -35,6 +35,7 @@ import { museRelay } from './museRelay'
 import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
 import { createManageSyncService, registerManageSyncIpc } from './manageSync/manageSyncIpc'
 import type { ManageSyncService } from './manageSync/manageSyncService'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
 import { RelayMainSessionGrantStore } from './relayMainSessionGrantStore'
@@ -139,11 +140,23 @@ export function getManageSyncService(): ManageSyncService {
   }))
 }
 
-/** Before a login is deleted here. A failure must not keep the user logged in. */
-async function rememberHubLogout(hubId: string, accountId?: string): Promise<void> {
-  await getManageSyncService().hubLoggingOut(hubId, accountId).catch(() => {
-    console.warn('[manage-sync] logout not saved, the next login withdraws the shares')
-  })
+/**
+ * Deletes a login here after noting what the Hub still has to be told. If that cannot be noted the
+ * login stays: without it nobody could withdraw the copies other devices can see.
+ */
+async function deleteHubLogin<T>(hubId: string, accountId: string | undefined, work: () => Promise<T>): Promise<T> {
+  const manageSync = getManageSyncService()
+  try {
+    await manageSync.hubLoggingOut(hubId, accountId)
+  } catch {
+    console.warn('[manage-sync] withdrawal not saved, the login was kept')
+    throw new Error(WITHDRAWAL_NOT_SAVED)
+  }
+  try {
+    return await work()
+  } finally {
+    manageSync.hubLogoutDone(hubId, accountId)
+  }
 }
 
 export function shouldAutoStartLegacyLanSync(): boolean {
@@ -239,16 +252,16 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     assertMainWindowSender(event)
     if (typeof hubId !== 'string') throw new TypeError('hubId must be a string.')
     const cleanHubId = hubId.trim()
-    cancelOAuth(cleanHubId)
-    proxyService.abortScope({ hubId: cleanHubId })
-    nativeSocket.reset({ hubId: cleanHubId })
-    const activeNode = nodeManager.getStatus()
-    if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
-      await nodeManager.setOffline('hub_profile_removed')
-    }
-    await rememberHubLogout(cleanHubId)
-    const result = await store.removeProfile(cleanHubId)
-    manageSync.kick()
+    const result = await deleteHubLogin(cleanHubId, undefined, async () => {
+      cancelOAuth(cleanHubId)
+      proxyService.abortScope({ hubId: cleanHubId })
+      nativeSocket.reset({ hubId: cleanHubId })
+      const activeNode = nodeManager.getStatus()
+      if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
+        await nodeManager.setOffline('hub_profile_removed')
+      }
+      return store.removeProfile(cleanHubId)
+    })
     if (result.ok) broadcastProfilesChanged(getMainWindow)
     return result
   })
@@ -348,18 +361,19 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
       throw new TypeError('Invalid namespace reference.')
     }
     const ref = rawRef as DesktopServerNamespaceRef
-    cancelOAuth(ref.hubId.trim())
-    proxyService.abortScope({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
-    nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
-    getRelayMainSessionGrantStore().revokeScope(ref.hubId.trim(), ref.accountId.trim())
-    const activeNode = nodeManager.getStatus()
-    if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
-      getRelaySessionStore().setBindings([], new Set())
-      await nodeManager.setOffline('session_cleared')
-    }
-    await rememberHubLogout(ref.hubId.trim(), ref.accountId.trim())
-    const result = await store.clearSession(ref)
-    manageSync.kick()
+    const [hubId, accountId] = [ref.hubId.trim(), ref.accountId.trim()]
+    const result = await deleteHubLogin(hubId, accountId, async () => {
+      cancelOAuth(hubId)
+      proxyService.abortScope({ hubId, accountId })
+      nativeSocket.reset({ hubId, accountId })
+      getRelayMainSessionGrantStore().revokeScope(hubId, accountId)
+      const activeNode = nodeManager.getStatus()
+      if (activeNode.hubId === hubId && activeNode.accountId === accountId) {
+        getRelaySessionStore().setBindings([], new Set())
+        await nodeManager.setOffline('session_cleared')
+      }
+      return store.clearSession(ref)
+    })
     broadcastProfilesChanged(getMainWindow)
     return result
   })

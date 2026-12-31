@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +7,7 @@ import type { LocalExecutionBinding } from '@shared/desktopServerBridge'
 import type { ManageShareRef } from '@shared/manageSync'
 import type { sendSecureHubJsonRequest } from '../hubTransport'
 import type { DecryptedDesktopSessionSecret } from '../serverProfileStore'
-import { ManageSyncService, UPLOAD_COOLDOWN_MS, type ManageListResult } from './manageSyncService'
+import { ManageSyncService, UPLOAD_COOLDOWN_MS, WITHDRAWAL_LIFETIME_MS, type ManageListResult } from './manageSyncService'
 import { ManageSyncStore } from './manageSyncStore'
 
 const HUB = 'hub-1'
@@ -16,14 +16,16 @@ const NODE = 'node-1'
 const BOT = `${HUB}::grok::${ACCOUNT}::bot-1`
 const REF: ManageShareRef = { hubId: HUB, accountId: ACCOUNT, bot: BOT, localAccountId: 'local-email@example.test', agentId: 'agent-1' }
 
+const REF_2: ManageShareRef = { ...REF, bot: `${HUB}::grok::${ACCOUNT}::bot-2`, localAccountId: 'second@example.test', agentId: 'agent-2' }
+
 interface Scope { nodeId: string; platformAccount: string; bot: string; dataType: string }
 type Body = Record<string, any>
 
 /** Answers like the Hub: a grant gives a new epoch, and an upload needs the current one. */
 class FakeHub {
   online = true
-  status: Body = { open: true, macLogin: true, reloginRequired: false, recoveryGeneration: 'g1' }
-  scopes = new Map<string, { scope: Scope; epoch: string; grantees: string[] }>()
+  status: Body = { open: true, withdrawTicket: true, macLogin: true, reloginRequired: false, recoveryGeneration: 'g1' }
+  scopes = new Map<string, { scope: Scope; epoch: string; grantees: string[]; by: string }>()
   copies = new Map<string, string>()
   uploads = new Map<string, { scope: Scope; body: Body; parts: Map<number, Buffer> }>()
   refreshes: Body[] = []
@@ -31,6 +33,11 @@ class FakeHub {
   log: string[] = []
   tokens = new Set(['token-1'])
   secretWords: string[] = []
+  /** A hit that belongs to no single entry. */
+  secretOutside = false
+  /** Answers instead of the Hub, by path. */
+  refusals = new Map<string, { status: number; code: string }>()
+  sentTo: { path: string; endpoint: string; body: Body }[] = []
   before?: (path: string) => void
   dropAfter?: string
   private next = 0
@@ -41,6 +48,17 @@ class FakeHub {
     if (!this.online || options.signal?.aborted) throw new Error('offline')
     this.before?.(path)
     this.log.push(short)
+    this.sentTo.push({ path, endpoint: options.endpointUrl, body: (options.jsonBody ?? {}) as Body })
+    const refusal = this.refusals.get(path)
+    if (refusal) return this.answer(refusal.status, { ok: false, error: { code: refusal.code } })
+    if (path === '/manage/withdraw') {
+      const { hubId, ticket } = options.jsonBody as Body
+      if (hubId !== HUB || !String(ticket).startsWith('SECRET-TICKET-mac-')) return this.answer(403, { ok: false, code: 'manage_withdraw_invalid' })
+      const device = ticket.replace('SECRET-TICKET-', '')
+      this.tokens.delete(device.replace('mac', 'token'))
+      for (const [key, { by }] of this.scopes) if (by === device) { this.scopes.delete(key); this.copies.delete(key) }
+      return this.ok()
+    }
     const token = String((options.headers as Body)['Authorization'] ?? '').replace('Bearer ', '')
     if (!this.tokens.has(token)) return this.answer(401, { ok: false, code: 'UNAUTHORIZED' })
     const answer = this.handle(path, (options.jsonBody ?? {}) as Body, options.rawBody, token)
@@ -72,18 +90,16 @@ class FakeHub {
   }
 
   private handle(path: string, body: Body, raw: Buffer | undefined, token: string) {
-    if (path === '/auth/logout') {
-      this.tokens.delete(token)
-      this.drop(() => true)
-      return this.ok()
-    }
+    const device = token.replace('token', 'mac')
+    if (path === '/manage/withdraw-ticket') return this.ok({ ticket: `SECRET-TICKET-${device}` })
     if (path === '/manage/status') return this.ok(this.status)
-    if (path === '/manage/grants' && body['scope']) {
-      const scope = body['scope'] as Scope
-      const known = this.scopes.get(this.key(scope))
-      this.scopes.set(this.key(scope), {
-        scope, epoch: known?.epoch ?? `e${++this.next}`, grantees: body['grantees'].map((g: Body) => g['deviceId'])
-      })
+    if (path === '/manage/grants' && body['scopes']) {
+      for (const scope of body['scopes'] as Scope[]) {
+        const known = this.scopes.get(this.key(scope))
+        this.scopes.set(this.key(scope), {
+          scope, by: device, epoch: known?.epoch ?? `e${++this.next}`, grantees: body['grantees'].map((g: Body) => g['deviceId'])
+        })
+      }
       return this.ok()
     }
     if (path === '/manage/grants') {
@@ -128,7 +144,7 @@ class FakeHub {
       const text = Buffer.concat([...upload.parts].sort(([a], [b]) => a - b).map(([, part]) => part)).toString('utf8')
       const found = (JSON.parse(text).items as unknown[])
         .flatMap((item, i) => (this.secretWords.some((word) => JSON.stringify(item).includes(word)) ? [i] : []))
-      if (found.length) return this.ok({ copy: null, secretItems: found })
+      if (found.length || this.secretOutside) return this.ok({ copy: null, secretItems: found })
       this.copies.set(this.key(upload.scope), text)
       return this.ok({ copy: {} })
     }
@@ -144,6 +160,9 @@ let session: Partial<DecryptedDesktopSessionSecret> | null
 let identity: string | undefined
 let binding: LocalExecutionBinding | undefined
 let whileReading: (() => void) | undefined
+let endpointUrl: string
+/** Encrypts for real, and can be locked like the one of the system. */
+let keychain: { key: Buffer; locked: boolean }
 let lists: Record<'tasks' | 'automations' | 'routines', ManageListResult<any>>
 let service: ManageSyncService
 let state: ManageSyncStore
@@ -159,8 +178,9 @@ function create(isMac = true): ManageSyncService {
   return new ManageSyncService({
     state,
     profiles: {
-      getProfile: () => ({ endpointUrl: 'https://hub.example.test', kind: 'remote_tls' }) as never,
-      readSessionSecretForMain: async () => session as DecryptedDesktopSessionSecret | null
+      getProfile: () => ({ endpointUrl, kind: 'remote_tls' }) as never,
+      // Unreadable and gone look the same here, as in the real store.
+      readSessionSecretForMain: async () => (keychain.locked ? null : session) as DecryptedDesktopSessionSecret | null
     },
     isMac,
     node: () => (session ? { hubId: HUB, accountId: ACCOUNT, nodeId: NODE } : undefined),
@@ -172,8 +192,18 @@ function create(isMac = true): ManageSyncService {
       whileReading?.()
       return list
     },
-    seal: async (text) => Buffer.from(text).toString('base64'),
-    open: async (sealed) => Buffer.from(sealed, 'base64').toString(),
+    seal: async (text) => {
+      if (keychain.locked) throw new Error('safe_storage_unavailable')
+      const iv = randomBytes(16)
+      const cipher = createCipheriv('aes-256-cbc', keychain.key, iv)
+      return Buffer.concat([iv, cipher.update(text, 'utf8'), cipher.final()]).toString('base64')
+    },
+    open: async (sealed) => {
+      if (keychain.locked) throw new Error('safe_storage_unavailable')
+      const data = Buffer.from(sealed, 'base64')
+      const decipher = createDecipheriv('aes-256-cbc', keychain.key, data.subarray(0, 16))
+      return Buffer.concat([decipher.update(data.subarray(16)), decipher.final()]).toString('utf8')
+    },
     send: hub.send,
     now: () => now
   })
@@ -181,18 +211,35 @@ function create(isMac = true): ManageSyncService {
 
 /** Until the queue has nothing left to do. */
 async function settle(): Promise<void> {
-  for (let i = 0; i < 400; i++) await Promise.resolve()
+  for (let i = 0; i < 2000; i++) await Promise.resolve()
 }
 const heartbeat = async (...[flag]: [flag?: boolean | 'none' | 'lost']): Promise<void> => {
   service.noteFlag(HUB, ACCOUNT, flag === 'none' ? undefined : flag ?? false)
   await settle()
 }
-async function share(): Promise<void> {
+const previewId = async (ref = REF): Promise<string> => (await service.preview(ref)).previewId ?? 'none'
+async function share(ref = REF): Promise<void> {
   await heartbeat()
-  await service.preview(REF)
-  expect(await service.allow(REF, ['web-1'])).toEqual({ ok: true })
+  expect(await service.allow(ref, ['web-1'], await previewId(ref))).toEqual({ ok: true })
   await settle()
 }
+async function reconnect(): Promise<void> {
+  hub.online = true
+  await heartbeat('lost')
+  await heartbeat()
+}
+async function restart(): Promise<void> {
+  service.stop()
+  service = create()
+}
+async function logout(): Promise<void> {
+  await service.hubLoggingOut(HUB, ACCOUNT)
+  session = null
+  service.hubLogoutDone(HUB, ACCOUNT)
+  await settle()
+}
+const file = (): string => readFileSync(join(dir, 'manage-sync.json'), 'utf8')
+const viewers = (): string[] => [...hub.scopes.values()].map(({ grantees }) => grantees.join())
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -202,6 +249,8 @@ beforeEach(() => {
   session = login(1)
   identity = 'user-a'
   whileReading = undefined
+  endpointUrl = 'https://hub.example.test'
+  keychain = { key: randomBytes(32), locked: false }
   binding = { routeKey: BOT, localAccountId: REF.localAccountId, selectedAgentId: REF.agentId }
   lists = { tasks: task('Water the plants'), automations: { state: 'empty' }, routines: { state: 'empty' } }
   service = create()
@@ -217,17 +266,16 @@ describe('allowing', () => {
     await heartbeat()
     expect(hub.copies.size).toBe(0)
     expect(hub.log.filter((path) => path.startsWith('/manage/uploads'))).toEqual([])
-    expect(await service.allow(REF, ['web-1'])).toEqual({ ok: false, code: 'preview_required' })
+    expect(await service.allow(REF, ['web-1'], 'made-up')).toEqual({ ok: false, code: 'preview_required' })
     lists.routines = { state: 'failed' }
-    await service.preview(REF)
-    expect(await service.allow(REF, ['web-1'])).toEqual({ ok: false, code: 'preview_required' })
+    expect(await service.allow(REF, ['web-1'], await previewId())).toEqual({ ok: false, code: 'preview_required' })
     expect(hub.scopes.size).toBe(0)
   })
 
   it('uploads what was previewed, without the local account name', async () => {
     await heartbeat()
     const preview = await service.preview(REF)
-    await service.allow(REF, ['web-1'])
+    await service.allow(REF, ['web-1'], preview.previewId!)
     await settle()
     expect(hub.content('tasks')).toEqual(preview.tasks.content)
     expect(hub.content('automations')).toEqual({ v: 1, items: [] })
@@ -236,6 +284,7 @@ describe('allowing', () => {
   })
 
   it.each([
+    [{ withdrawTicket: undefined }, 'unavailable'],
     [{ macLogin: false }, 'relogin'],
     [{ reloginRequired: true }, 'relogin'],
     [{ open: false, code: 'manage_awaiting_confirmation' }, 'awaiting_confirmation'],
@@ -243,9 +292,9 @@ describe('allowing', () => {
   ])('says why it cannot be turned on: %j', async (status, block) => {
     Object.assign(hub.status, status)
     await heartbeat()
-    await service.preview(REF)
+    const id = await previewId()
     expect((await service.getState(REF)).block).toBe(block)
-    expect(await service.allow(REF, ['web-1'])).toEqual({ ok: false, code: block })
+    expect(await service.allow(REF, ['web-1'], id)).toEqual({ ok: false, code: block })
     expect(hub.scopes.size).toBe(0)
   })
 
@@ -397,28 +446,6 @@ describe('withdrawing', () => {
     expect((await service.getState(REF)).shared).toBe(false)
   })
 
-  it('finishes an offline logout before the next login may upload', async () => {
-    await share()
-    hub.online = false
-    await service.hubLoggingOut(HUB, ACCOUNT)
-    session = null
-    service.kick()
-    await settle()
-    expect(readFileSync(join(dir, 'manage-sync.json'), 'utf8')).not.toContain('token-1')
-    service.stop()
-
-    service = create()
-    session = login(2)
-    hub.tokens.add('token-2')
-    hub.online = true
-    hub.log = []
-    await heartbeat()
-    expect(hub.log[0]).toBe('/auth/logout')
-    expect(hub.log.some((path) => path.startsWith('/manage/uploads'))).toBe(false)
-    expect(hub.copies.size).toBe(0)
-    expect(state.read()).toMatchObject({ logouts: [], shares: [] })
-  })
-
   it('withdraws when the Grok login goes, and uses a new reference afterwards', async () => {
     await share()
     const before = [...hub.scopes.values()][0]!.scope.platformAccount
@@ -444,19 +471,386 @@ describe('withdrawing', () => {
   })
 })
 
-it('keeps no title, key or server text in its file or in what it reports', async () => {
+describe('a preview', () => {
+  it('is good for one permission, and an older window cannot use its own', async () => {
+    await heartbeat()
+    const old = await previewId()
+    const latest = await previewId()
+    expect(await service.allow(REF, ['web-1'], old)).toEqual({ ok: false, code: 'preview_required' })
+    expect(await service.allow(REF, ['web-1'], latest)).toEqual({ ok: true })
+    // Being shared already is no reason to skip it.
+    expect(await service.allow(REF, ['web-1', 'web-2'], latest)).toEqual({ ok: false, code: 'preview_required' })
+    expect(viewers()).toEqual(['web-1', 'web-1'])
+  })
+
+  const changes: [string, () => unknown][] = [
+    ['another Grok user', () => { identity = 'user-b' }],
+    ['a Grok logout', () => service.grokAccountGone(REF.localAccountId)],
+    ['another Hub login', () => { session = login(2) }],
+    ['a Hub logout', () => service.hubLoggingOut(HUB, ACCOUNT)],
+    ['another agent', () => { binding = { ...binding!, selectedAgentId: 'agent-2' } }],
+    ['stopping', () => service.disable(REF)]
+  ]
+  it.each(changes)('is worthless after %s', async (_name, change) => {
+    hub.tokens.add('token-2')
+    await heartbeat()
+    const id = await previewId()
+    await change()
+    expect(await service.allow(REF, ['web-1'], id)).toMatchObject({ ok: false })
+    await settle()
+    expect(hub.scopes.size).toBe(0)
+  })
+
+  it.each(changes)('shows nothing and allows nothing when interrupted by %s', async (_name, change) => {
+    await heartbeat()
+    whileReading = () => {
+      whileReading = undefined
+      void change()
+    }
+    const preview = await service.preview(REF)
+    expect(preview).toEqual({ tasks: { state: 'read_failed' }, automations: { state: 'read_failed' } })
+    expect(await service.allow(REF, ['web-1'], preview.previewId!)).toMatchObject({ ok: false })
+    await settle()
+    expect(hub.scopes.size).toBe(0)
+  })
+
+  it('does not count if the user changes while the Hub is being asked', async () => {
+    await heartbeat()
+    const id = await previewId()
+    hub.before = (path) => { if (path === '/manage/grants') identity = 'user-b' }
+    expect(await service.allow(REF, ['web-1'], id)).toEqual({ ok: false, code: 'preview_required' })
+    await settle()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+  })
+})
+
+describe('changing the devices', () => {
+  it('asks for both lists in one request, so a refusal changes neither', async () => {
+    await share()
+    hub.sentTo = []
+    hub.refusals.set('/manage/grants', { status: 500, code: 'internal' })
+    expect(await service.allow(REF, ['web-2'], await previewId())).toEqual({ ok: false, code: 'failed' })
+    expect(hub.sentTo.filter(({ path, body }) => path === '/manage/grants' && body['grantees'])).toHaveLength(1)
+    expect(viewers()).toEqual(['web-1', 'web-1'])
+    // Nothing may be sent before the Hub has said what is true.
+    lists.tasks = task('meanwhile')
+    now += UPLOAD_COOLDOWN_MS
+    service.noteChanged(REF.localAccountId, REF.agentId, 'task')
+    await settle()
+    expect(hub.content('tasks')).toMatchObject({ items: [{ title: 'Water the plants' }] })
+    hub.refusals.clear()
+    await reconnect()
+    expect(await service.getState(REF)).toMatchObject({ shared: true, grantees: ['web-1'] })
+    expect(hub.content('tasks')).toMatchObject({ items: [{ title: 'meanwhile' }] })
+  })
+
+  it('finds out what is true when the answer was lost, also after a crash', async () => {
+    await share()
+    const id = await previewId()
+    hub.dropAfter = '/manage/grants'
+    expect(await service.allow(REF, ['web-2'], id)).toEqual({ ok: false, code: 'failed' })
+    await restart()
+    await reconnect()
+    expect(viewers()).toEqual(['web-2', 'web-2'])
+    expect(await service.getState(REF)).toMatchObject({ shared: true, grantees: ['web-2'] })
+    expect(state.read().shares[0]!.changing).toBeUndefined()
+  })
+
+  it('takes a first permission back when its answer was lost', async () => {
+    await heartbeat()
+    const id = await previewId()
+    hub.dropAfter = '/manage/grants'
+    expect(await service.allow(REF, ['web-1'], id)).toEqual({ ok: false, code: 'failed' })
+    expect(hub.scopes.size).toBe(2)
+    await restart()
+    await reconnect()
+    expect(hub.scopes.size).toBe(0)
+    expect((await service.getState(REF)).shared).toBe(false)
+  })
+
+  it('does not present two different lists of devices as one', async () => {
+    await share()
+    const first = [...hub.scopes.values()][0]!
+    first.grantees = ['web-1', 'web-3']
+    await restart()
+    await reconnect()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+    expect(await service.getState(REF)).toMatchObject({ shared: false, grantees: [] })
+  })
+})
+
+describe('logging out', () => {
+  it('withdraws every Grok account of a Mac, not only the first', async () => {
+    binding = undefined
+    await share()
+    await share(REF_2)
+    expect(hub.scopes.size).toBe(4)
+    hub.online = false
+    service.grokAccountGone('*')
+    await settle()
+    const waiting = state.read().revokes.map(({ request }) => request.kind === 'platformAccount' && request.platformAccount)
+    expect(new Set(waiting).size).toBe(2)
+    await reconnect()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+    expect(state.read()).toMatchObject({ revokes: [], shares: [] })
+  })
+
+  it('from Grok and then from the Hub, both offline: finished after a restart without a new login', async () => {
+    await share()
+    hub.online = false
+    service.grokAccountGone(REF.localAccountId)
+    await logout()
+    expect(state.read()).toMatchObject({ shares: [], tickets: [], logouts: [{ deviceId: 'mac-1' }] })
+    await restart()
+    hub.online = true
+    hub.log = []
+    service.kick()
+    await settle()
+    expect(hub.log).toEqual(['/manage/withdraw'])
+    expect([hub.scopes.size, hub.copies.size, hub.tokens.size]).toEqual([0, 0, 0])
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [] })
+  })
+
+  it('keeps the login if nothing can be saved and the Hub cannot be told', async () => {
+    await share()
+    hub.online = false
+    const update = vi.spyOn(state, 'update').mockImplementation(() => { throw new Error('ENOSPC') })
+    expect(() => service.grokAccountGone(REF.localAccountId)).toThrow()
+    await expect(service.hubLoggingOut(HUB, ACCOUNT)).rejects.toThrow()
+    expect((await service.getState(REF)).shared).toBe(true)
+    update.mockRestore()
+    await logout()
+    hub.online = true
+    await vi.advanceTimersByTimeAsync(60 * 60_000)
+    await settle()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+  })
+
+  it('goes on without a saved note if the Hub confirms at once', async () => {
+    await share()
+    vi.spyOn(state, 'update').mockImplementation(() => { throw new Error('ENOSPC') })
+    await service.hubLoggingOut(HUB, ACCOUNT)
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+  })
+
+  it('leaves it to the login if the app was closed before that was deleted', async () => {
+    await share()
+    hub.online = false
+    await service.hubLoggingOut(HUB, ACCOUNT)
+    await restart()
+    hub.log = []
+    await reconnect()
+    expect(hub.log).not.toContain('/manage/withdraw')
+    expect([hub.scopes.size, hub.tokens.size]).toEqual([0, 1])
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [] })
+  })
+
+  it('uses the ticket when the login ended by itself while a withdrawal was waiting', async () => {
+    await share()
+    hub.online = false
+    const stopping = service.disable(REF)
+    await vi.advanceTimersByTimeAsync(10_000)
+    await stopping
+    session = null
+    await restart()
+    hub.online = true
+    service.kick()
+    await settle()
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [] })
+  })
+
+  it('takes a locked keychain neither for a logout nor for a reason to forget one', async () => {
+    await share()
+    keychain.locked = true
+    service.kick()
+    await settle()
+    expect(state.read()).toMatchObject({ shares: [{ bot: BOT }], logouts: [] })
+
+    keychain.locked = false
+    hub.online = false
+    await logout()
+    keychain.locked = true
+    await restart()
+    hub.online = true
+    hub.log = []
+    service.kick()
+    await settle()
+    expect(hub.log).toEqual([])
+    expect(state.read().logouts).toHaveLength(1)
+    keychain.locked = false
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(hub.copies.size).toBe(0)
+    expect(state.read().logouts).toEqual([])
+  })
+
+  it.each([
+    [503, 'manage_locked', 1], [500, 'internal', 1], [404, 'not_found', 1], [429, 'rate_limited', 1], [403, 'forbidden', 1],
+    [403, 'manage_withdraw_invalid', 0]
+  ])('forgets the logout only when the Hub says that the ticket is void: %i %s', async (status, code, left) => {
+    await share()
+    hub.online = false
+    await logout()
+    hub.online = true
+    hub.refusals.set('/manage/withdraw', { status, code })
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(hub.log).toContain('/manage/withdraw')
+    expect(state.read().logouts).toHaveLength(left)
+  })
+
+  it('allows and sends nothing for a new login before the old one is withdrawn', async () => {
+    await share()
+    hub.online = false
+    await logout()
+    hub.online = true
+    hub.tokens.add('token-2')
+    session = login(2)
+    hub.log = []
+    hub.refusals.set('/manage/withdraw', { status: 503, code: 'busy' })
+    hub.refusals.set('/manage/disable', { status: 503, code: 'busy' })
+    hub.refreshes = [{ epoch: 'e1', requestedBy: 'web-1' }]
+    await heartbeat(true)
+    expect(await service.allow(REF, ['web-1'], await previewId())).toEqual({ ok: false, code: 'failed' })
+    await settle()
+    expect(new Set(hub.log)).toEqual(new Set(['/manage/withdraw', '/manage/disable']))
+    // The new login may submit it as well, if the ticket stays unanswered.
+    hub.refusals.delete('/manage/disable')
+    await share()
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [], shares: [{ deviceId: 'mac-2' }] })
+    expect(hub.copies.size).toBe(2)
+  })
+
+  it('cleans up with a new login when the ticket of the old one is void', async () => {
+    await share()
+    hub.online = false
+    await logout()
+    hub.refusals.set('/manage/withdraw', { status: 403, code: 'manage_withdraw_invalid' })
+    hub.tokens.add('token-2')
+    session = login(2)
+    await reconnect()
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [] })
+    expect([hub.scopes.size, hub.copies.size]).toEqual([0, 0])
+    await share()
+    expect(hub.copies.size).toBe(2)
+  })
+
+  it('forgets a withdrawal once the Hub has dropped the copies by itself', async () => {
+    await share()
+    hub.online = false
+    await logout()
+    now += WITHDRAWAL_LIFETIME_MS - 1
+    service.kick()
+    await settle()
+    expect(state.read().logouts).toHaveLength(1)
+    now += 1
+    service.kick()
+    await settle()
+    expect(state.read()).toMatchObject({ logouts: [], revokes: [] })
+  })
+})
+
+describe('the ticket for a later logout', () => {
+  it('is there before anything is shared', async () => {
+    await heartbeat()
+    hub.refusals.set('/manage/withdraw-ticket', { status: 500, code: 'internal' })
+    expect(await service.allow(REF, ['web-1'], await previewId())).toEqual({ ok: false, code: 'failed' })
+    expect(hub.scopes.size).toBe(0)
+    hub.refusals.clear()
+    await share()
+    expect(state.read().tickets).toMatchObject([{ hubId: HUB, accountId: ACCOUNT, deviceId: 'mac-1' }])
+  })
+
+  it('goes only to the address it was issued by', async () => {
+    await share()
+    hub.online = false
+    await logout()
+    endpointUrl = 'https://elsewhere.example.test'
+    hub.online = true
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(hub.sentTo.filter(({ path }) => path === '/manage/withdraw').map(({ endpoint }) => endpoint)).toEqual(['https://hub.example.test'])
+  })
+
+  const flip = (sealed: string, part: number): string => {
+    const parts = sealed.split('.')
+    const bytes = Buffer.from(parts[part]!, 'base64')
+    bytes.writeUInt8(bytes.readUInt8(0) ^ 1, 0)
+    parts[part] = bytes.toString('base64')
+    return parts.join('.')
+  }
+  it.each<[string, (logout: { sealed: string; deviceId: string }) => object]>([
+    ['its key', ({ sealed }) => ({ sealed: flip(sealed, 1) })],
+    ['its start value', ({ sealed }) => ({ sealed: flip(sealed, 2) })],
+    ['its check value', ({ sealed }) => ({ sealed: flip(sealed, 3) })],
+    ['its content', ({ sealed }) => ({ sealed: flip(sealed, 4) })],
+    ['the login it is filed under', () => ({ deviceId: 'mac-7' })]
+  ])('is not sent anywhere after a change to %s', async (_name, change) => {
+    await share()
+    hub.online = false
+    await logout()
+    service.stop()
+    const saved = JSON.parse(file())
+    Object.assign(saved.logouts[0], change(saved.logouts[0]))
+    writeFileSync(join(dir, 'manage-sync.json'), JSON.stringify(saved))
+    service = create()
+    hub.online = true
+    hub.log = []
+    service.kick()
+    await settle()
+    expect(hub.log).toEqual([])
+    expect(state.read().logouts).toHaveLength(1)
+  })
+})
+
+it('reports a secret outside the entries as such, not as an unknown format', async () => {
+  await share()
+  hub.secretOutside = true
+  lists.tasks = task('fresh')
+  now += UPLOAD_COOLDOWN_MS
+  service.noteChanged(REF.localAccountId, REF.agentId, 'task')
+  await settle()
+  expect(hub.failures.at(-1)).toMatchObject({ failure: 'withheld', scope: { dataType: 'tasks' } })
+  expect((await service.getState(REF)).lastRead).toBe('withheld')
+  expect(hub.content('tasks')).toMatchObject({ items: [{ title: 'Water the plants' }] })
+})
+
+it('keeps no title, key, address or server text in its file or in what it reports, whatever fails', async () => {
   const marker = 'MARKER_TITLE_7f3a'
   lists.tasks = task(marker)
   const spies = (['log', 'info', 'warn', 'error'] as const).map((level) => vi.spyOn(console, level))
+  const clean = async (): Promise<void> => {
+    const seen = [file(), JSON.stringify(await service.getState(REF)), ...spies.map((spy) => JSON.stringify(spy.mock.calls))].join('\n')
+    for (const secret of [marker, 'SECRET-TICKET', 'token-1', 'hub.example.test']) {
+      expect(seen).not.toContain(secret)
+      expect(seen).not.toContain(Buffer.from(secret).toString('base64').replace(/=+$/, '').slice(0, -1))
+    }
+  }
+  keychain.locked = true
+  await heartbeat()
+  expect(await service.allow(REF, ['web-1'], await previewId())).toMatchObject({ ok: false })
+  keychain.locked = false
   await share()
+  await clean()
   hub.before = () => { throw new Error(`echo ${marker}`) }
   now += UPLOAD_COOLDOWN_MS
   service.noteChanged(REF.localAccountId, REF.agentId, 'task')
   await settle()
-  expect(JSON.stringify(await service.getState(REF))).not.toContain(marker)
-  expect(readFileSync(join(dir, 'manage-sync.json'), 'utf8')).not.toContain(marker)
-  for (const spy of spies) {
-    expect(JSON.stringify(spy.mock.calls)).not.toContain(marker)
-    spy.mockRestore()
-  }
+  await clean()
+  hub.before = undefined
+  hub.online = false
+  await logout()
+  keychain.locked = true
+  await restart()
+  hub.online = true
+  service.kick()
+  await settle()
+  await clean()
+  keychain.locked = false
+  await vi.advanceTimersByTimeAsync(60_000)
+  await settle()
+  expect(hub.copies.size).toBe(0)
+  await clean()
+  for (const spy of spies) spy.mockRestore()
 })

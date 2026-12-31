@@ -27,7 +27,10 @@ export interface ManageShare {
   /** One-way fingerprint of the Grok user, to notice that somebody else logged in. */
   readonly identity: string
   readonly recoveryGeneration: string
+  /** As last confirmed by the Hub. */
   readonly grantees: readonly string[]
+  /** The Hub was asked to change it and has not answered. Nothing is uploaded until that is clear. */
+  readonly changing?: true
 }
 
 export type ManageRevokeRequest =
@@ -38,7 +41,10 @@ export interface PendingRevoke {
   readonly id: string
   readonly hubId: string
   readonly accountId: string
+  /** The Hub login that had allowed it. */
+  readonly deviceId: string
   readonly bot: string
+  readonly savedAtMs: number
   readonly request: ManageRevokeRequest
 }
 
@@ -47,13 +53,20 @@ export type ManageEndpoint = Pick<
   'endpointUrl' | 'kind' | 'allowIsolatedLoopback' | 'legacyLanOptInConfirmed' | 'trustedCertPinSha256'
 >
 
-/** A logout the Hub may not know about. `sealed` is only ever used to log out, then deleted. */
-export interface PendingLogout {
+/**
+ * Fetched while logged in and good for one thing: ending that login. The names are repeated inside
+ * `sealed`, together with the address it goes to; only what is inside is used.
+ */
+export interface StoredTicket {
   readonly hubId: string
   readonly accountId: string
-  readonly sessionId: string
-  readonly endpoint: ManageEndpoint
+  readonly deviceId: string
   readonly sealed: string
+}
+
+/** A logout the Hub may not know about. */
+export interface PendingLogout extends StoredTicket {
+  readonly savedAtMs: number
 }
 
 export interface ManageSyncState {
@@ -62,17 +75,19 @@ export interface ManageSyncState {
   /** Local account ID to its opaque reference. Replaced when that account logs out. */
   readonly accountRefs: Readonly<Record<string, string>>
   readonly shares: readonly ManageShare[]
+  /** One for every login that shares something. */
+  readonly tickets: readonly StoredTicket[]
   readonly revokes: readonly PendingRevoke[]
   readonly logouts: readonly PendingLogout[]
 }
 
-const EMPTY: ManageSyncState = { v: 1, lastSeq: 0, accountRefs: {}, shares: [], revokes: [], logouts: [] }
+const EMPTY: ManageSyncState = { v: 1, lastSeq: 0, accountRefs: {}, shares: [], tickets: [], revokes: [], logouts: [] }
 
 function isState(raw: unknown): boolean {
   const state = raw as Partial<ManageSyncState> | null
   return typeof state === 'object' && state !== null && state.v === 1 && typeof state.lastSeq === 'number' &&
     typeof state.accountRefs === 'object' && state.accountRefs !== null &&
-    [state.shares, state.revokes, state.logouts].every(Array.isArray)
+    [state.shares, state.tickets, state.revokes, state.logouts].every(Array.isArray)
 }
 
 function syncToDisk(path: string): void {

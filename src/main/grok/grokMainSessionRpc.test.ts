@@ -117,6 +117,7 @@ vi.mock('./grokWatchManager', () => ({
 }))
 
 import { runGrokRpc } from './grokRpc'
+import { setGrokAccountListener } from './grokAccountEvents'
 import { registerGrokIpc } from './grokIpc'
 import { ensureGrokAccountWatch } from './grokWatchManager'
 
@@ -403,6 +404,20 @@ describe('runGrokRpc & grokIpc main-session lock, renewal, 401 retry & interrupt
     await clearAuthHandler({}, 'acc-ipc')
     expect(coordinator.hasActiveTurnMutex('acc-ipc', 'ag-ipc')).toBe(false)
     expect(coordinator.hasAuthoritativeAgentSnapshot('acc-ipc')).toBe(false)
+  })
+
+  it('keeps the login when the withdrawal of what it shares could not be saved', async () => {
+    registerGrokIpc()
+    const accountGone = vi.fn(() => { throw new Error('ENOSPC') })
+    setGrokAccountListener({ accountGone, changed: () => undefined })
+    mockClearCreds.mockClear()
+    try {
+      await expect(ipcHandlers.get(GROK_CHANNELS.clearAuth)!({}, '*')).rejects.toThrow('没有退出')
+      expect(accountGone).toHaveBeenCalledWith('*')
+      expect(mockClearCreds).not.toHaveBeenCalled()
+    } finally {
+      setGrokAccountListener(undefined)
+    }
   })
 
   it('P2-7 & P2-9: listAgents populates main-process authoritative roster and listTranscriptEntries tags Hub-relayed entries by exact ID', async () => {
