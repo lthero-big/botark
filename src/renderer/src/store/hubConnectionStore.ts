@@ -1384,7 +1384,12 @@ const recordLocalConversationOpened = (scopeKey: string, conversationId: string)
   return seq
 }
 let snapshotRequestSeq = 0
-let messageContextReqSeq = 0
+const explicitNavigationSeqByScope = new Map<string, number>()
+const bumpExplicitNavigationSeq = (scopeKey: string): number => {
+  const next = (explicitNavigationSeqByScope.get(scopeKey) ?? 0) + 1
+  explicitNavigationSeqByScope.set(scopeKey, next)
+  return next
+}
 const latestSnapshotReqSeqByConv = new Map<string, number>()
 const beginSnapshotRequest = (_scopeKey: string, _conversationId: string): number => {
   return ++snapshotRequestSeq
@@ -2017,6 +2022,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     const scopeKey = makeHubScopeKey(hubId, accountId)
 
     const activate = () => {
+      bumpExplicitNavigationSeq(scopeKey)
       recordLocalConversationOpened(scopeKey, conversationId)
       set((st) => {
         const existingWins = st.contextWindowsByScope[scopeKey]
@@ -4063,8 +4069,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       const accountId = session.accountId
       const scopeKey = makeHubScopeKey(hubId, accountId)
       const startActiveConvId = get().scopedData[scopeKey]?.activeConversationId ?? null
-      const startOpenSeq = localConversationOpenSeq
-      const reqSeq = ++messageContextReqSeq
+      const navSeq = bumpExplicitNavigationSeq(scopeKey)
 
       try {
         const resp = await runAuthed((auth) =>
@@ -4080,8 +4085,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           latestState.getActiveScopeKey() !== scopeKey
         const liveActiveConvId = latestState.scopedData[scopeKey]?.activeConversationId ?? null
         const switchedConversation =
-          messageContextReqSeq !== reqSeq ||
-          localConversationOpenSeq !== startOpenSeq ||
+          (explicitNavigationSeqByScope.get(scopeKey) ?? 0) !== navSeq ||
           (startActiveConvId !== null && liveActiveConvId !== startActiveConvId)
         if (switchedAccount || switchedConversation) {
           return {
@@ -6434,6 +6438,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         if (snapKey.startsWith(`${key}::`)) latestSnapshotReqSeqByConv.delete(snapKey)
       }
       localOpenedConvSeqByScope.delete(key)
+      explicitNavigationSeqByScope.delete(key)
       clearHubConversationPrefsForScope(key)
       clearHubBotAppearanceForScope(key)
       setPromptTemplatesHubAdapter(null)
@@ -6784,6 +6789,9 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         const activate =
           get().getActiveScopeKey() === dmScopeKey &&
           (shouldActivate?.() ?? true)
+        if (activate && !shouldActivate) {
+          bumpExplicitNavigationSeq(dmScopeKey)
+        }
         updateScopeData(profile.hubId, session.accountId, (prev) => {
           const hasPreview = prev.previews.some((p) => p.conversationId === convId)
           const preview: HubConversationPreview = {

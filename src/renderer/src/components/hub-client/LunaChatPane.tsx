@@ -1277,7 +1277,7 @@ export function LunaChatPane({
     void loadMessageContext(targetConvId, targetMsgId).then((res) => {
       if (res.ok) {
         focusAndHighlightMessage(res.targetMessageId)
-      } else {
+      } else if (res.code !== 'CONTEXT_LOAD_SUPERSEDED') {
         showNotice('warning', res.error)
       }
     })
@@ -1333,9 +1333,9 @@ export function LunaChatPane({
       }
 
       // Far history (not in local memory window) OR cross-conversation jump: call Stage 2 /context
-      pushOrigin()
       void loadMessageContext(destConvId, targetMessageId).then((res) => {
         if (res.ok) {
+          pushOrigin()
           focusAndHighlightMessage(res.targetMessageId, selection)
           if (typeof window !== 'undefined' && window.history?.replaceState) {
             const includeHub = shouldIncludeHubDisambiguationParam(profile, allProfiles)
@@ -1344,8 +1344,7 @@ export function LunaChatPane({
               : `/c/${destConvId}/m/${res.targetMessageId}`
             window.history.replaceState(null, '', nextPath)
           }
-        } else {
-          popNavigationReturn()
+        } else if (res.code !== 'CONTEXT_LOAD_SUPERSEDED') {
           showNotice('warning', res.error)
         }
       })
@@ -1359,7 +1358,6 @@ export function LunaChatPane({
       visibleTimeline,
       renderWindowSize,
       pushNavigationReturn,
-      popNavigationReturn,
       loadMessageContext,
       focusAndHighlightMessage,
       showNotice

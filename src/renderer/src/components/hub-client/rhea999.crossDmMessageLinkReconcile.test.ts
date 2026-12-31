@@ -1239,4 +1239,778 @@ describe('RHEA-999: cross-DM message link reconciliation via loadMessageContext'
       ]?.[0]?.state
     ).toBe('completed')
   })
+
+  it('R1-P1-1: unrelated conversation.created WS event during loadMessageContext does not cancel jump to B and reconciles B once', async () => {
+    const staleJobB = makeStaleRunningJob(CONV_DM_B, 'grj_ws_created_b')
+    const completedJobB = { ...staleJobB, state: 'completed' as const, updatedAtMs: Date.now() }
+    const targetMsgB = makeMsg({
+      id: 'm_ws_created_b',
+      conversationId: CONV_DM_B,
+      seq: 1,
+      kind: 'human',
+      text: 'Target B survives conversation.created',
+      createdAtMs: staleJobB.createdAtMs
+    })
+
+    const createdSockets: Array<{
+      readyState: number
+      sent: string[]
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onclose?: (ev: { code: number; reason: string }) => void
+      onerror?: () => void
+      send: (data: string) => void
+      close: () => void
+    }> = []
+
+    class FakeWs {
+      static OPEN = 1
+      readyState = 1
+      sent: string[] = []
+      onopen?: () => void
+      onmessage?: (ev: { data: string }) => void
+      onclose?: (ev: { code: number; reason: string }) => void
+      onerror?: () => void
+      constructor() {
+        createdSockets.push(this)
+      }
+      send(data: string) {
+        this.sent.push(data)
+      }
+      close() {
+        this.readyState = 3
+      }
+    }
+
+    vi.stubGlobal('WebSocket', FakeWs)
+    try {
+      seedMultiConvState({
+        activeConversationId: CONV_DM_A,
+        relayJobsByConv: { [CONV_DM_B]: [staleJobB] }
+      })
+
+      let releaseContextB!: () => void
+      const contextBGate = new Promise<void>((r) => {
+        releaseContextB = r
+      })
+      const relayUrls: string[] = []
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.includes('/ws/tickets')) {
+          return Response.json({ ok: true, ticket: 'ws-tok-r999' })
+        }
+        if (url.endsWith('/relay-jobs')) {
+          relayUrls.push(url)
+          if (url.includes(`/${CONV_DM_B}/relay-jobs`)) {
+            return Response.json({ ok: true, jobs: [completedJobB] })
+          }
+          return Response.json({ ok: true, jobs: [] })
+        }
+        if (url.includes(`/conversations/${CONV_DM_B}/messages/m_ws_created_b/context`)) {
+          await contextBGate
+          return Response.json({
+            ok: true,
+            hubId: HUB_ID,
+            conversationId: CONV_DM_B,
+            conversationTitle: 'Synth DM B',
+            conversationKind: 'dm',
+            targetMessageId: 'm_ws_created_b',
+            targetSeq: 1,
+            targetDeleted: false,
+            messages: [targetMsgB],
+            window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+          })
+        }
+        if (url.includes('/conversations/previews')) {
+          return Response.json({
+            ok: true,
+            previews: useHubConnectionStore.getState().scopedData[SCOPE_A]!.previews
+          })
+        }
+        if (url.includes('/snapshot')) {
+          return Response.json({
+            ok: true,
+            conversation: useHubConnectionStore.getState().scopedData[SCOPE_A]!.conversationsById[CONV_DM_A],
+            messages: [],
+            resumeCursor: 'cur_a_ws'
+          })
+        }
+        if (url.includes('/directory/bots/availability')) {
+          return Response.json({ ok: true, bots: [{ bot: makeGrokDirBot() }] })
+        }
+        return Response.json({
+          ok: true,
+          nodes: [makeOnlineNode()],
+          items: [],
+          devices: [],
+          templates: [],
+          workspaces: [],
+          contacts: [],
+          delegations: [],
+          connectors: [],
+          runs: [],
+          threads: []
+        })
+      })
+
+      await useHubConnectionStore.getState().connectActiveWs(CONV_DM_A)
+      const ws = createdSockets[createdSockets.length - 1]!
+      expect(ws).toBeTruthy()
+
+      const loadB = useHubConnectionStore.getState().loadMessageContext(CONV_DM_B, 'm_ws_created_b')
+      await vi.waitFor(() =>
+        expect(
+          vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_ws_created_b/context'))
+        ).toBe(true)
+      )
+
+      // Inject unrelated conversation.created from another device on the same account
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'event',
+          kind: 'event',
+          hubId: HUB_ID,
+          conversationId: 'conv_other_device_group',
+          opaqueCursor: 'cur-created-1',
+          event: {
+            eventId: 'ev-conv-created-1',
+            conversationId: 'conv_other_device_group',
+            visibleSeq: 1,
+            type: 'conversation.created',
+            actorId: 'u-owner',
+            occurredAtMs: Date.now(),
+            payload: {
+              kind: 'group',
+              title: 'Other Device Group'
+            }
+          }
+        })
+      })
+
+      expect(
+        useHubConnectionStore
+          .getState()
+          .scopedData[SCOPE_A]?.previews.some((p) => p.conversationId === 'conv_other_device_group')
+      ).toBe(true)
+
+      releaseContextB()
+      const resB = await loadB
+      await new Promise((r) => setTimeout(r, 40))
+
+      expect(resB.ok).toBe(true)
+      expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_B)
+      expect(relayUrls.filter((u) => u.includes(`/${CONV_DM_B}/relay-jobs`))).toHaveLength(1)
+      expect(
+        useHubConnectionStore.getState().scopedData[SCOPE_A]?.directDmRelayJobsByConversationId?.[
+          CONV_DM_B
+        ]?.[0]?.state
+      ).toBe('completed')
+      expect(useHubConnectionStore.getState().notice).toBeNull()
+    } finally {
+      useHubConnectionStore.getState().disconnectActive()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('R1-P1-2: clicking B then C rapidly in LunaChatPane preserves return stack [A] in both resolution orders, returns to A on click, and rolls back cleanly on real failure', async () => {
+    for (const order of ['c_first', 'b_first'] as const) {
+      const staleJobB = makeStaleRunningJob(CONV_DM_B, `grj_rapid_b_${order}`)
+      const staleJobC = makeStaleRunningJob(CONV_DM_C, `grj_rapid_c_${order}`)
+      const completedJobC = { ...staleJobC, state: 'completed' as const, updatedAtMs: Date.now() }
+      const targetMsgB = makeMsg({
+        id: 'm_rapid_b',
+        conversationId: CONV_DM_B,
+        seq: 1,
+        kind: 'human',
+        text: 'Rapid target B',
+        createdAtMs: staleJobB.createdAtMs
+      })
+      const targetMsgC = makeMsg({
+        id: 'm_rapid_c',
+        conversationId: CONV_DM_C,
+        seq: 1,
+        kind: 'human',
+        text: 'Rapid target C',
+        createdAtMs: staleJobC.createdAtMs
+      })
+
+      const refB: HubMessageReference = {
+        sourceHubId: HUB_ID,
+        sourceConversationId: CONV_DM_B,
+        sourceMessageId: 'm_rapid_b'
+      }
+      const refC: HubMessageReference = {
+        sourceHubId: HUB_ID,
+        sourceConversationId: CONV_DM_C,
+        sourceMessageId: 'm_rapid_c'
+      }
+      const msgInA = makeMsg({
+        id: 'm_a_two_refs',
+        conversationId: CONV_DM_A,
+        seq: 2,
+        kind: 'human',
+        text: 'Compare B and C',
+        createdAtMs: Date.now() - 10_000,
+        references: [refB, refC]
+      })
+
+      seedMultiConvState({
+        activeConversationId: CONV_DM_A,
+        relayJobsByConv: {
+          [CONV_DM_B]: [staleJobB],
+          [CONV_DM_C]: [staleJobC]
+        },
+        messagesByConv: { [CONV_DM_A]: [msgInA] },
+        resolvedRefs: {
+          [`${HUB_ID}::${CONV_DM_B}::m_rapid_b::`]: {
+            ref: refB,
+            status: 'resolved',
+            reasonCode: 'OK',
+            preview: {
+              hubId: HUB_ID,
+              conversationId: CONV_DM_B,
+              conversationTitle: 'Synth DM B',
+              conversationKind: 'dm',
+              messageId: 'm_rapid_b',
+              seq: 1,
+              authorId: 'u-owner',
+              authorKind: 'human',
+              authorDisplayName: 'Owner',
+              createdAtMs: targetMsgB.createdAtMs,
+              textPreview: targetMsgB.text,
+              hasMoreText: false,
+              permalink: `https://hub.r999.invalid/c/${CONV_DM_B}/m/m_rapid_b`,
+              attachments: []
+            }
+          },
+          [`${HUB_ID}::${CONV_DM_C}::m_rapid_c::`]: {
+            ref: refC,
+            status: 'resolved',
+            reasonCode: 'OK',
+            preview: {
+              hubId: HUB_ID,
+              conversationId: CONV_DM_C,
+              conversationTitle: 'Synth DM C',
+              conversationKind: 'dm',
+              messageId: 'm_rapid_c',
+              seq: 1,
+              authorId: 'u-owner',
+              authorKind: 'human',
+              authorDisplayName: 'Owner',
+              createdAtMs: targetMsgC.createdAtMs,
+              textPreview: targetMsgC.text,
+              hasMoreText: false,
+              permalink: `https://hub.r999.invalid/c/${CONV_DM_C}/m/m_rapid_c`,
+              attachments: []
+            }
+          }
+        }
+      })
+
+      let releaseB!: () => void
+      let releaseC!: () => void
+      const gateB = new Promise<void>((r) => {
+        releaseB = r
+      })
+      const gateC = new Promise<void>((r) => {
+        releaseC = r
+      })
+      const relayUrls: string[] = []
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+        if (url.endsWith('/relay-jobs')) {
+          relayUrls.push(url)
+          if (url.includes(`/${CONV_DM_C}/relay-jobs`)) {
+            return Response.json({ ok: true, jobs: [completedJobC] })
+          }
+          return Response.json({ ok: true, jobs: [{ ...staleJobB, state: 'completed' }] })
+        }
+        if (url.includes(`/conversations/${CONV_DM_B}/messages/m_rapid_b/context`)) {
+          await gateB
+          return Response.json({
+            ok: true,
+            hubId: HUB_ID,
+            conversationId: CONV_DM_B,
+            conversationTitle: 'Synth DM B',
+            conversationKind: 'dm',
+            targetMessageId: 'm_rapid_b',
+            targetSeq: 1,
+            targetDeleted: false,
+            messages: [targetMsgB],
+            window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+          })
+        }
+        if (url.includes(`/conversations/${CONV_DM_C}/messages/m_rapid_c/context`)) {
+          await gateC
+          return Response.json({
+            ok: true,
+            hubId: HUB_ID,
+            conversationId: CONV_DM_C,
+            conversationTitle: 'Synth DM C',
+            conversationKind: 'dm',
+            targetMessageId: 'm_rapid_c',
+            targetSeq: 1,
+            targetDeleted: false,
+            messages: [targetMsgC],
+            window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+          })
+        }
+        if (url.includes(`/conversations/${CONV_DM_A}/snapshot`)) {
+          return Response.json({
+            ok: true,
+            conversation: useHubConnectionStore.getState().scopedData[SCOPE_A]!.conversationsById[CONV_DM_A],
+            messages: [msgInA],
+            resumeCursor: 'cur_a_return'
+          })
+        }
+        return Response.json({ ok: true })
+      })
+
+      const mounted = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+      const timeline = findByTestId(mounted.container, 'chat-message-timeline') as unknown as {
+        scrollTop: number
+        scrollHeight: number
+        clientHeight: number
+      }
+      timeline.scrollHeight = 400
+      timeline.clientHeight = 400
+      timeline.scrollTop = 120
+      const cardB = findByTestId(mounted.container, 'cross-ref-card-m_rapid_b')!
+      const cardC = findByTestId(mounted.container, 'cross-ref-card-m_rapid_c')!
+      expect(cardB).toBeTruthy()
+      expect(cardC).toBeTruthy()
+
+      act(() => {
+        clickNode(cardB)
+        clickNode(cardC)
+      })
+      await vi.waitFor(() =>
+        expect(
+          vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_rapid_b/context')) &&
+            vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_rapid_c/context'))
+        ).toBe(true)
+      )
+
+      if (order === 'c_first') {
+        await act(async () => {
+          releaseC()
+          await new Promise((r) => setTimeout(r, 30))
+        })
+        await act(async () => {
+          releaseB()
+          await new Promise((r) => setTimeout(r, 30))
+        })
+      } else {
+        await act(async () => {
+          releaseB()
+          await new Promise((r) => setTimeout(r, 30))
+        })
+        await act(async () => {
+          releaseC()
+          await new Promise((r) => setTimeout(r, 30))
+        })
+      }
+
+      expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_C)
+      expect(relayUrls).toHaveLength(1)
+      expect(relayUrls[0]).toContain(`/${CONV_DM_C}/relay-jobs`)
+      expect(
+        useHubConnectionStore.getState().navigationReturnStack.map((e) => e.conversationId)
+      ).toEqual([CONV_DM_A])
+      expect(useHubConnectionStore.getState().notice).toBeNull()
+
+      // Clicking the real Return button returns to A and clears the stack
+      const returnBtn = findByTestId(mounted.container, 'return-origin-scroll-btn')
+      expect(returnBtn).toBeTruthy()
+      await act(async () => {
+        clickNode(returnBtn!)
+        await new Promise((r) => setTimeout(r, 30))
+      })
+      expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_A)
+      expect(useHubConnectionStore.getState().navigationReturnStack).toHaveLength(0)
+
+      act(() => mounted.root.unmount())
+      if (mounted.container.parentNode) mounted.container.parentNode.removeChild(mounted.container)
+      roots.pop()
+      vi.restoreAllMocks()
+    }
+
+    // Real load failure must NOT leak a return entry (nor pop an existing one) and MUST still show a warning
+    const refFail: HubMessageReference = {
+      sourceHubId: HUB_ID,
+      sourceConversationId: CONV_DM_B,
+      sourceMessageId: 'm_fail_404'
+    }
+    const msgInA = makeMsg({
+      id: 'm_a_fail_ref',
+      conversationId: CONV_DM_A,
+      seq: 2,
+      kind: 'human',
+      text: 'Broken link to B',
+      createdAtMs: Date.now() - 10_000,
+      references: [refFail]
+    })
+    seedMultiConvState({
+      activeConversationId: CONV_DM_A,
+      messagesByConv: { [CONV_DM_A]: [msgInA] },
+      resolvedRefs: {
+        [`${HUB_ID}::${CONV_DM_B}::m_fail_404::`]: {
+          ref: refFail,
+          status: 'resolved',
+          reasonCode: 'OK',
+          preview: {
+            hubId: HUB_ID,
+            conversationId: CONV_DM_B,
+            conversationTitle: 'Synth DM B',
+            conversationKind: 'dm',
+            messageId: 'm_fail_404',
+            seq: 1,
+            authorId: 'u-owner',
+            authorKind: 'human',
+            authorDisplayName: 'Owner',
+            createdAtMs: Date.now() - 20_000,
+            textPreview: 'Unavailable message',
+            hasMoreText: false,
+            permalink: `https://hub.r999.invalid/c/${CONV_DM_B}/m/m_fail_404`,
+            attachments: []
+          }
+        }
+      }
+    })
+    useHubConnectionStore.getState().pushNavigationReturn({
+      hubId: HUB_ID,
+      profileId: 'prof-r999',
+      conversationId: CONV_DM_C,
+      conversationTitle: 'Synth DM C',
+      scrollTop: 120
+    })
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_fail_404/context`)) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'MESSAGE_UNAVAILABLE', error: 'Not found' }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      return Response.json({ ok: true })
+    })
+
+    const mountedFail = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const failCard = findByTestId(mountedFail.container, 'cross-ref-card-m_fail_404')!
+    await act(async () => {
+      clickNode(failCard)
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_A)
+    expect(
+      useHubConnectionStore.getState().navigationReturnStack.map((e) => e.conversationId)
+    ).toEqual([CONV_DM_C])
+    expect(useHubConnectionStore.getState().notice?.kind).toBe('warning')
+  })
+
+  it('R1-P2: switching manually to Group G while B is loading stays silent with 0 reconciliations, while real failure still shows warning', async () => {
+    const staleJobB = makeStaleRunningJob(CONV_DM_B, 'grj_silent_switch_b')
+    const targetMsgB = makeMsg({
+      id: 'm_silent_b',
+      conversationId: CONV_DM_B,
+      seq: 1,
+      kind: 'human',
+      text: 'Silent cancel target B',
+      createdAtMs: staleJobB.createdAtMs
+    })
+    const refB: HubMessageReference = {
+      sourceHubId: HUB_ID,
+      sourceConversationId: CONV_DM_B,
+      sourceMessageId: 'm_silent_b'
+    }
+    const msgInA = makeMsg({
+      id: 'm_a_silent_ref',
+      conversationId: CONV_DM_A,
+      seq: 2,
+      kind: 'human',
+      text: 'Link to B before switching to G',
+      createdAtMs: Date.now() - 10_000,
+      references: [refB]
+    })
+
+    seedMultiConvState({
+      activeConversationId: CONV_DM_A,
+      relayJobsByConv: { [CONV_DM_B]: [staleJobB] },
+      messagesByConv: { [CONV_DM_A]: [msgInA] },
+      resolvedRefs: {
+        [`${HUB_ID}::${CONV_DM_B}::m_silent_b::`]: {
+          ref: refB,
+          status: 'resolved',
+          reasonCode: 'OK',
+          preview: {
+            hubId: HUB_ID,
+            conversationId: CONV_DM_B,
+            conversationTitle: 'Synth DM B',
+            conversationKind: 'dm',
+            messageId: 'm_silent_b',
+            seq: 1,
+            authorId: 'u-owner',
+            authorKind: 'human',
+            authorDisplayName: 'Owner',
+            createdAtMs: targetMsgB.createdAtMs,
+            textPreview: targetMsgB.text,
+            hasMoreText: false,
+            permalink: `https://hub.r999.invalid/c/${CONV_DM_B}/m/m_silent_b`,
+            attachments: []
+          }
+        }
+      }
+    })
+
+    let releaseContextB!: () => void
+    const contextBGate = new Promise<void>((r) => {
+      releaseContextB = r
+    })
+    const relayUrls: string[] = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/relay-jobs')) {
+        relayUrls.push(url)
+        return Response.json({ ok: true, jobs: [] })
+      }
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_silent_b/context`)) {
+        await contextBGate
+        return Response.json({
+          ok: true,
+          hubId: HUB_ID,
+          conversationId: CONV_DM_B,
+          conversationTitle: 'Synth DM B',
+          conversationKind: 'dm',
+          targetMessageId: 'm_silent_b',
+          targetSeq: 1,
+          targetDeleted: false,
+          messages: [targetMsgB],
+          window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+        })
+      }
+      if (url.includes(`/conversations/${CONV_GROUP_G}/snapshot`)) {
+        return Response.json({
+          ok: true,
+          conversation: useHubConnectionStore.getState().scopedData[SCOPE_A]!.conversationsById[CONV_GROUP_G],
+          messages: [],
+          resumeCursor: 'cur_g_silent'
+        })
+      }
+      return Response.json({ ok: true })
+    })
+
+    const mounted = mount(createElement(LunaChatPane, { viewport: 'desktop' }))
+    const cardB = findByTestId(mounted.container, 'cross-ref-card-m_silent_b')!
+    act(() => {
+      clickNode(cardB)
+    })
+    await vi.waitFor(() =>
+      expect(
+        vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_silent_b/context'))
+      ).toBe(true)
+    )
+
+    // User manually switches to Group G
+    await act(async () => {
+      await useHubConnectionStore.getState().selectConversation(CONV_GROUP_G)
+    })
+    await act(async () => {
+      releaseContextB()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+
+    expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_GROUP_G)
+    expect(relayUrls).toEqual([])
+    expect(useHubConnectionStore.getState().navigationReturnStack).toHaveLength(0)
+    expect(useHubConnectionStore.getState().notice).toBeNull()
+
+    // Also verify pendingPermalinkJump path stays silent when superseded and warns on real failure
+    let releasePending!: () => void
+    const pendingGate = new Promise<void>((r) => {
+      releasePending = r
+    })
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_pending_superseded/context`)) {
+        await pendingGate
+        return Response.json({
+          ok: true,
+          hubId: HUB_ID,
+          conversationId: CONV_DM_B,
+          conversationTitle: 'Synth DM B',
+          conversationKind: 'dm',
+          targetMessageId: 'm_pending_superseded',
+          targetSeq: 1,
+          targetDeleted: false,
+          messages: [targetMsgB],
+          window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+        })
+      }
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_pending_404/context`)) {
+        return new Response(
+          JSON.stringify({ ok: false, code: 'MESSAGE_UNAVAILABLE', error: 'Not found' }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        )
+      }
+      if (url.includes(`/conversations/${CONV_GROUP_G}/snapshot`)) {
+        return Response.json({
+          ok: true,
+          conversation: useHubConnectionStore.getState().scopedData[SCOPE_A]!.conversationsById[CONV_GROUP_G],
+          messages: [],
+          resumeCursor: 'cur_g_silent_2'
+        })
+      }
+      return Response.json({ ok: true })
+    })
+
+    act(() => {
+      useHubConnectionStore.getState().setPendingPermalinkJump({
+        hubId: HUB_ID,
+        conversationId: CONV_DM_B,
+        messageId: 'm_pending_superseded',
+        origin: 'https://hub.r999.invalid'
+      })
+    })
+    await vi.waitFor(() =>
+      expect(
+        vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_pending_superseded/context'))
+      ).toBe(true)
+    )
+    await act(async () => {
+      await useHubConnectionStore.getState().selectConversation(CONV_GROUP_G)
+      releasePending()
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(useHubConnectionStore.getState().notice).toBeNull()
+
+    await act(async () => {
+      useHubConnectionStore.getState().setPendingPermalinkJump({
+        hubId: HUB_ID,
+        conversationId: CONV_DM_B,
+        messageId: 'm_pending_404',
+        origin: 'https://hub.r999.invalid'
+      })
+      await new Promise((r) => setTimeout(r, 30))
+    })
+    expect(useHubConnectionStore.getState().notice?.kind).toBe('warning')
+  })
+
+  it('R1-ColdStart: when initial activeConversationId is null and directory sync auto-selects A first, in-flight message link still lands on B and reconciles B once', async () => {
+    const staleJobA = makeStaleRunningJob(CONV_DM_A, 'grj_cold_a')
+    const staleJobB = makeStaleRunningJob(CONV_DM_B, 'grj_cold_b')
+    const completedJobA = { ...staleJobA, state: 'completed' as const, updatedAtMs: Date.now() }
+    const completedJobB = { ...staleJobB, state: 'completed' as const, updatedAtMs: Date.now() }
+    const targetMsgB = makeMsg({
+      id: 'm_cold_b',
+      conversationId: CONV_DM_B,
+      seq: 1,
+      kind: 'human',
+      text: 'Cold start target B',
+      createdAtMs: staleJobB.createdAtMs
+    })
+
+    seedMultiConvState({
+      activeConversationId: null,
+      relayJobsByConv: {
+        [CONV_DM_A]: [staleJobA],
+        [CONV_DM_B]: [staleJobB]
+      }
+    })
+
+    let releaseContextB!: () => void
+    const contextBGate = new Promise<void>((r) => {
+      releaseContextB = r
+    })
+    const relayUrls: string[] = []
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      if (url.endsWith('/relay-jobs')) {
+        relayUrls.push(url)
+        if (url.includes(`/${CONV_DM_A}/relay-jobs`)) {
+          return Response.json({ ok: true, jobs: [completedJobA] })
+        }
+        if (url.includes(`/${CONV_DM_B}/relay-jobs`)) {
+          return Response.json({ ok: true, jobs: [completedJobB] })
+        }
+        return Response.json({ ok: true, jobs: [] })
+      }
+      if (url.includes(`/conversations/${CONV_DM_B}/messages/m_cold_b/context`)) {
+        await contextBGate
+        return Response.json({
+          ok: true,
+          hubId: HUB_ID,
+          conversationId: CONV_DM_B,
+          conversationTitle: 'Synth DM B',
+          conversationKind: 'dm',
+          targetMessageId: 'm_cold_b',
+          targetSeq: 1,
+          targetDeleted: false,
+          messages: [targetMsgB],
+          window: { firstSeq: 1, lastSeq: 1, latestVisibleSeq: 10, hasBefore: false, hasAfter: true }
+        })
+      }
+      if (url.includes('/conversations/previews')) {
+        return Response.json({
+          ok: true,
+          previews: useHubConnectionStore.getState().scopedData[SCOPE_A]!.previews
+        })
+      }
+      if (url.includes('/snapshot')) {
+        return Response.json({
+          ok: true,
+          conversation: useHubConnectionStore.getState().scopedData[SCOPE_A]!.conversationsById[CONV_DM_A],
+          messages: [],
+          resumeCursor: 'cur_cold_a'
+        })
+      }
+      if (url.includes('/directory/bots/availability')) {
+        return Response.json({ ok: true, bots: [{ bot: makeGrokDirBot() }] })
+      }
+      return Response.json({
+        ok: true,
+        nodes: [makeOnlineNode()],
+        items: [],
+        devices: [],
+        templates: [],
+        workspaces: [],
+        contacts: [],
+        delegations: [],
+        connectors: [],
+        runs: [],
+        threads: []
+      })
+    })
+
+    const loadB = useHubConnectionStore.getState().loadMessageContext(CONV_DM_B, 'm_cold_b')
+    await vi.waitFor(() =>
+      expect(
+        vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes('/messages/m_cold_b/context'))
+      ).toBe(true)
+    )
+
+    // Directory sync finishes first and auto-selects DM A
+    await useHubConnectionStore.getState().syncActiveHub()
+    expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_A)
+
+    releaseContextB()
+    const resB = await loadB
+    await new Promise((r) => setTimeout(r, 40))
+
+    expect(resB.ok).toBe(true)
+    expect(useHubConnectionStore.getState().scopedData[SCOPE_A]?.activeConversationId).toBe(CONV_DM_B)
+    expect(relayUrls.filter((u) => u.includes(`/${CONV_DM_A}/relay-jobs`))).toHaveLength(1)
+    expect(relayUrls.filter((u) => u.includes(`/${CONV_DM_B}/relay-jobs`))).toHaveLength(1)
+    expect(
+      useHubConnectionStore.getState().scopedData[SCOPE_A]?.directDmRelayJobsByConversationId?.[
+        CONV_DM_B
+      ]?.[0]?.state
+    ).toBe('completed')
+    expect(useHubConnectionStore.getState().notice).toBeNull()
+  })
 })
