@@ -7,10 +7,13 @@ import {
   type GrokOpenLoginRequest,
   type GrokSetAccessTokenRequest
 } from '@shared/ipc'
+import { grokManageCategory, parseGrokManageRequest } from '@shared/grokManage'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { handleDispatchAccountPurged } from '../mcp/dispatchIpc'
 import { loadAccountProxyUrl } from '../muse/accountProxy'
 import { cancelAllGrokLogins, cancelGrokLogin, onGrokAuthCaptured, openGrokLoginWindow } from './grokLogin'
 import { getOrCreateGrokMachineId } from './grokMachineId'
+import { grokAccountListener } from './grokAccountEvents'
 import { handleGrokManage } from './grokManageRuntime'
 import { getGrokMainSessionCoordinator } from './grokMainSessionCoordinator'
 import { runGrokRpc } from './grokRpc'
@@ -170,6 +173,13 @@ export function registerGrokIpc(): void {
 
   ipcMain.handle(GROK_CHANNELS.clearAuth, async (_event, accountId: unknown) => {
     if (typeof accountId !== 'string') throw new TypeError('Invalid accountId')
+    try {
+      grokAccountListener()?.accountGone(accountId)
+    } catch {
+      // The login stays, and with it the chance to withdraw what other devices can see.
+      console.warn('[manage-sync] withdrawal not saved, the login was kept')
+      throw new Error(WITHDRAWAL_NOT_SAVED)
+    }
     const cancelLogins = () => accountId === '*' ? cancelAllGrokLogins() : cancelGrokLogin(accountId)
     cancelLogins()
     for (const request of activeRequests.values()) {
@@ -198,7 +208,16 @@ export function registerGrokIpc(): void {
     }
   )
 
-  ipcMain.handle(GROK_CHANNELS.manage, (_event, request: unknown) => handleGrokManage(request))
+  ipcMain.handle(GROK_CHANNELS.manage, async (_event, request: unknown) => {
+    const response = await handleGrokManage(request)
+    if (response.outcome === 'succeeded') {
+      const write = parseGrokManageRequest(request)
+      if (write && 'operationId' in write) {
+        grokAccountListener()?.changed(write.accountId, write.agentId, grokManageCategory(write))
+      }
+    }
+    return response
+  })
 
   ipcMain.handle(GROK_CHANNELS.rpc, async (event, request: unknown) => {
     if (typeof request !== 'object' || request === null) {

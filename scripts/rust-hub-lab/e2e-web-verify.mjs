@@ -27,6 +27,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 function parseArgs(argv) {
   const out = {
@@ -51,7 +52,7 @@ function parseArgs(argv) {
   return out
 }
 
-function findChromeBinary(explicitPath) {
+export function findChromeBinary(explicitPath) {
   if (explicitPath && existsSync(explicitPath)) return explicitPath
   const staticCandidates = [
     '/usr/bin/google-chrome',
@@ -76,7 +77,7 @@ function findChromeBinary(explicitPath) {
   throw new Error('No Chromium/Google Chrome binary found; set BOTARK_CHROME_PATH or --chrome')
 }
 
-function getFreeLoopbackPort() {
+export function getFreeLoopbackPort() {
   return new Promise((resolvePort, rejectPort) => {
     const srv = createServer()
     srv.once('error', rejectPort)
@@ -92,7 +93,7 @@ async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms))
 }
 
-class CdpClient {
+export class CdpClient {
   constructor(wsUrl) {
     this.wsUrl = wsUrl
     this.nextId = 1
@@ -187,7 +188,7 @@ class CdpClient {
   }
 }
 
-async function launchHeadlessChrome(chromePath, userDataDir, debugPort) {
+export async function launchHeadlessChrome(chromePath, userDataDir, debugPort) {
   const args = [
     '--headless=new',
     '--no-sandbox',
@@ -467,7 +468,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(`[e2e-web-verify] FAIL: ${err.stack || err.message || err}`)
-  process.exit(1)
-})
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  main().catch((err) => {
+    console.error(`[e2e-web-verify] FAIL: ${err.stack || err.message || err}`)
+    process.exit(1)
+  })
+}

@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   buildDesktopCspHeader,
+  SERVER_NOT_REMOVED,
   type DesktopServerProfilesBridge,
   type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
@@ -10,6 +11,7 @@ import type { HubProfile } from '@shared/hub/types'
 import {
   clearDesktopSessionFromMain,
   DESKTOP_VAULT_TOKEN_SENTINEL,
+  LOGIN_NOT_DELETED,
   migrateAndHydrateDesktopVaultSessions,
   registerDesktopProxyEndpoint,
   removeDesktopProfileFromMain,
@@ -128,6 +130,7 @@ function makeFakeBridge(opts: {
         }
       )
     }),
+    deleteEndedLogin: vi.fn(async () => ({ ok: true as const, replaced: false })),
     clearSession: vi.fn(async (ref) => ({
       ok: true as const,
       namespaceKey: `${ref.hubId}::${ref.accountId}` as `${string}::${string}`
@@ -467,7 +470,7 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     const paired = await completeHubPairing(
       'http://127.0.0.1:18852',
       0,
-      { pairingToken: 'pt_123', deviceName: 'Desktop', platform: 'linux' },
+      { pairingToken: 'pt_123', deviceName: 'Desktop' },
       'hub_rust_18852'
     )
     expect(paired.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
@@ -476,11 +479,14 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     const loggedIn = await loginWithHubUser(
       'http://127.0.0.1:18852',
       0,
-      { username: 'alice', password: 'pw', deviceName: 'Desktop', platform: 'linux' },
+      { username: 'alice', password: 'pw', deviceName: 'Desktop' },
       'hub_rust_18852'
     )
     expect(loggedIn.accessToken).toBe(DESKTOP_VAULT_TOKEN_SENTINEL)
     expect(fetchSpy).not.toHaveBeenCalled()
+    for (const [request] of (bridge.proxyRequest as ReturnType<typeof vi.fn>).mock.calls) {
+      expect(request.body).not.toHaveProperty('platform') // The main process knows it.
+    }
 
     // 2. Unavailable safeStorage: new login/pairing MUST fail closed (never fall back to plaintext localStorage)
     const { bridge: brokenBridge } = makeFakeBridge({ storageAvailable: false })
@@ -490,7 +496,7 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
       completeHubPairing(
         'http://127.0.0.1:18852',
         0,
-        { pairingToken: 'pt_123', deviceName: 'Desktop', platform: 'linux' },
+        { pairingToken: 'pt_123', deviceName: 'Desktop' },
         'hub_rust_18852'
       )
     ).rejects.toThrow(/safeStorage/)
@@ -498,7 +504,7 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
       loginWithHubUser(
         'http://127.0.0.1:18852',
         0,
-        { username: 'alice', password: 'pw', deviceName: 'Desktop', platform: 'linux' },
+        { username: 'alice', password: 'pw', deviceName: 'Desktop' },
         'hub_rust_18852'
       )
     ).rejects.toThrow(/safeStorage/)
@@ -536,11 +542,24 @@ describe('desktopHubVaultBridge migration, CSP, AC-7 & version consistency', () 
     )
 
     // Clearing active session removes activeAccountByHubId cache
-    clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)
+    // A login the main process had to keep stays usable
+    vi.mocked(bridge.clearSession).mockRejectedValueOnce(new Error('EACCES: /home/someone/credentials.json'))
+    expect(await clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)).toBe(LOGIN_NOT_DELETED)
+    expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBe('acc_b')
+
+    expect(await clearDesktopSessionFromMain({ hubId: 'hub_rust_18852', accountId: 'acc_b' }, bridge)).toBeUndefined()
     expect(resolveDesktopActiveAccountId('hub_rust_18852')).toBeNull()
 
     // Removing Hub profile removes endpointToHubId cache too
-    removeDesktopProfileFromMain('hub_rust_18852', bridge)
+    vi.mocked(bridge.remove).mockRejectedValueOnce(new Error('EACCES'))
+    expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBe(LOGIN_NOT_DELETED)
+    expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBe('hub_rust_18852')
+    vi.mocked(bridge.remove).mockRejectedValueOnce(new Error(`Error: ${SERVER_NOT_REMOVED}`))
+    expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBe(SERVER_NOT_REMOVED)
+    expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBe('hub_rust_18852')
+    // Not known there at all: nothing is left to delete
+    vi.mocked(bridge.remove).mockResolvedValueOnce({ ok: false, hubId: 'hub_rust_18852', purgedNamespaces: [] })
+    expect(await removeDesktopProfileFromMain('hub_rust_18852', bridge)).toBeUndefined()
     expect(resolveDesktopProxyHubId('http://127.0.0.1:18852')).toBeNull()
   })
 })

@@ -1,5 +1,6 @@
 import { MAX_RESOLVE_BATCH_SIZE } from '@shared/hub/messagePermalink'
 import { containsLocalSecret } from '@shared/hub/localCredential'
+import { MANAGE_CAPABILITY } from '@shared/manageSync'
 import { desktopLiveSocket } from './desktopLiveSocket'
 import type { GeminiModel, GeminiUsage } from '@shared/gemini'
 import {
@@ -110,7 +111,8 @@ export const WEB_HUB_CAPABILITIES = [
   'message_permalink_v1',
   'cross_conversation_references_v1',
   BOT_USER_FIELDS_CAPABILITY,
-  BOT_GROUP_SYNC_CAPABILITY
+  BOT_GROUP_SYNC_CAPABILITY,
+  MANAGE_CAPABILITY
 ] as const
 
 export interface HubHealthCompatibility {
@@ -1061,7 +1063,7 @@ async function requestJson<T>(
   return data as T
 }
 
-function requestAuthedJson<T>(
+export function requestAuthedJson<T>(
   auth: HubAuthParams,
   url: string,
   init: RequestInit
@@ -1306,7 +1308,6 @@ export async function loginWithHubUser(
     readonly username: string
     readonly password: string
     readonly deviceName: string
-    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
     readonly tenantId?: string
     readonly refreshTransport?: HubRefreshTransport
   },
@@ -1318,7 +1319,8 @@ export async function loginWithHubUser(
     username: input.username.trim(),
     password: input.password,
     deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
-    platform: input.platform ?? 'web',
+    // On desktop the main process fills in the real one.
+    ...(desktopBridge ? {} : { platform: 'web' }),
     ...(input.tenantId ? { tenantId: input.tenantId } : {}),
     ...(useCookieTransport ? { refreshTransport: 'cookie' as const } : {})
   }
@@ -1669,7 +1671,6 @@ export async function completeHubPairing(
   input: {
     readonly pairingToken: string
     readonly deviceName: string
-    readonly platform?: 'web' | 'mac' | 'windows' | 'linux'
     readonly refreshTransport?: HubRefreshTransport
   },
   desktopHubId?: string
@@ -1679,7 +1680,8 @@ export async function completeHubPairing(
   const payload = {
     pairingToken: input.pairingToken.trim(),
     deviceName: input.deviceName.trim() || (desktopBridge ? 'BotArk 桌面客户端' : 'BotArk Web 客户端'),
-    platform: input.platform ?? 'web',
+    // On desktop the main process fills in the real one.
+    ...(desktopBridge ? {} : { platform: 'web' }),
     ...(useCookieTransport ? { refreshTransport: 'cookie' as const } : {})
   }
   if (desktopBridge) {
@@ -3078,6 +3080,7 @@ export function connectHubWebSocket(options: {
     readonly event: HubProjectedEvent
   }) => void
   readonly onAck?: (frame: Record<string, unknown>) => void
+  readonly onManageNotice?: (notice: 'manage.changed' | 'manage.revoked') => void
   readonly onRevoked?: (info: { readonly code: number; readonly reason: string; readonly conversationId?: string }) => void
   readonly onClose?: (info: { readonly code: number; readonly reason: string }) => void
   readonly onError?: () => void
@@ -3136,6 +3139,8 @@ export function connectHubWebSocket(options: {
       })
     } else if (type === 'ack') {
       options.onAck?.(frame)
+    } else if (type === 'manage.changed' || type === 'manage.revoked') {
+      options.onManageNotice?.(type)
     } else if (type === 'session.revoked') {
       if (!revokedNotified) {
         revokedNotified = true

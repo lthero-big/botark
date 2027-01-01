@@ -8,6 +8,7 @@ use super::io;
 use super::state::{ManageCore, Vault};
 use super::types::*;
 use crate::crypto::{random_hex, sha256_bytes_hex};
+use crate::security::scan_value_for_secrets;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -70,6 +71,36 @@ pub struct CopyInfo {
     pub sha256: String,
     pub published_at_ms: i64,
     pub checked_at_ms: i64,
+}
+
+/// What became of a complete upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Committed {
+    Published(CopyInfo),
+    /// Nothing was published. The positions in `items` that look like they hold a secret; empty
+    /// if it is somewhere else. The Mac hides these entries and uploads again.
+    Secrets(Vec<usize>),
+}
+
+/// The Mac has looked already; this is the second look with the rules of the Hub.
+fn find_secrets(content: &[u8]) -> Option<Vec<usize>> {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(content) else {
+        let text = String::from_utf8_lossy(content);
+        let hit = !crate::security::scan_text_for_secrets(&text, "copy").is_empty();
+        return hit.then(Vec::new);
+    };
+    if scan_value_for_secrets(&value, "copy", 0).is_empty() {
+        return None;
+    }
+    let items = value["items"].as_array().map_or(&[][..], Vec::as_slice);
+    Some(
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| !scan_value_for_secrets(item, "item", 0).is_empty())
+            .map(|(n, _)| n)
+            .collect(),
+    )
 }
 
 /// Short names: the whole index is rewritten for every publication.
@@ -256,7 +287,12 @@ impl ManageCore {
     }
 
     /// The scope, if `device` is the Mac behind it and `epoch` is still the current one.
-    fn source_scope(&self, key: &ScopeKey, epoch: &str, device: &str) -> ManageResult<()> {
+    pub(super) fn source_scope(
+        &self,
+        key: &ScopeKey,
+        epoch: &str,
+        device: &str,
+    ) -> ManageResult<()> {
         let scope = self.scope(key).ok_or(ManageCode::NotAuthorized)?;
         if scope.source_device != device {
             return Err(ManageCode::SourceOnly.into());
@@ -460,7 +496,7 @@ impl ManageCore {
 
     /// Publishes with one index write. The caller holds the lock that revocation needs and has
     /// checked the source, and the requesting device if there is one.
-    pub fn commit_upload(&mut self, id: &str, device: &str) -> ManageResult<CopyInfo> {
+    pub fn commit_upload(&mut self, id: &str, device: &str) -> ManageResult<Committed> {
         let at = self.staged(id, device)?;
         let s = &self.copies.staging[at];
         if s.have.iter().any(|h| !h) {
@@ -473,12 +509,16 @@ impl ManageCore {
             request.snapshot_seq,
             request.chunks.len(),
         );
-        let ok = content.is_ok_and(|c| {
-            c.len() == request.total_bytes && hex::encode(Sha256::digest(&c)) == request.sha256
+        let content = content.ok().filter(|c| {
+            c.len() == request.total_bytes && hex::encode(Sha256::digest(c)) == request.sha256
         });
-        if !ok {
+        let Some(content) = content else {
             self.drop_staging(|s| s.id == id)?;
             return Err(ManageCode::HashMismatch.into());
+        };
+        if let Some(items) = find_secrets(&content) {
+            self.drop_staging(|s| s.id == id)?;
+            return Ok(Committed::Secrets(items));
         }
         let now = self.clock.wall();
         let entry = CopyEntry {
@@ -508,7 +548,8 @@ impl ManageCore {
             // Published already. What is left behind is unreadable and goes later.
             let _ = self.remove_copy_files(&[(request.epoch.clone(), old)]);
         }
-        Ok(info(&key, &entry))
+        self.refresh_done(&request.epoch);
+        Ok(Committed::Published(info(&key, &entry)))
     }
 
     fn save_index(&mut self) -> ManageResult<()> {
@@ -647,7 +688,7 @@ impl ManageCore {
                     return "disabled";
                 }
                 let dir = self.paths.copies();
-                match self.copies.index.entries.get_mut(&item.epoch) {
+                let status = match self.copies.index.entries.get_mut(&item.epoch) {
                     // An index entry without its files would never be repaired otherwise.
                     Some(e)
                         if e.sha256 == item.sha256
@@ -660,7 +701,11 @@ impl ManageCore {
                         "current"
                     }
                     _ => "needed",
+                };
+                if status == "current" {
+                    self.refresh_done(&item.epoch);
                 }
+                status
             })
             .collect()
     }

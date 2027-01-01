@@ -129,6 +129,42 @@ describe('desktopServerIpc sender isolation & bridge handlers', () => {
   })
 })
 
+it('keeps a login, and says so, when the withdrawal of what it shares could not be saved', async () => {
+  const { getDesktopServerProfileStore } = await import('./desktopServerIpc')
+  const { ManageSyncService } = await import('./manageSync/manageSyncService')
+  const store = getDesktopServerProfileStore()
+  const ref = { hubId: 'kept-hub', accountId: 'kept-account' }
+  await store.upsertProfile({ hubId: ref.hubId, endpointUrl: 'https://kept.example.test', displayName: 'Kept' })
+  await store.saveSessionCredential({
+    ...ref, deviceId: 'kept-device', sessionId: 'kept-session', deviceKeyFingerprint: 'fp',
+    accessToken: 'synthetic', accessExpiresAtMs: Date.now() + 60000, scopes: []
+  })
+  const saving = vi.spyOn(ManageSyncService.prototype, 'hubLoggingOut').mockRejectedValue(new Error('ENOSPC'))
+  const clear = handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession)!
+  const remove = handlers.get(DESKTOP_SERVER_PROFILE_CHANNELS.remove)!
+  await expect(clear(validEvent, ref)).rejects.toThrow('没有退出')
+  await expect(remove(validEvent, ref.hubId)).rejects.toThrow('没有退出')
+  expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: true })
+  expect(store.getProfile(ref.hubId)).toBeTruthy()
+
+  // Noted, but then the file with the logins cannot be written.
+  saving.mockResolvedValue(undefined)
+  const writing = vi.spyOn(store as unknown as { writeCredentialStore: () => Promise<void> }, 'writeCredentialStore')
+  for (const attempt of [() => clear(validEvent, ref), () => remove(validEvent, ref.hubId)]) {
+    writing.mockRejectedValueOnce(new Error('EACCES'))
+    await expect(attempt()).rejects.toThrow('EACCES')
+    expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: true })
+    expect(store.getProfile(ref.hubId)).toBeTruthy()
+  }
+
+  const done = vi.spyOn(ManageSyncService.prototype, 'hubLogoutDone')
+  await clear(validEvent, ref)
+  expect(await store.getSessionStatus(ref)).toMatchObject({ hasSession: false })
+  expect(done).toHaveBeenCalledWith(ref.hubId, ref.accountId)
+  await remove(validEvent, ref.hubId)
+  vi.restoreAllMocks()
+})
+
 it('restricts OAuth to the main frame and rejects renderer-supplied URLs', async () => {
   const start = handlers.get('desktop-hub:oauth-start')!
   const cancel = handlers.get('desktop-hub:oauth-cancel')!

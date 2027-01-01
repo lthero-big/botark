@@ -33,6 +33,8 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(&p("status"), get(status))
         .route(&p("grants"), get(list_grants).post(set_grants))
         .route(&p("disable"), post(disable))
+        .route(&p("withdraw-ticket"), post(withdraw_ticket))
+        .route(&p("withdraw"), post(withdraw))
         .route(&p("uploads"), post(begin_upload))
         .route(
             &p("uploads/{upload}/chunks/{n}"),
@@ -42,6 +44,9 @@ pub(crate) fn routes() -> Router<AppState> {
         .route(&p("digests"), post(digests))
         .route(&p("copies"), get(list_copies))
         .route(&p("copies/read"), post(read_copy))
+        .route(&p("refresh"), post(ask_refresh))
+        .route(&p("refresh/claim"), post(claim_refreshes))
+        .route(&p("refresh/failed"), post(refresh_failed))
         .route(&p("ops"), get(list_ops).post(submit_op))
         .route(&p("ops/claim"), post(claim_op))
         .route(&p("ops/{op}"), get(get_op))
@@ -123,6 +128,26 @@ async fn disable(
         .manage_disable(&ctx, &parse::<DisableRequest>(body)?)?)
 }
 
+async fn withdraw_ticket(State(state): State<AppState>, headers: HeaderMap) -> HubResult<Response> {
+    let ctx = writer(&state, &headers)?;
+    ok(json!({ "ok": true, "ticket": state.hub.manage_withdraw_ticket(&ctx)? }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Withdraw {
+    hub_id: String,
+    ticket: String,
+}
+
+/// Without a login: the login is what is gone. The ticket can only end the one it was made for,
+/// and doing that twice changes nothing, so there is no replay check either.
+async fn withdraw(State(state): State<AppState>, body: Body) -> HubResult<Response> {
+    let w: Withdraw = parse(body)?;
+    state.hub.manage_withdraw(&w.hub_id, &w.ticket)?;
+    ok(json!({ "ok": true, "withdrawn": true }))
+}
+
 async fn begin_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -153,8 +178,10 @@ async fn commit_upload(
     Path(upload): Path<String>,
 ) -> HubResult<Response> {
     let ctx = writer(&state, &headers)?;
-    let copy = state.hub.manage_commit_upload(&ctx, &upload)?;
-    ok(json!({ "ok": true, "copy": copy }))
+    ok(match state.hub.manage_commit_upload(&ctx, &upload)? {
+        Committed::Published(copy) => json!({ "ok": true, "copy": copy }),
+        Committed::Secrets(items) => json!({ "ok": true, "copy": null, "secretItems": items }),
+    })
 }
 
 #[derive(Deserialize)]
@@ -196,6 +223,53 @@ async fn read_copy(
     let scope = parse::<ReadCopy>(body)?.scope;
     let (copy, content) = state.hub.manage_read_copy(&ctx, &scope)?;
     ok(json!({ "ok": true, "copy": copy, "contentBase64": STANDARD.encode(content) }))
+}
+
+async fn ask_refresh(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> HubResult<Response> {
+    let ctx = writer(&state, &headers)?;
+    let scope = parse::<ReadCopy>(body)?.scope;
+    ok(json!({ "ok": true, "state": state.hub.manage_ask_refresh(&ctx, &scope)? }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClaimRefreshes {
+    node_id: String,
+}
+
+async fn claim_refreshes(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> HubResult<Response> {
+    let ctx = writer(&state, &headers)?;
+    let node = parse::<ClaimRefreshes>(body)?.node_id;
+    ok(json!({ "ok": true, "refreshes": state.hub.manage_take_refreshes(&ctx, &node)? }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RefreshFailed {
+    scope: ScopeRef,
+    epoch: String,
+    failure: ReadFailure,
+}
+
+async fn refresh_failed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> HubResult<Response> {
+    let ctx = writer(&state, &headers)?;
+    let f: RefreshFailed = parse(body)?;
+    state
+        .hub
+        .manage_refresh_failed(&ctx, &f.scope, &f.epoch, f.failure)?;
+    ok(json!({ "ok": true }))
 }
 
 async fn list_ops(State(state): State<AppState>, headers: HeaderMap) -> HubResult<Response> {

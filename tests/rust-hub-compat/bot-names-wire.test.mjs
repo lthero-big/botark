@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import '../../src/renderer/src/components/chat/_stage4aTestDom'
+import { loginAs } from './lib/login.mjs'
 
 vi.mock('../../src/renderer/src/components/ui/GrokBotMark', async (load) => ({ ...(await load()), GrokBotMark: () => null }))
 
@@ -47,7 +48,7 @@ async function createClient(platform, credentials) {
     import(root + 'services/accountSyncSettings.ts'),
     import(root + 'services/localNodeAccess.ts'),
   ])
-  const session = await api.loginWithHubUser(endpointUrl, 0, { ...credentials, platform, deviceName: platform })
+  const session = await loginAs(endpointUrl, { ...credentials, platform, deviceName: platform })
   const { accountId, deviceId, tenantId } = session.device
   const scopeKey = hubStore.makeHubScopeKey(hubId, accountId)
   const hub = hubStore.useHubConnectionStore

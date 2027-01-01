@@ -18,6 +18,7 @@ import {
   type DispatchRendererRuntimeRequest,
   type DispatchRendererRuntimeResponse
 } from '@shared/dispatchMcp'
+import { MANAGE_SHARING_CHANNELS } from '@shared/manageSync'
 import {
   NOTIFICATIONS_CHANNEL,
   NOTIFICATIONS_CLICK_CHANNEL,
@@ -686,6 +687,7 @@ const bridge: BotHubBridge = {
     saveSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.saveSession, input),
     getSessionStatus: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getSessionStatus, ref),
     clearSession: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession, ref),
+    deleteEndedLogin: (login) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.deleteEndedLogin, login),
     proxyRequest: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.proxyRequest, input),
     refreshSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.refreshSession, input),
     socket: (command) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.socket, command),
@@ -727,6 +729,18 @@ const bridge: BotHubBridge = {
       ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.revokeMainSessionGrant, input),
     reconcileMainSessionGrants: (input) =>
       ipcRenderer.invoke(DESKTOP_EXECUTION_NODE_CHANNELS.reconcileMainSessionGrants, input)
+  },
+  manageSharing: {
+    getState: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.getState, ref),
+    preview: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.preview, ref),
+    allow: (ref, grantees, previewId) =>
+      ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.allow, ref, { grantees, previewId }),
+    disable: (ref) => ipcRenderer.invoke(MANAGE_SHARING_CHANNELS.disable, ref),
+    onChanged: (listener) => {
+      const handler = () => listener()
+      ipcRenderer.on(MANAGE_SHARING_CHANNELS.changed, handler)
+      return () => ipcRenderer.removeListener(MANAGE_SHARING_CHANNELS.changed, handler)
+    }
   },
   desktopNetwork: {
     getPolicySnapshot: () => ipcRenderer.invoke(DESKTOP_NETWORK_POLICY_CHANNELS.getPolicySnapshot)

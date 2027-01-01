@@ -11,6 +11,7 @@ import {
   type DesktopReconcileMainSessionGrantsInput,
   type DesktopRevokeMainSessionGrantInput,
   type DesktopServerAbortScopeInput,
+  type DesktopServerEndedLogin,
   type DesktopServerNamespaceRef,
   type DesktopServerProfileUpsertInput,
   type DesktopServerSessionCredentialInput,
@@ -33,6 +34,9 @@ import { geminiRelay } from './geminiRelay'
 import { grokRelay } from './grokRelay'
 import { museRelay } from './museRelay'
 import { LocalRelayWorker, LocalExecutionNodeManager } from './localExecutionNode'
+import { createManageSyncService, registerManageSyncIpc } from './manageSync/manageSyncIpc'
+import type { ManageSyncService } from './manageSync/manageSyncService'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 import { NativeHubSocket } from './nativeHubSocket'
 import { getDesktopNetworkPolicySnapshot } from './networkSecurity'
 import { RelayMainSessionGrantStore } from './relayMainSessionGrantStore'
@@ -49,6 +53,7 @@ let relaySessionStoreSingleton: RelaySessionStore | null = null
 let relayMainSessionGrantStoreSingleton: RelayMainSessionGrantStore | null = null
 let nodeManagerSingleton: LocalExecutionNodeManager | null = null
 let proxyServiceSingleton: DesktopHubProxyService | null = null
+let manageSyncSingleton: ManageSyncService | null = null
 let grokCoordinatorInitialized = false
 const nativeSocket = new NativeHubSocket()
 let registered = false
@@ -111,7 +116,8 @@ export function getLocalExecutionNodeManager(): LocalExecutionNodeManager {
           ['meta-muse', museRelay(sessionStore, sessionStore)]
         ])
       ),
-      store: getDesktopServerProfileStore()
+      store: getDesktopServerProfileStore(),
+      onManageFlag: (hubId, accountId, flag) => getManageSyncService().noteFlag(hubId, accountId, flag)
     })
   }
   return nodeManagerSingleton
@@ -126,6 +132,35 @@ export function getDesktopHubProxyService(): DesktopHubProxyService {
   return proxyServiceSingleton
 }
 
+export function getManageSyncService(): ManageSyncService {
+  return (manageSyncSingleton ??= createManageSyncService({
+    profiles: getDesktopServerProfileStore(),
+    proxy: getDesktopHubProxyService(),
+    bindings: getRelaySessionStore(),
+    node: getLocalExecutionNodeManager
+  }))
+}
+
+/**
+ * Deletes a login here after noting what the Hub still has to be told. If that cannot be noted the
+ * login stays: without it nobody could withdraw the copies other devices can see. The caller holds
+ * the login lock, so that no new login is saved in between and then treated like the old one.
+ */
+async function deleteHubLogin<T>(hubId: string, accountId: string | undefined, work: () => Promise<T>): Promise<T> {
+  const manageSync = getManageSyncService()
+  try {
+    await manageSync.hubLoggingOut(hubId, accountId)
+  } catch {
+    console.warn('[manage-sync] withdrawal not saved, the login was kept')
+    throw new Error(WITHDRAWAL_NOT_SAVED)
+  }
+  try {
+    return await work()
+  } finally {
+    manageSync.hubLogoutDone(hubId, accountId)
+  }
+}
+
 export function shouldAutoStartLegacyLanSync(): boolean {
   return getDesktopServerProfileStore().shouldAutoStartLegacyMobileSync()
 }
@@ -134,6 +169,7 @@ export async function stopDesktopExecutionNode(): Promise<void> {
   cancelOAuth()
   proxyServiceSingleton?.abortScope()
   nativeSocket.reset()
+  manageSyncSingleton?.stop()
   getGrokMainSessionCoordinator().releaseAll()
   if (nodeManagerSingleton) {
     await nodeManagerSingleton.stop().catch(() => undefined)
@@ -168,6 +204,11 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
   const assertMainWindowSender = (
     event: Parameters<typeof assertMainWindowMainFrameSender>[0]
   ) => assertMainWindowMainFrameSender(event, getMainWindow, 'desktop server bridge')
+
+  const manageSync = getManageSyncService()
+  registerManageSyncIpc(manageSync, assertMainWindowSender, getMainWindow)
+  // A logout from an earlier run may still have to reach the Hub.
+  manageSync.kick()
 
   nodeManager.onStatusChanged((status) => {
     const win = getMainWindow()
@@ -213,14 +254,16 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     assertMainWindowSender(event)
     if (typeof hubId !== 'string') throw new TypeError('hubId must be a string.')
     const cleanHubId = hubId.trim()
-    cancelOAuth(cleanHubId)
-    proxyService.abortScope({ hubId: cleanHubId })
-    nativeSocket.reset({ hubId: cleanHubId })
-    const activeNode = nodeManager.getStatus()
-    if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
-      await nodeManager.setOffline('hub_profile_removed')
-    }
-    const result = await store.removeProfile(cleanHubId)
+    const result = await store.withLoginLock(() => deleteHubLogin(cleanHubId, undefined, async () => {
+      cancelOAuth(cleanHubId)
+      proxyService.abortScope({ hubId: cleanHubId })
+      nativeSocket.reset({ hubId: cleanHubId })
+      const activeNode = nodeManager.getStatus()
+      if (activeNode.hubId === cleanHubId && activeNode.status !== 'offline') {
+        await nodeManager.setOffline('hub_profile_removed').catch(() => undefined)
+      }
+      return store.removeProfile(cleanHubId)
+    }))
     if (result.ok) broadcastProfilesChanged(getMainWindow)
     return result
   })
@@ -314,24 +357,50 @@ export function registerDesktopServerIpc(getMainWindow: () => BrowserWindow | nu
     return store.getSessionStatus(rawRef as DesktopServerNamespaceRef)
   })
 
+  const clearAccount = async (ref: DesktopServerNamespaceRef) => {
+    const { hubId, accountId } = ref
+    nativeSocket.reset(ref)
+    getRelayMainSessionGrantStore().revokeScope(hubId, accountId)
+    const activeNode = nodeManager.getStatus()
+    if (activeNode.hubId === hubId && activeNode.accountId === accountId) {
+      getRelaySessionStore().setBindings([], new Set())
+      await nodeManager.setOffline('session_cleared').catch(() => undefined)
+    }
+    return store.clearSession(ref)
+  }
+
   ipcMain.handle(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession, async (event, rawRef: unknown) => {
     assertMainWindowSender(event)
     if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) {
       throw new TypeError('Invalid namespace reference.')
     }
     const ref = rawRef as DesktopServerNamespaceRef
-    cancelOAuth(ref.hubId.trim())
-    proxyService.abortScope({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
-    nativeSocket.reset({ hubId: ref.hubId.trim(), accountId: ref.accountId.trim() })
-    getRelayMainSessionGrantStore().revokeScope(ref.hubId.trim(), ref.accountId.trim())
-    const activeNode = nodeManager.getStatus()
-    if (activeNode.hubId === ref.hubId.trim() && activeNode.accountId === ref.accountId.trim()) {
-      getRelaySessionStore().setBindings([], new Set())
-      await nodeManager.setOffline('session_cleared')
-    }
-    const result = await store.clearSession(ref)
+    const [hubId, accountId] = [ref.hubId.trim(), ref.accountId.trim()]
+    const result = await store.withLoginLock(() => deleteHubLogin(hubId, accountId, () => {
+      cancelOAuth(hubId)
+      proxyService.abortScope({ hubId, accountId })
+      return clearAccount({ hubId, accountId })
+    }))
     broadcastProfilesChanged(getMainWindow)
     return result
+  })
+
+  ipcMain.handle(DESKTOP_SERVER_PROFILE_CHANNELS.deleteEndedLogin, async (event, rawLogin: unknown) => {
+    assertMainWindowSender(event)
+    const login = (rawLogin ?? {}) as Partial<Record<keyof DesktopServerEndedLogin, unknown>>
+    const [hubId, accountId, deviceId] = [login.hubId, login.accountId, login.deviceId].map((id) =>
+      typeof id === 'string' ? id.trim() : '') as [string, string, string]
+    // Without the device nobody can say whether it is this login, so it stays.
+    if (!hubId || !accountId || !deviceId) throw new TypeError('Invalid ended login.')
+    const replaced = await store.withLoginLock(async () => {
+      const stored = store.storedDeviceId({ hubId, accountId })
+      if (stored !== undefined && stored !== deviceId) return true
+      // A login under way now is a new one: unlike a logout, this does not cancel it.
+      await deleteHubLogin(hubId, accountId, () => clearAccount({ hubId, accountId }))
+      return false
+    })
+    if (!replaced) broadcastProfilesChanged(getMainWindow)
+    return { ok: true as const, replaced }
   })
 
   ipcMain.handle('desktop-hub:oauth-start', async (event, hubId: unknown, provider: unknown, invite?: unknown) => {

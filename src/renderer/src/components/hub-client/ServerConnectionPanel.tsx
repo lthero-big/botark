@@ -144,6 +144,7 @@ export function ServerConnectionPanel({
     (s) => s.requestRevertProfileEndpoint
   )
   const removeProfile = useHubConnectionStore((s) => s.removeProfile)
+  const deleteEndedLogins = useHubConnectionStore((s) => s.deleteEndedLogins)
   const probeProfile = useHubConnectionStore((s) => s.probeProfile)
   const pairWithServer = useHubConnectionStore((s) => s.pairWithServer)
   const loginWithPassword = useHubConnectionStore((s) => s.loginWithPassword)
@@ -913,7 +914,7 @@ export function ServerConnectionPanel({
                   )
                 : 0
               const hasProfileException =
-                badge.isException || Boolean(profile.lastError) || profileOutboxCount > 0
+                badge.isException || Boolean(profile.lastError) || Boolean(profile.undeletedLogins?.length) || profileOutboxCount > 0
               const hubRuntimeLabel =
                 profile.hubRuntime === 'rust'
                   ? 'Rust Hub'
@@ -1038,7 +1039,7 @@ export function ServerConnectionPanel({
                         type="button"
                         aria-label="删除本机服务器配置"
                         data-testid={`delete-server-${profile.hubId ?? profile.id}`}
-                        onClick={() => removeProfile(profile.id)}
+                        onClick={() => void removeProfile(profile.id)}
                         className="press-icon grid size-8 place-items-center rounded-lg border border-line text-ink-secondary hover:border-status-error/40 hover:bg-status-error/8 hover:text-status-error-ink"
                       >
                         <Trash2 className="size-3.5" aria-hidden />
@@ -1147,6 +1148,23 @@ export function ServerConnectionPanel({
                     >
                       {profile.lastError}
                     </p>
+                  )}
+                  {Boolean(profile.undeletedLogins?.length) && (
+                    <div
+                      role="alert"
+                      data-testid={`undeleted-login-${profile.hubId ?? profile.id}`}
+                      className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-status-error/20 bg-status-error/8 px-3 py-2 text-[12px] text-status-error-ink"
+                    >
+                      <span>这台电脑保存的登录信息还没有删除。</span>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        data-testid={`retry-delete-login-${profile.hubId ?? profile.id}`}
+                        onClick={() => void deleteEndedLogins(profile.id)}
+                      >
+                        重试删除
+                      </Button>
+                    </div>
                   )}
 
                   {/* Dual-Mode Auth Form: BotArk Account Login OR One-Time Pairing */}

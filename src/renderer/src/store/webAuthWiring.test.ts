@@ -36,7 +36,7 @@ it.each(['logout', 'revoke', 'remove'])('purges memory and storage after %s with
   if (action === 'logout') {
     expect(await store.getState().logoutCurrentUser()).toBe(false)
     expect(store.getState().notice?.text).toContain('服务端未确认')
-  } else if (action === 'remove') store.getState().removeProfile('p')
+  } else if (action === 'remove') expect(await store.getState().removeProfile('p')).toBe(true)
   else store.getState().handleSessionRevoked('hub1', 'a', 'revoked')
   flushComposerDraftsToStorage()
   flushReadingPositionsToStorage()

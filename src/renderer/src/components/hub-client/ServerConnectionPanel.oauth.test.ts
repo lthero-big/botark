@@ -61,6 +61,29 @@ it.each(['disabled', 'fallback', 'denied', 'enabled'])('desktop login button fol
   }
 })
 
+it('offers to delete a login again that the Hub ended but this computer still stores', async () => {
+  const deleteEndedLogins = vi.fn(async () => true)
+  useHubConnectionStore.setState({
+    deleteEndedLogins,
+    profiles: [{
+      id: 'ended', hubId: 'ended-hub', endpointUrl: 'https://ended.example.invalid', displayName: 'Ended',
+      accounts: [], undeletedLogins: [{ accountId: 'acct', deviceId: 'dev' }], clockOffsetMs: 0, connectionState: 'revoked'
+    } as unknown as HubServerProfile]
+  })
+  const el = testDoc.createElement('div')
+  testDoc.body.appendChild(el)
+  const root = createRoot(el as unknown as Element)
+  try {
+    await act(async () => root.render(createElement(ServerConnectionPanel, {})))
+    expect(findByTestId(el, 'undeleted-login-ended-hub')?.textContent).toContain('还没有删除')
+    await act(async () => clickNode(findByTestId(el, 'retry-delete-login-ended-hub')))
+    expect(deleteEndedLogins).toHaveBeenCalledExactlyOnceWith('ended')
+  } finally {
+    act(() => root.unmount())
+    testDoc.body.removeChild(el)
+  }
+})
+
 it('keeps desktop WS and sync locked until the authenticated password change succeeds', async () => {
   const profile = {
     id: 'temporary', hubId: 'temp-hub', endpointUrl: 'https://temporary.example.invalid',
@@ -168,9 +191,9 @@ it.each(['USER_DISABLED', 'DEVICE_REVOKED', '4401'])(
       : { ok: false, statusCode: 401, errorCode: reason, errorMessage: 'revoked' })
     const socket = vi.fn(async () => true)
     const refreshSession = vi.fn(async () => ({ ok: false }))
-    const clearSession = vi.fn(async () => ({}))
+    const deleteEndedLogin = vi.fn(async () => ({ ok: true, replaced: false }))
     const serverProfiles = {
-      setActive, issueWsTicket, socket, clearSession, refreshSession,
+      setActive, issueWsTicket, socket, deleteEndedLogin, refreshSession,
       upsert: async () => ({ ok: true }), getStorageHealth: async () => ({ available: true }),
       getSessionStatus: async () => session, abortScope: async () => ({}),
       onSocketEvent: (fn: typeof emit) => { emit = fn; return () => {} }
@@ -200,7 +223,7 @@ it.each(['USER_DISABLED', 'DEVICE_REVOKED', '4401'])(
       } else {
         expect(socket).not.toHaveBeenCalled()
       }
-      expect(clearSession).toHaveBeenCalledExactlyOnceWith(ref)
+      expect(deleteEndedLogin).toHaveBeenCalledExactlyOnceWith({ ...ref, deviceId: 'dev' })
       expect(useHubConnectionStore.getState().wsStatus).toBe('revoked')
       expect(useHubConnectionStore.getState().getActiveSession()).toBeNull()
       expect(refreshSession).not.toHaveBeenCalled()

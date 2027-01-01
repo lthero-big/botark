@@ -235,6 +235,63 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
     rmSync(dir, { recursive: true, force: true })
   })
 
+  describe.each([
+    ['darwin', 'mac'],
+    ['win32', 'windows'],
+    ['linux', 'linux']
+  ] as const)('a login from %s is recorded as %s', (system, expected) => {
+    const device = {
+      deviceId: 'dev-platform', tenantId: 't1', ownerId: 'u1', accountId: `acc-${expected}`,
+      sessionId: 'sess-platform', deviceKeyFingerprint: 'fp-platform', scopes: ['sync:read']
+    }
+
+    it.each([
+      ['password', '/api/hub/v1/auth/login'],
+      ['pairing', '/api/hub/v1/pairing/complete'],
+      ['oauth', '/api/hub/v1/auth/oauth/exchange']
+    ] as const)('with %s, whatever the renderer claims', async (way, path) => {
+      let sent: Record<string, unknown> | undefined
+      let sentPath = ''
+      const hub = http.createServer((req, res) => {
+        const chunks: Buffer[] = []
+        req.on('data', (c: Buffer) => chunks.push(c))
+        req.on('end', () => {
+          sentPath = req.url ?? ''
+          sent = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+          res.setHeader('Content-Type', 'application/json')
+          res.end(JSON.stringify({
+            ok: true, hubId: 'hub-platform', accessToken: 'a', refreshToken: 'r', signingKeyBase64Url: 'k', device
+          }))
+        })
+      })
+      await new Promise<void>((resolve) => hub.listen(0, '127.0.0.1', () => resolve()))
+      try {
+        await store.upsertProfile({
+          hubId: 'hub-platform',
+          displayName: 'Platform Hub',
+          endpointUrl: `http://127.0.0.1:${(hub.address() as { port: number }).port}`,
+          allowIsolatedLoopback: true
+        })
+        const service = new DesktopHubProxyService({ store, platform: system })
+        const claimed = expected === 'linux' ? 'mac' : 'linux'
+        const result = way === 'oauth'
+          ? await service.submitDesktopAuth('hub-platform', {
+              kind: 'oauth/exchange', exchange_code: 'code', app_code_verifier: 'verifier'
+            })
+          : await service.executeProxyRequest({
+              hubId: 'hub-platform', method: 'POST', path, requireAuth: false,
+              body: { deviceName: 'Desktop', platform: claimed }
+            })
+        expect(result.ok).toBe(true)
+        expect(sentPath).toBe(path)
+        expect(sent?.['platform']).toBe(expected)
+      } finally {
+        hub.closeAllConnections()
+        await new Promise<void>((resolve) => hub.close(() => resolve()))
+      }
+    })
+  })
+
   it('preserves legitimate private-network HTTPS TLS while blocking non-loopback cleartext HTTP', () => {
     const privateHttps = validateDesktopServerEndpoint({
       endpointUrl: 'https://192.168.1.152:18852'
@@ -280,6 +337,15 @@ describe('DesktopHubProxyService & LocalExecutionNode workspace isolation', () =
         requireAuth: false
       })
       expect(res.ok).toBe(false)
+    }
+
+    // Allowing and uploading belong to the main process.
+    for (const [method, path] of [
+      ['POST', 'grants'], ['GET', 'grants/'], ['POST', 'uploads'], ['POST', 'uploads/0a/commit'],
+      ['POST', 'digests'], ['POST', 'refresh/claim'], ['POST', 'refresh/failed'], ['POST', 'ops'], ['POST', 'copies']
+    ] as const) {
+      const refused = await proxy.executeProxyRequest({ hubId: 'hub-rust-18852', method, path: `/api/hub/v1/manage/${path}` })
+      expect(refused, path).toMatchObject({ ok: false, errorCode: 'main_only' })
     }
 
     const badMethod = await proxy.executeProxyRequest({

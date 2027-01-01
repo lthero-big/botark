@@ -125,6 +125,8 @@ export default function App() {
   const wsStatus = useHubConnectionStore((s) => s.wsStatus)
   const openingDirectDm = useHubConnectionStore((s) => s.openingDirectDm)
   const wsLastRevokeReason = useHubConnectionStore((s) => s.wsLastRevokeReason)
+  const loginUndeleted = useHubConnectionStore((s) =>
+    Boolean(s.profiles.find((p) => p.id === s.activeProfileId)?.undeletedLogins?.length))
   const hubNotice = useHubConnectionStore((s) => s.notice)
   const pendingPermalinkJump = useHubConnectionStore((s) => s.pendingPermalinkJump)
   const ambiguousPermalinkPrompt = useHubConnectionStore((s) => s.ambiguousPermalinkPrompt)
@@ -940,8 +942,8 @@ export default function App() {
               <ShieldAlert className="size-4 shrink-0" aria-hidden />
               <span className="truncate">
                 {wsLastRevokeReason === 'user_disabled' || wsLastRevokeReason === 'account_pending'
-                  ? `账号已停用或待激活（${wsLastRevokeReason}），已自动擦除本机凭据、聊天缓存与草稿，请联系管理员。`
-                  : `当前设备同步授权已被撤销（${wsLastRevokeReason ?? 'device_revoked'}），已自动擦除短期令牌与受限缓存。`}
+                  ? `账号已停用或待激活（${wsLastRevokeReason}），${loginUndeleted ? '聊天缓存与草稿已擦除，本机登录信息还没有删除' : '已自动擦除本机凭据、聊天缓存与草稿'}，请联系管理员。`
+                  : `当前设备同步授权已被撤销（${wsLastRevokeReason ?? 'device_revoked'}），${loginUndeleted ? '受限缓存已擦除，本机登录信息还没有删除' : '已自动擦除短期令牌与受限缓存'}。`}
               </span>
             </span>
             <button

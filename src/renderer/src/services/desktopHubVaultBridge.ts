@@ -1,8 +1,11 @@
-import type {
-  DesktopServerAbortScopeInput,
-  DesktopServerProfilesBridge,
-  DesktopServerSessionStatusView
+import {
+  SERVER_NOT_REMOVED,
+  type DesktopServerAbortScopeInput,
+  type DesktopServerEndedLogin,
+  type DesktopServerProfilesBridge,
+  type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
+import { WITHDRAWAL_NOT_SAVED } from '@shared/manageSync'
 
 export interface DesktopBridgeSessionLike {
   readonly accountId: string
@@ -449,37 +452,81 @@ export function setDesktopActiveSelection(
   return pending.then(active => latestSelection === pending && !!active)
 }
 
-export function clearDesktopSessionFromMain(
+/** The main process could not delete a login from the disk. */
+export const LOGIN_NOT_DELETED = '没有完成：这台电脑删除不了本机保存的登录信息，账号仍然保留。请检查磁盘空间后重试。'
+
+/** The same, after the Hub has ended the login. */
+export const ENDED_LOGIN_NOT_DELETED =
+  '服务器上已经退出，但这台电脑删除不了本机保存的登录信息，账号暂时保留。请检查磁盘空间后再退出一次。'
+
+const whyKept = (error: unknown): string =>
+  [WITHDRAWAL_NOT_SAVED, SERVER_NOT_REMOVED].find((known) => error instanceof Error && error.message.includes(known)) ??
+  LOGIN_NOT_DELETED
+
+/**
+ * Undefined once the login is gone, also if there was none. Otherwise it is still there, nothing
+ * was changed here, and the text says why.
+ */
+export async function clearDesktopSessionFromMain(
   ref: { readonly hubId: string; readonly accountId: string },
   bridgeOverride?: DesktopServerProfilesBridge
-): void {
-  const cleanHubId = ref.hubId.trim()
-  const cleanAccountId = ref.accountId.trim()
-  verifiedVaultScopes.delete(makeScopeKey(cleanHubId, cleanAccountId))
-  if (activeAccountByHubId.get(cleanHubId) === cleanAccountId) {
-    activeAccountByHubId.delete(cleanHubId)
-  }
+): Promise<string | undefined> {
+  const hubId = ref.hubId.trim()
+  const accountId = ref.accountId.trim()
   const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return
-  void bridge.clearSession({ hubId: cleanHubId, accountId: cleanAccountId }).catch(() => undefined)
+  try {
+    await bridge?.clearSession({ hubId, accountId })
+  } catch (error) {
+    return whyKept(error)
+  }
+  verifiedVaultScopes.delete(makeScopeKey(hubId, accountId))
+  if (activeAccountByHubId.get(hubId) === accountId) activeAccountByHubId.delete(hubId)
+  return undefined
 }
 
-export function removeDesktopProfileFromMain(
+/**
+ * Deletes exactly this login, which the Hub has ended. True as well if the account has logged in
+ * again since; that login stays as it is. False if the ended one may still be stored.
+ */
+export async function deleteEndedLoginFromMain(login: DesktopServerEndedLogin): Promise<boolean> {
+  const { hubId, accountId } = login
+  try {
+    const result = await getDesktopServerProfilesBridge()?.deleteEndedLogin(login)
+    if (result?.replaced) return true
+  } catch {
+    return false
+  }
+  verifiedVaultScopes.delete(makeScopeKey(hubId, accountId))
+  if (activeAccountByHubId.get(hubId) === accountId) activeAccountByHubId.delete(hubId)
+  return true
+}
+
+/**
+ * Like `clearDesktopSessionFromMain`, for a server with all its logins. `SERVER_NOT_REMOVED` means
+ * that the logins are gone and only the server is still there.
+ */
+export async function removeDesktopProfileFromMain(
   hubId: string,
   bridgeOverride?: DesktopServerProfilesBridge
-): void {
+): Promise<string | undefined> {
   const cleanHubId = hubId.trim()
+  const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
+  let kept: string | undefined
+  try {
+    // `ok: false` means that the main process does not know this server.
+    await bridge?.remove(cleanHubId)
+  } catch (error) {
+    kept = whyKept(error)
+    if (kept !== SERVER_NOT_REMOVED) return kept
+  }
   const prefix = `${cleanHubId}::`
   for (const key of Array.from(verifiedVaultScopes)) {
     if (key.startsWith(prefix)) verifiedVaultScopes.delete(key)
   }
   activeAccountByHubId.delete(cleanHubId)
+  if (kept) return kept
   for (const [origin, mappedHubId] of Array.from(endpointToHubId.entries())) {
-    if (mappedHubId === cleanHubId) {
-      endpointToHubId.delete(origin)
-    }
+    if (mappedHubId === cleanHubId) endpointToHubId.delete(origin)
   }
-  const bridge = bridgeOverride ?? getDesktopServerProfilesBridge()
-  if (!bridge) return
-  void bridge.remove(cleanHubId).catch(() => undefined)
+  return undefined
 }

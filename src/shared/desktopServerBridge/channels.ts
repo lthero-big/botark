@@ -1,3 +1,7 @@
+/** `remove` deleted the logins but could not write the list of servers. Shown to the user as it is. */
+export const SERVER_NOT_REMOVED =
+  '登录信息已从这台电脑删除，但服务器没能从列表中移除。请检查磁盘空间后再删除一次。'
+
 export const DESKTOP_SERVER_PROFILE_CHANNELS = {
   list: 'desktop-server:profiles:list',
   getActive: 'desktop-server:profiles:get-active',
@@ -8,6 +12,7 @@ export const DESKTOP_SERVER_PROFILE_CHANNELS = {
   saveSession: 'desktop-server:profiles:save-session',
   getSessionStatus: 'desktop-server:profiles:get-session-status',
   clearSession: 'desktop-server:profiles:clear-session',
+  deleteEndedLogin: 'desktop-server:profiles:delete-ended-login',
   proxyRequest: 'desktop-server:profiles:proxy-request',
   refreshSession: 'desktop-server:profiles:refresh-session',
   socket: 'desktop-server:profiles:socket',

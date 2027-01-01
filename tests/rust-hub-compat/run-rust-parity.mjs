@@ -186,7 +186,9 @@ async function main() {
     exitCode = await new Promise((resolveExit, rejectExit) => {
       const wire = spawn(process.execPath, [
         join(REPO_ROOT, 'node_modules/vitest/vitest.mjs'), 'run',
-        '--config', join(__dirname, 'vitest.config.mts')
+        '--config', join(__dirname, 'vitest.config.mts'),
+        // Needs the built web app and a browser: it has a CI job of its own.
+        '--exclude', '**/manage-view-wire.test.mjs'
       ], {
         cwd: REPO_ROOT,
         env: { ...process.env, BOTARK_RUST_HUB_BIN: binPath },

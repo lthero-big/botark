@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
 import '../../src/renderer/src/components/chat/_stage4aTestDom'
+import { loginAs } from './lib/login.mjs'
 
 // The fake DOM replaces `Event`, but Node's own WebSocket only accepts events of the real class. Runs before
 // the imports; reading `WebSocket` loads its event classes while the real one is still in place.
@@ -92,7 +93,7 @@ async function createClient(platform, credentials) {
     import(root + 'services/localNodeAccess.ts'),
     import(root + 'services/botPinSync.ts'),
   ]))
-  const session = await api.loginWithHubUser(endpointUrl, 0, { ...credentials, platform, deviceName: platform })
+  const session = await loginAs(endpointUrl, { ...credentials, platform, deviceName: platform })
   const { accountId, deviceId } = session.device
   const scopeKey = hubStore.makeHubScopeKey(hubId, accountId)
   const hub = hubStore.useHubConnectionStore

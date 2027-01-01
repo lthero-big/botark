@@ -1,6 +1,10 @@
 import { workspaceDirectory, relayReady, directDmReady, compatibleMembers } from '@/lib/workspaceDirectory'
 import { DELETED_CONNECTOR_MESSAGE, isDeletedConnectorError } from '@/services/connectorConfigSave'
+import { getBridge } from '@/lib/bridge'
+import { emitManageNotice } from '@/services/manageClient'
 import { syncLocalNode, pruneLocalNode, tombstoneLocalRoute, type LocalGrant } from '@/services/localNodeAccess'
+import { MANAGE_CAPABILITY } from '@shared/manageSync'
+import { SERVER_NOT_REMOVED } from '@shared/desktopServerBridge'
 import { directoryNode, freshNode, supportsLocalDirectDmRelay } from '@shared/hub/botAvailability'
 import { formatDirectDmRelayError } from '@shared/hub/relayFailureReasons'
 import {
@@ -200,7 +204,9 @@ import {
   abortDesktopHubScope,
   clearDesktopSessionFromMain,
   DESKTOP_VAULT_TOKEN_SENTINEL,
+  ENDED_LOGIN_NOT_DELETED,
   getDesktopServerProfilesBridge,
+  deleteEndedLoginFromMain,
   isDesktopVaultTokenSentinel,
   migrateAndHydrateDesktopVaultSessions,
   registerDesktopProxyEndpoint,
@@ -278,6 +284,8 @@ export interface HubServerProfile {
   readonly lastError: string | null
   readonly lastProbedAtMs: number | null
   readonly accounts: readonly PairedAccountSession[]
+  /** Logins the Hub has ended that are not yet known to be deleted here. Not just the account: it may log in again. */
+  readonly undeletedLogins?: readonly { readonly accountId: string; readonly deviceId: string }[]
 }
 
 export interface OfflineOutboxItem {
@@ -1087,6 +1095,9 @@ function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeP
   }
 }
 
+/** Logins the Hub has confirmed to be logged out while they could not be deleted here. */
+const loggedOutOnHub = new Set<string>()
+
 // Runtime WebSocket & refresh-mutex handles (kept outside serializable Zustand state)
 let activeWs: LiveHubWsHandle | null = null
 let activeWsScope: string | null = null
@@ -1525,7 +1536,8 @@ export interface HubConnectionStoreState {
     | { ok: false; code?: string; error: string }
   >
   readonly deduplicateProfiles: () => void
-  readonly removeProfile: (profileId: string) => void
+  /** False if this computer could not delete the logins. The server then stays in the list. */
+  readonly removeProfile: (profileId: string) => Promise<boolean>
   readonly probeProfile: (profileId: string) => Promise<{ ok: true } | { ok: false; error: string }>
   readonly pairWithServer: (
     profileId: string,
@@ -1549,6 +1561,8 @@ export interface HubConnectionStoreState {
   >
   readonly completeMandatoryPasswordChange: (profileId: string, accountId: string) => Promise<void>
   readonly refreshAuthDirectory: (query?: HubAuthDevicesQuery) => Promise<void>
+  /** Runs a Hub request for the active account. Results are not stored here. */
+  readonly callHub: <T>(request: (auth: HubAuthParams) => Promise<T>) => Promise<T>
   readonly revokeManagedDevice: (targetDeviceId: string) => Promise<boolean>
   readonly archiveManagedDevice: (targetDeviceId: string) => Promise<boolean>
   readonly archiveAllRevokedDevices: () => Promise<{ ok: boolean; archivedCount: number }>
@@ -1563,6 +1577,8 @@ export interface HubConnectionStoreState {
   readonly handleReauthRequired: (hubId: string, accountId: string, reason: string) => void
   readonly clearReauthScopeAndSwitch: (profileId: string, accountId: string) => void
   readonly handleSessionRevoked: (hubId: string, accountId: string, reason: string) => void
+  /** Deletes what `undeletedLogins` lists. True once nothing is left. */
+  readonly deleteEndedLogins: (profileId: string) => Promise<boolean>
   readonly hydrateDesktopVault: () => Promise<{
     readonly ok: boolean
     readonly migratedCount: number
@@ -2302,6 +2318,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     const bridge = getDesktopServerProfilesBridge()
     if (!bridge) {
       return { ok: true, migratedCount: 0, hydratedCount: 0 }
+    }
+    // Left over from before the restart. The main process knows which login is stored now.
+    for (const { id, undeletedLogins } of get().profiles) {
+      if (undeletedLogins?.length) await get().deleteEndedLogins(id)
     }
     const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
     if (!summary.storageAvailable) {
@@ -5283,9 +5303,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       })
     },
 
-    removeProfile: (profileId) => {
+    removeProfile: async (profileId) => {
+      const hubId = get().profiles.find((p) => p.id === profileId)?.hubId
+      const kept = hubId ? await removeDesktopProfileFromMain(hubId) : undefined
+      // Then its logins are gone, and only the server itself stays in the list.
+      const serverLeft = kept === SERVER_NOT_REMOVED
+      if (kept && !serverLeft) {
+        pushNotice('error', kept)
+        return false
+      }
       const target = get().profiles.find((p) => p.id === profileId)
-      if (!target) return
+      if (!target) return true
       if (target.hubId) {
         for (const acc of target.accounts) {
           clearPendingRefreshAttempt({ hubId: target.hubId, accountId: acc.accountId })
@@ -5293,7 +5321,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         purgeMemory(target.hubId)
         webAuth.notifyProfileRemoved(target.hubId, target.accounts.map((a) => a.accountId))
         abortDesktopHubScope({ hubId: target.hubId })
-        removeDesktopProfileFromMain(target.hubId)
       }
       const removingActive = get().activeProfileId === profileId
       if (removingActive) {
@@ -5302,18 +5329,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         activeRunAbortControllers.clear()
       }
       updateAndPersist((st) => {
-        const nextProfiles = st.profiles.filter((p) => p.id !== profileId)
+        const nextProfiles = serverLeft
+          ? st.profiles.map((p) => p.id !== profileId ? p : {
+              ...p, accounts: [], undeletedLogins: undefined, connectionState: 'idle' as const, lastError: SERVER_NOT_REMOVED
+            })
+          : st.profiles.filter((p) => p.id !== profileId)
         const nextScoped: Record<string, ScopedHubData> = {}
         for (const [k, v] of Object.entries(st.scopedData)) {
           if (target.hubId && k.startsWith(`${target.hubId}::`)) continue
           nextScoped[k] = v
         }
         const wasActive = st.activeProfileId === profileId
-        const fallbackProfile = wasActive ? nextProfiles.find((p) => p.accounts.length > 0) ?? null : null
+        const fallbackProfile = wasActive && !serverLeft ? nextProfiles.find((p) => p.accounts.length > 0) ?? null : null
         return {
           profiles: nextProfiles,
           scopedData: nextScoped,
-          activeProfileId: wasActive ? (fallbackProfile?.id ?? null) : st.activeProfileId,
+          activeProfileId: wasActive && !serverLeft ? (fallbackProfile?.id ?? null) : st.activeProfileId,
           activeAccountId: wasActive
             ? (fallbackProfile?.accounts[0]?.accountId ?? null)
             : st.activeAccountId,
@@ -5324,12 +5355,17 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           ...(wasActive ? { wsStatus: 'disconnected' as const, botGroupsReadFor: null } : {})
         }
       })
+      if (serverLeft) {
+        pushNotice('error', SERVER_NOT_REMOVED)
+        return false
+      }
       if (removingActive && getDesktopServerProfilesBridge()) {
         const fallback = get().getActiveProfile()
         void setDesktopActiveSelection({ hubId: fallback?.hubId ?? null, accountId: get().activeAccountId })
         if (fallback?.hubId && get().activeAccountId) void get().connectActiveWs()
       }
       pushNotice('info', `已删除服务器「${target.displayName}」及其本机隔离缓存与凭据。`)
+      return true
     },
 
     probeProfile: async (profileId) => {
@@ -5507,7 +5543,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           {
             pairingToken,
             deviceName,
-            platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
             ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
           },
           profile.hubId
@@ -5699,7 +5734,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                 username: input.username,
                 password: input.password,
                 deviceName: input.deviceName,
-                platform: getDesktopServerProfilesBridge() ? 'linux' : 'web',
                 ...(useCookieTrack ? { refreshTransport: 'cookie' as const } : {})
               },
               profile.hubId
@@ -5961,6 +5995,8 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       )
     },
 
+    callHub: (request) => runAuthed((auth) => request(auth)),
+
     refreshAuthDirectory: async (query) => {
       const profile = get().getActiveProfile()
       const session = get().getActiveSession()
@@ -6078,8 +6114,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         isOrdinaryWebBrowser() &&
         isSameOriginEndpoint(profile.endpointUrl)
 
-      let confirmed = true
-      try {
+      // Already confirmed when only deleting it here had failed: the Hub would not know this login now.
+      const ended = `${key}::${session.deviceId}`
+      let confirmed = loggedOutOnHub.has(ended)
+      // Ended by the Hub in the meantime: then the page is cleared already and keeps its own retry.
+      const clearedMeanwhile = () => Boolean(getDesktopServerProfilesBridge()) &&
+        !get().profiles.some((p) => p.id === profile.id && p.accounts.some((a) => a.accountId === accountId))
+      if (!confirmed) try {
         await runAuthed<unknown>((auth, _p, liveSession) => {
           if (isCookieTrack) {
             // RHEA-708 v2 §3.2 / NV-ISO-05: Cookie track ALWAYS uses POST /api/hub/v1/auth/logout
@@ -6094,15 +6135,27 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             ? logoutHubUser(auth)
             : revokeHubDevice(auth, session.deviceId)
         })
+        confirmed = true
+        loggedOutOnHub.add(ended)
       } catch {
-        confirmed = false
+        if (clearedMeanwhile()) return get().deleteEndedLogins(profile.id)
       }
+      // Nothing is cleared here before the login is gone, or there would be no way to try again.
+      // Once the Hub has ended this login, only this one is deleted, not one that replaced it since.
+      const kept = !confirmed
+        ? await clearDesktopSessionFromMain({ hubId, accountId })
+        : await deleteEndedLoginFromMain({ hubId, accountId, deviceId: session.deviceId }) ? undefined : ENDED_LOGIN_NOT_DELETED
+      if (kept) {
+        if (clearedMeanwhile()) return get().deleteEndedLogins(profile.id)
+        pushNotice('error', kept)
+        return false
+      }
+      loggedOutOnHub.delete(ended)
       clearPendingRefreshAttempt({ hubId, accountId })
       webAuth.notifyLogout({ hubId, accountId })
 
       teardownActiveWs(true)
       abortDesktopHubScope({ hubId, accountId })
-      clearDesktopSessionFromMain({ hubId, accountId })
       for (const ctrl of activeRunAbortControllers.values()) ctrl.abort()
       activeRunAbortControllers.clear()
       const debounceTimer = configSyncDebounceTimers.get(key)
@@ -6152,7 +6205,11 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         }
       })
       if (!confirmed) {
-        pushNotice('warning', '本机已退出，服务端未确认撤销。请联网后在设备管理中检查并撤销该会话。')
+        // Copies shared from this Mac stay visible until the Hub hears of the logout.
+        const copies = getBridge()?.manageSharing && profile.capabilities?.includes(MANAGE_CAPABILITY)
+          ? '如果开启过「在其他设备上查看」，服务器上的副本会在这台 Mac 重新联网后删除；一直不联网时，最长保留 30 天。'
+          : ''
+        pushNotice('warning', `本机已退出，服务端未确认撤销。请联网后在设备管理中检查并撤销该会话。${copies}`)
         return false
       }
       pushNotice('success', '已安全退出登录，当前短期令牌已撤销并断开实时 WS 连接。')
@@ -6445,7 +6502,6 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       webAuth.notifyRevoked({ hubId, accountId }, reason || 'revoked')
       const key = makeHubScopeKey(hubId, accountId)
       abortDesktopHubScope({ hubId, accountId })
-      clearDesktopSessionFromMain({ hubId, accountId })
       if (activeWsScope === key || get().getActiveScopeKey() === key) {
         teardownActiveWs(true)
       }
@@ -6472,12 +6528,15 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       clearHubBotAppearanceForScope(key)
       setPromptTemplatesHubAdapter(null)
       const isDisabledOrPending = reason === 'user_disabled' || reason === 'account_pending'
+      // On the desktop the main process holds the login. Until it has answered, `undeletedLogins`
+      // says so, and nothing here claims that it is deleted.
+      const inMain = Boolean(getDesktopServerProfilesBridge())
       const revokedLastError = isDisabledOrPending
-        ? `账号已停用或待激活（${reason}），本机凭据、聊天缓存与草稿已清退，请联系管理员。`
-        : `设备授权已被撤销（${reason}），本机凭据与敏感缓存已清退。`
+        ? `账号已停用或待激活（${reason}），${inMain ? '' : '本机凭据、'}聊天缓存与草稿已清退，请联系管理员。`
+        : `设备授权已被撤销（${reason}），${inMain ? '' : '本机凭据与'}敏感缓存已清退。`
       const revokedNotice = isDisabledOrPending
-        ? `账号已停用或待激活（${reason}）：实时流已断流，本地凭据、聊天缓存与草稿已安全清退，请联系管理员。`
-        : `设备授权已撤销（${reason}）：实时流已断流，本地令牌与敏感消息缓存已安全清退。`
+        ? `账号已停用或待激活（${reason}）：实时流已断流，${inMain ? '' : '本地凭据、'}聊天缓存与草稿已安全清退，请联系管理员。`
+        : `设备授权已撤销（${reason}）：实时流已断流，${inMain ? '' : '本地令牌与'}敏感消息缓存已安全清退。`
       updateAndPersist((st) => {
         const nextScoped = { ...st.scopedData }
         delete nextScoped[key]
@@ -6502,6 +6561,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                   ...p,
                   connectionState: 'revoked',
                   lastError: revokedLastError,
+                  ...(inMain ? {
+                    undeletedLogins: [
+                      ...(p.undeletedLogins ?? []),
+                      ...p.accounts.filter((a) => a.accountId === accountId &&
+                        !p.undeletedLogins?.some((l) => l.accountId === accountId && l.deviceId === a.deviceId)
+                      ).map(({ deviceId }) => ({ accountId, deviceId }))
+                    ]
+                  } : {}),
                   accounts: p.accounts.filter((a) => a.accountId !== accountId)
                 }
           ),
@@ -6513,6 +6580,34 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         }
       })
       pushNotice('warning', revokedNotice)
+      // The Hub has ended this login already, so the page is cleared without waiting for this.
+      for (const p of get().profiles) {
+        if (inMain && p.hubId === hubId) void get().deleteEndedLogins(p.id)
+      }
+    },
+
+    deleteEndedLogins: async (profileId) => {
+      const find = () => get().profiles.find((p) => p.id === profileId)
+      const hubId = find()?.hubId
+      let failed = false
+      for (const { accountId, deviceId } of hubId ? find()?.undeletedLogins ?? [] : []) {
+        // What this page shows does not decide: the main process compares with what is stored.
+        if (!(await deleteEndedLoginFromMain({ hubId: hubId!, accountId, deviceId }))) {
+          failed = true
+          continue
+        }
+        updateAndPersist((st) => ({
+          profiles: st.profiles.map((p) => {
+            if (p.hubId !== hubId) return p
+            const left = p.undeletedLogins?.filter((l) => l.accountId !== accountId || l.deviceId !== deviceId)
+            return { ...p, undeletedLogins: left?.length ? left : undefined }
+          })
+        }))
+      }
+      if (failed) {
+        pushNotice('error', '服务器上的登录已经结束，但这台电脑没能删除本机保存的登录信息。请检查磁盘空间后，在服务器设置里点“重试删除”。')
+      }
+      return !failed
     },
 
     hydrateDesktopVault: () => {
@@ -7475,6 +7570,7 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
           onEvent: (frame) => {
             applyLiveWsEvent(hubId, accountId, frame)
           },
+          onManageNotice: emitManageNotice,
           onRevoked: ({ reason }) => {
             get().handleSessionRevoked(hubId, accountId, reason)
           },

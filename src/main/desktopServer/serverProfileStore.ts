@@ -11,6 +11,7 @@ import {
 import {
   isValidDesktopHubId,
   normalizeCertFingerprintSha256,
+  SERVER_NOT_REMOVED,
   validateDesktopServerEndpoint,
   type DesktopSafeStorageHealthView,
   type DesktopServerActiveSelection,
@@ -110,6 +111,11 @@ export class DesktopServerProfileStore {
   private readonly ss: DesktopSafeStorageAdapter | null | undefined
   private readonly now: () => number
   private readonly withLock = createMutex()
+  /**
+   * Held while a login is saved, and by the caller for everything that belongs to deleting one.
+   * Taken before `withLock`; nothing may save a login while holding it.
+   */
+  readonly withLoginLock = createMutex()
 
   constructor(options: DesktopServerProfileStoreOptions) {
     this.userDataDir = options.userDataDir
@@ -389,9 +395,18 @@ export class DesktopServerProfileStore {
       const cleanId = hubId.trim()
       const disk = this.readDisk()
       const exists = disk.profiles.some((p) => p.hubId === cleanId)
-      if (!exists) {
-        return { ok: false, hubId: cleanId, purgedNamespaces: [] }
+
+      // The logins first: if that fails, the server is still listed and it can be tried again.
+      const credStore = this.readCredentialStore()
+      const purgedNamespaces: HubAccountNamespaceKey[] = []
+      for (const [key, entry] of Object.entries(credStore)) {
+        if (entry?.hubId === cleanId || key.startsWith(`${cleanId}::`)) {
+          delete credStore[key]
+          purgedNamespaces.push(key as HubAccountNamespaceKey)
+        }
       }
+      if (purgedNamespaces.length) await this.writeCredentialStore(credStore)
+      if (!exists) return { ok: false, hubId: cleanId, purgedNamespaces }
 
       const nextProfiles = disk.profiles.filter((p) => p.hubId !== cleanId)
       const clearActive = disk.activeHubId === cleanId
@@ -400,21 +415,9 @@ export class DesktopServerProfileStore {
         activeHubId: clearActive ? null : disk.activeHubId,
         activeAccountId: clearActive ? null : disk.activeAccountId,
         profiles: nextProfiles
+      }).catch((cause: unknown) => {
+        throw new Error(SERVER_NOT_REMOVED, { cause })
       })
-
-      const credStore = this.readCredentialStore()
-      const purgedNamespaces: HubAccountNamespaceKey[] = []
-      let mutatedCreds = false
-      for (const [key, entry] of Object.entries(credStore)) {
-        if (entry?.hubId === cleanId || key.startsWith(`${cleanId}::`)) {
-          delete credStore[key]
-          purgedNamespaces.push(key as HubAccountNamespaceKey)
-          mutatedCreds = true
-        }
-      }
-      if (mutatedCreds) {
-        await this.writeCredentialStore(credStore)
-      }
 
       return { ok: true, hubId: cleanId, purgedNamespaces }
     })
@@ -479,7 +482,7 @@ export class DesktopServerProfileStore {
   async saveSessionCredential(
     input: DesktopServerSessionCredentialInput
   ): Promise<DesktopServerSessionStatusView> {
-    return this.withLock(async () => {
+    return this.withLoginLock(() => this.withLock(async () => {
       const namespaceKey = makeHubAccountNamespace(input.hubId, input.accountId)
       const hubId = input.hubId.trim()
       const accountId = input.accountId.trim()
@@ -565,7 +568,7 @@ export class DesktopServerProfileStore {
         encryptedAtRest: true,
         updatedAtMs
       }
-    })
+    }))
   }
 
   /**
@@ -638,6 +641,16 @@ export class DesktopServerProfileStore {
       encryptedAtRest: true,
       updatedAtMs: secret.updatedAtMs
     }
+  }
+
+  /** Which login is stored, also when the keychain cannot open it. Undefined if there is none. */
+  storedDeviceId(ref: DesktopServerNamespaceRef): string | undefined {
+    const namespaceKey = makeHubAccountNamespace(ref.hubId, ref.accountId)
+    const store = this.readCredentialStore()
+    if (!Object.hasOwn(store, namespaceKey)) return undefined
+    const deviceId: unknown = store[namespaceKey]?.deviceId
+    if (typeof deviceId !== 'string' || !deviceId) throw new Error('The stored login does not say which one it is.')
+    return deviceId
   }
 
   async clearSession(

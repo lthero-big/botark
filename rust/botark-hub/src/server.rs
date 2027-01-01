@@ -4364,6 +4364,11 @@ async fn handle_workspace_contacts(
     Ok(json_ok(StatusCode::OK, json!({ "ok": true, "grants": grants })))
 }
 
+fn knows_manage(headers: &HeaderMap) -> bool {
+    let capable = crate::hub_state::manage::MANAGE_CAPABILITY;
+    client_capabilities(headers).iter().any(|c| c == capable)
+}
+
 fn client_capabilities(headers: &HeaderMap) -> Vec<String> {
     parse_client_capabilities_header(header_str(headers, "x-hub-capabilities"))
 }
@@ -4921,9 +4926,25 @@ async fn handle_relay(
         state.hub.relay_claim_step(&state.delegation, ctx, node, &body, ticket, woken)
     };
     let (mut leases, _) = claim(&ctx, false)?;
-    let mut waiting = leases.is_empty() && wait > 0;
+    let manages = knows_manage(&headers);
+    let mut manage_changed = Box::pin(state.hub.manage_signal.notified());
+    let mut manage_pending = state.hub.manage_pending(&ctx, node, manages, true);
+    let mut waiting = leases.is_empty() && wait > 0 && manage_pending != Some(true);
     while waiting {
-        let expired = tokio::time::timeout_at(deadline, &mut changed).await.is_err();
+        // A page asking for newer content ends the wait, but only for a Mac that can act on it.
+        let expired = loop {
+            tokio::select! {
+                biased;
+                r = tokio::time::timeout_at(deadline, &mut changed) => break r.is_err(),
+                _ = &mut manage_changed, if manage_pending.is_some() => {
+                    manage_changed = Box::pin(state.hub.manage_signal.notified());
+                    manage_pending = state.hub.manage_pending(&ctx, node, manages, true);
+                    if manage_pending == Some(true) {
+                        break true;
+                    }
+                }
+            }
+        };
         changed = Box::pin(signal.notified());
         // Recheck expiry, token rotation, scope and device binding before issuing a lease.
         let (_, current) = auth_device(&state.hub, &headers, "sync:write")?;
@@ -4933,10 +4954,11 @@ async fn handle_relay(
         (leases, keep_waiting) = claim(&current, true)?;
         waiting = keep_waiting && !expired;
     }
-    Ok(json_ok(
-        StatusCode::OK,
-        json!({"ok":true,"serverTimeMs":now_ms(),"leases":leases}),
-    ))
+    let mut answer = json!({"ok":true,"serverTimeMs":now_ms(),"leases":leases});
+    if let Some(pending) = manage_pending {
+        answer["manageOpsPending"] = json!(pending);
+    }
+    Ok(json_ok(StatusCode::OK, answer))
 }
 
 async fn handle_relay_fetch_attachment(
@@ -5073,7 +5095,14 @@ async fn handle_report_node(
         authorized_workspaces,
         relay_media_capabilities,
     )?;
-    Ok(json_ok(StatusCode::OK, json!({ "ok": true, "node": node })))
+    let pending = state
+        .hub
+        .manage_pending(&ctx, &node.node_id, knows_manage(&headers), false);
+    let mut answer = json!({ "ok": true, "node": node });
+    if let Some(pending) = pending {
+        answer["manageOpsPending"] = json!(pending);
+    }
+    Ok(json_ok(StatusCode::OK, answer))
 }
 
 async fn handle_check_execution_node(

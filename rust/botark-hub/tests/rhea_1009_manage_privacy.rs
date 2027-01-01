@@ -153,6 +153,10 @@ async fn content_stays_in_the_copies() {
         (&lab.web, "/manage/copies/read"),
         (&lab.web, "/manage/ops"),
         (&lab.mac, "/manage/ops/claim"),
+        (&lab.web, "/manage/refresh"),
+        (&lab.mac, "/manage/refresh/claim"),
+        (&lab.mac, "/manage/refresh/failed"),
+        (&lab.web, "/manage/withdraw"),
         (&lab.mac, "/manage/ops/op-unknown-00000001/permit"),
         (&lab.mac, "/manage/ops/op-unknown-00000001/complete"),
         (&lab.mac, "/manage/ops/op-unknown-00000001/reconcile"),
@@ -189,8 +193,27 @@ async fn content_stays_in_the_copies() {
     replies.push(lab.get(&lab.web, "/manage/copies").await.1);
     replies.push(lab.get(&lab.mac, "/manage/grants").await.1);
     replies.push(lab.status(&lab.web).await);
-    let body = json!({ "kind": "scope", "scope": scope_of(&bot, "memories") });
-    assert_eq!(lab.post(&lab.web, "/manage/disable", body).await.0, 200);
+    // A failed read, a withdrawal, and what readers and a late upload are told afterwards.
+    let tasks = scope_of(&bot, "tasks");
+    let epoch = lab.allow(&tasks).await;
+    let content = json!({ "text": MARKS[0] }).to_string().into_bytes();
+    let late = lab.stage(&tasks, &epoch, 3, &content).await;
+    let failed = json!({ "scope": tasks, "epoch": epoch, "failure": "read_failed" });
+    assert_eq!(
+        lab.post(&lab.mac, "/manage/refresh/failed", failed).await.0,
+        200
+    );
+    replies.push(lab.get(&lab.web, "/manage/copies").await.1);
+    for data_type in ["memories", "tasks"] {
+        let body = json!({ "kind": "scope", "scope": scope_of(&bot, data_type) });
+        assert_eq!(lab.post(&lab.web, "/manage/disable", body).await.0, 200);
+    }
+    let (st, v) = lab.commit(&late).await;
+    assert!(st >= 400, "{v}");
+    replies.push(v);
+    let (st, v) = lab.read(&lab.web, &tasks).await;
+    assert!(st >= 400, "{v}");
+    replies.push(v);
     lab.chat_works(&lab.web).await;
     let export = lab
         .text(&lab.web, &format!("{chat}/export?format=md"))

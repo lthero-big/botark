@@ -106,3 +106,11 @@ it('builds only the three fixed calls', () => {
   })
   expect(parseGrokManageRequest({ op: 'grok.automation.set_enabled', ...base, category: 'task', enabled: true, seenEnabled: false })).toBeNull()
 })
+
+it('reads times and subtasks, and leaves out what is not plausible', () => {
+  const row = { task_id: 'a', title: 'A', updated_at: '2026-12-31T06:20:00Z', subtasks: [{ title: 'B', completed: true }, { note: 1 }] }
+  const parsed = parseGrokList('tasks', { tasks: [row, { task_id: 'c', title: 'C', updated_at: 'soon' }] })
+  if (parsed.state !== 'ok') throw new Error(parsed.state)
+  expect(parsed.items[0]).toMatchObject({ updatedAtMs: Date.parse(row.updated_at), subtasks: [{ title: 'B' }] })
+  expect(parsed.items[1]?.updatedAtMs).toBeUndefined()
+})

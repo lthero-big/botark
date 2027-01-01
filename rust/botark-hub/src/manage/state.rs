@@ -8,6 +8,7 @@ use super::audit::AuditLog;
 use super::copies::{Copies, CopyIndex};
 use super::io::{self, sys, Io};
 use super::ops::{OpRecord, OpState, Target};
+use super::refresh::Refreshes;
 use super::types::*;
 use super::ManageConfig;
 use crate::crypto::{
@@ -368,6 +369,7 @@ pub struct ManageCore {
     pub(super) ops_since: HashMap<String, i64>,
     pub(super) op_limiter: crate::security::RateLimiter,
     pub(super) copies: Copies,
+    pub(super) refreshes: Refreshes,
     pub(super) audit: AuditLog,
 }
 
@@ -465,6 +467,7 @@ impl ManageCore {
             ops_since: HashMap::new(),
             op_limiter: crate::security::RateLimiter::new(10, 60_000),
             copies,
+            refreshes: Refreshes::new(),
             paths,
             cfg,
         })
@@ -472,6 +475,13 @@ impl ManageCore {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    pub fn may_offer(&self, action: Action) -> ManageResult<()> {
+        if action == Action::Read || self.cfg.test.allow_changes {
+            return Ok(());
+        }
+        Err(ManageCode::ActionUnavailable.into())
     }
 
     pub fn start_generation(&self) -> &str {
@@ -948,55 +958,78 @@ impl ManageCore {
     /// Mac behind the scope. Removing something goes through `revoke` first; this only adds.
     pub fn allow(
         &mut self,
-        key: &ScopeKey,
+        keys: &[ScopeKey],
         source_device: &str,
         user_token_version: u64,
         grantees: &[GranteeSpec],
-    ) -> ManageResult<String> {
+    ) -> ManageResult<Vec<String>> {
         let now = self.clock.wall();
         let mut next = self.table.clone().ok_or(ManageCode::NotInitialized)?;
         let generation = next.recovery_generation.clone();
-        let epoch = match next.scopes.iter().find(|s| s.key == *key) {
-            Some(scope) => scope.epoch.clone(),
-            None => {
-                let epoch = random_hex(16);
-                next.scopes.push(ScopeRow {
-                    key: key.clone(),
-                    source_device: source_device.to_string(),
-                    epoch: epoch.clone(),
-                    user_token_version,
-                    recovery_generation: generation.clone(),
-                    enabled_at_ms: now,
-                });
-                epoch
-            }
-        };
-        for grantee in grantees {
-            if next.tombstones.contains(&grantee.device_id) {
-                return Err(ManageCode::InvalidRequest.into());
-            }
-            for action in &grantee.actions {
-                let known = next.grants.iter().any(|g| {
-                    g.key == *key && g.grantee_device == grantee.device_id && g.action == *action
-                });
-                if !known {
-                    next.grants.push(GrantRow {
+        if grantees
+            .iter()
+            .any(|g| next.tombstones.contains(&g.device_id))
+        {
+            return Err(ManageCode::InvalidRequest.into());
+        }
+        let mut epochs = Vec::with_capacity(keys.len());
+        for key in keys {
+            let epoch = match next.scopes.iter().find(|s| s.key == *key) {
+                Some(scope) => scope.epoch.clone(),
+                None => {
+                    let epoch = random_hex(16);
+                    next.scopes.push(ScopeRow {
                         key: key.clone(),
-                        action: *action,
-                        grantee_device: grantee.device_id.clone(),
+                        source_device: source_device.to_string(),
                         epoch: epoch.clone(),
                         user_token_version,
                         recovery_generation: generation.clone(),
-                        granted_at_ms: now,
+                        enabled_at_ms: now,
                     });
+                    epoch
+                }
+            };
+            for grantee in grantees {
+                for action in &grantee.actions {
+                    let known = next.grants.iter().any(|g| {
+                        g.key == *key
+                            && g.grantee_device == grantee.device_id
+                            && g.action == *action
+                    });
+                    if !known {
+                        next.grants.push(GrantRow {
+                            key: key.clone(),
+                            action: *action,
+                            grantee_device: grantee.device_id.clone(),
+                            epoch: epoch.clone(),
+                            user_token_version,
+                            recovery_generation: generation.clone(),
+                            granted_at_ms: now,
+                        });
+                    }
                 }
             }
+            epochs.push(epoch);
         }
         let current = self.table.as_ref().ok_or(ManageCode::NotInitialized)?;
         if next.scopes.len() != current.scopes.len() || next.grants.len() != current.grants.len() {
             self.commit_table(next)?;
         }
-        Ok(epoch)
+        Ok(epochs)
+    }
+
+    /// Names one login. Whoever holds it can end that login and do nothing else, so a Mac may keep
+    /// it for a logout the Hub has not heard of. Nothing is stored here.
+    pub fn withdraw_ticket(&self, tenant: &str, device: &str) -> ManageResult<String> {
+        let who = serde_json::to_vec(&(tenant, device)).map_err(|_| ManageCode::InvalidRequest)?;
+        self.vault.seal(&["withdraw"], &who)
+    }
+
+    pub fn open_withdraw_ticket(&self, ticket: &str) -> ManageResult<(String, String)> {
+        self.vault
+            .open(&["withdraw"], ticket.as_bytes())
+            .and_then(|who| serde_json::from_slice(&who).ok())
+            .ok_or(ManageCode::WithdrawInvalid.into())
     }
 
     /// The table and anchor on disk still are the ones in memory.
@@ -1018,6 +1051,7 @@ impl ManageCore {
         if self.ensure_open(fence).is_err() {
             return;
         }
+        self.clean_refreshes();
         let results = [
             self.cancel_orphaned_ops(),
             self.expire_ops(),

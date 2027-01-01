@@ -32,6 +32,22 @@ interface CachedClockOffset {
   readonly updatedAtMs: number
 }
 
+/** The window may look, ask for a refresh and switch off. Allowing and uploading stay in the main process. */
+const WINDOW_MANAGE_ROUTES = new Set([
+  'GET /api/hub/v1/manage/status',
+  'GET /api/hub/v1/manage/copies',
+  'POST /api/hub/v1/manage/copies/read',
+  'POST /api/hub/v1/manage/refresh',
+  'POST /api/hub/v1/manage/disable'
+])
+
+export type DesktopLoginPlatform = 'mac' | 'windows' | 'linux'
+
+/** The platform a login record gets. The Hub only lets Mac logins be the source of management data. */
+export function desktopLoginPlatform(platform: NodeJS.Platform = process.platform): DesktopLoginPlatform {
+  return platform === 'darwin' ? 'mac' : platform === 'win32' ? 'windows' : 'linux'
+}
+
 const MAX_CLOCK_OFFSET_MS = 5 * 60_000
 const CLOCK_OFFSET_TTL_MS = 5 * 60_000
 
@@ -99,15 +115,18 @@ function extractErrorEnvelope(
 export class DesktopHubProxyService {
   private readonly store: DesktopServerProfileStore
   private readonly now: () => number
+  private readonly platform: DesktopLoginPlatform
   private readonly inFlight = new Set<TrackedInFlightRequest>()
   private readonly clockOffsets = new Map<string, CachedClockOffset>()
 
   constructor(options: {
     readonly store: DesktopServerProfileStore
     readonly now?: () => number
+    readonly platform?: NodeJS.Platform
   }) {
     this.store = options.store
     this.now = options.now ?? Date.now
+    this.platform = desktopLoginPlatform(options.platform)
   }
 
   getClockOffsetMs(hubId: string): number {
@@ -257,9 +276,7 @@ export class DesktopHubProxyService {
           'x-hub-timestamp': String(this.replayTimestampMs(hubId)),
           'x-hub-nonce': 'hubn_' + randomBytes(16).toString('hex')
         },
-        body: kind === 'logout' ? {} : kind === 'oauth/exchange' ? {
-          ...fields, platform: process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'windows' : 'linux'
-        } : fields
+        body: kind === 'logout' ? {} : fields
       }, true, expectedEndpoint, signal)
 
     let response = await sendAttempt()
@@ -276,7 +293,7 @@ export class DesktopHubProxyService {
         response = await sendAttempt()
       }
     }
-    if (!response.ok) return authFailure(response.errorCode)
+    if (!response.ok || response.localErrorCode) return authFailure(response.errorCode)
     if (kind === 'oauth/exchange') {
       const device = response.data?.device as Record<string, unknown>
       if (!response.sessionUpdated || !device) return authFailure()
@@ -297,6 +314,20 @@ export class DesktopHubProxyService {
   async handleDesktopRevocation(ref: DesktopServerNamespaceRef, sessionId: string, reason: number | string): Promise<void> {
     if (sessionId && (reason === 4401 || reason === 'USER_DISABLED' || reason === 'DEVICE_REVOKED')) {
       await this.store.clearSession(ref, sessionId)
+    }
+  }
+
+  /**
+   * After the Hub has said that a login is over. Its answer stands even if the login cannot be
+   * deleted here, so that is returned instead of thrown.
+   */
+  private async deletedLocally(work: Promise<unknown>): Promise<boolean> {
+    try {
+      await work
+      return true
+    } catch {
+      console.warn('[desktop-hub] the Hub ended a login that could not be deleted here')
+      return false
     }
   }
 
@@ -362,6 +393,9 @@ export class DesktopHubProxyService {
     }
 
     const { pathname, normalizedPathWithQuery } = pathCheck.value
+    if (pathname.startsWith('/api/hub/v1/manage/') && !WINDOW_MANAGE_ROUTES.has(`${methodCheck.value} ${pathname}`)) {
+      return { ok: false, statusCode: 403, errorCode: 'main_only' }
+    }
     const exchange = pathname === '/api/hub/v1/auth/oauth/exchange'
     const activation = /^\/api\/hub\/v1\/auth\/invites\/hubinv_[A-Za-z0-9_-]{43}\/activate$/.test(pathname)
     const preview = /^\/api\/hub\/v1\/auth\/invites\/hubinv_[A-Za-z0-9_-]{43}$/.test(pathname)
@@ -423,7 +457,8 @@ export class DesktopHubProxyService {
         path: pathCheck.value.normalizedPathWithQuery,
         method: methodCheck.value,
         headers: outboundHeaders,
-        jsonBody: input.body,
+        // Whatever the renderer says, a login from here is a login from this machine.
+        jsonBody: issuesSession ? { ...input.body, platform: this.platform } : input.body,
         responseType: input.responseType,
         signal: tracked.controller.signal,
         timeoutMs: input.timeoutMs
@@ -432,7 +467,7 @@ export class DesktopHubProxyService {
       if (response.statusCode < 200 || response.statusCode >= 300 || response.body['ok'] === false) {
         const err = extractErrorEnvelope(response.statusCode, response.body)
         if (accountId && activeSessionId) {
-          await this.handleDesktopRevocation({ hubId, accountId }, activeSessionId, err.code)
+          await this.deletedLocally(this.handleDesktopRevocation({ hubId, accountId }, activeSessionId, err.code))
         }
         return {
           ok: false,
@@ -444,9 +479,10 @@ export class DesktopHubProxyService {
         }
       }
 
-      if (methodCheck.value === 'POST' && accountId && activeSessionId && pathCheck.value.pathname === '/api/hub/v1/auth/logout') {
-        await this.store.clearSession({ hubId, accountId }, activeSessionId)
-      }
+      const loggedOut = methodCheck.value === 'POST' && accountId && activeSessionId &&
+        pathCheck.value.pathname === '/api/hub/v1/auth/logout'
+      const loginLeft = loggedOut &&
+        !(await this.deletedLocally(this.store.clearSession({ hubId, accountId }, activeSessionId)))
       if (input.responseType === 'binary' && response.rawBuffer) {
         return {
           ok: true,
@@ -578,7 +614,8 @@ export class DesktopHubProxyService {
         statusCode: response.statusCode,
         contentType: response.contentType,
         data: sanitized,
-        ...(sessionUpdated ? { sessionUpdated } : {})
+        ...(sessionUpdated ? { sessionUpdated } : {}),
+        ...(loginLeft ? { localErrorCode: 'login_not_deleted' as const } : {})
       }
     } catch (error) {
       if (error instanceof DesktopHubTransportError) {
@@ -682,7 +719,7 @@ export class DesktopHubProxyService {
           err.code === 'DEVICE_REVOKED' ||
           err.code === 'USER_DISABLED'
         ) {
-          await this.store.clearSession({ hubId, accountId }, secret.sessionId)
+          await this.deletedLocally(this.store.clearSession({ hubId, accountId }, secret.sessionId))
         }
         return {
           ok: false,

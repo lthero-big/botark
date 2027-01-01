@@ -40,7 +40,11 @@ pub enum DisableRequest {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetGrants {
-    pub scope: ScopeRef,
+    /// Either one scope, or several of one bot that change together or not at all.
+    #[serde(default)]
+    pub scope: Option<ScopeRef>,
+    #[serde(default)]
+    pub scopes: Vec<ScopeRef>,
     /// The complete list. Whatever is missing is taken away.
     pub grantees: Vec<GranteeSpec>,
 }
@@ -486,13 +490,44 @@ impl HubEngine {
             "ok": true,
             "open": open.is_ok(),
             "code": open.err().map(|e| e.code.as_str()),
+            // A Mac shares only with a Hub it can still withdraw from after a logout.
+            "withdrawTicket": true,
         });
+        // Tells a Mac that logged in before the platform was reported correctly from any other.
+        out["macLogin"] = json!(is_mac(
+            &inner,
+            &ctx.tenant_id,
+            &ctx.actor_id,
+            &ctx.device_id
+        ));
+        out["nodes"] = json!(Self::manage_nodes(&inner, &core, ctx));
         if open.is_ok() {
             out["startGeneration"] = json!(core.start_generation());
             out["recoveryGeneration"] = json!(core.recovery_generation());
             out["reloginRequired"] = json!(!Self::manage_fresh_login(&inner, &core, ctx));
         }
         Ok(out)
+    }
+
+    fn manage_node_online(node: &HubExecutionNodeStatus) -> bool {
+        node.status == "online" && now_ms() - node.heartbeat_ms() <= DEFAULT_DESKTOP_NODE_TTL_MS
+    }
+
+    /// The owner's computers and what each lacks to share anything.
+    fn manage_nodes(inner: &HubInner, core: &ManageCore, ctx: &RequestContext) -> Vec<Value> {
+        let nodes = inner.event_log.execution_nodes.iter();
+        nodes
+            .filter(|n| n.tenant_id == ctx.tenant_id && n.owner_id == ctx.actor_id)
+            .map(|n| {
+                json!({
+                    "nodeId": n.node_id,
+                    "platform": n.platform,
+                    "online": Self::manage_node_online(n),
+                    "macLogin": is_mac(inner, &n.tenant_id, &n.owner_id, &n.device_id),
+                    "supported": core.node_capable(&n.tenant_id, &n.node_id, &n.device_id),
+                })
+            })
+            .collect()
     }
 
     /// Logged in with a password or a provider after the last reset. Refreshing does not count, so
@@ -537,7 +572,25 @@ impl HubEngine {
 
     /// Only the Mac behind the bot can give access, and only to devices of the same owner.
     pub fn manage_set_grants(&self, ctx: &RequestContext, request: &SetGrants) -> HubResult<Value> {
-        let key = key_of(ctx, &request.scope);
+        let scopes = request.scope.iter().chain(&request.scopes);
+        let keys: Vec<ScopeKey> = scopes.map(|scope| key_of(ctx, scope)).collect();
+        let mut types = HashSet::new();
+        let fits = |k: &ScopeKey| {
+            types.insert(k.data_type)
+                && (&k.source_node, &k.platform_account, &k.bot)
+                    == (
+                        &keys[0].source_node,
+                        &keys[0].platform_account,
+                        &keys[0].bot,
+                    )
+        };
+        if keys.is_empty()
+            || request.scope.is_some() != request.scopes.is_empty()
+            || !keys.iter().all(fits)
+        {
+            return Err(ManageCode::InvalidRequest.into());
+        }
+        let bot = Some(keys[0].bot.as_str());
         let mut inner = self.inner.write().unwrap();
         self.manage_end(&mut inner)?;
         Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
@@ -545,23 +598,84 @@ impl HubEngine {
             let mut core = self.manage_core().ok_or(ManageCode::Unsupported)?;
             let checked = core
                 .ensure_open(inner.security_state.manage_fence)
-                .and_then(|_| Self::manage_check_grants(&inner, &core, ctx, &key, request));
-            let bot = Some(key.bot.as_str());
+                .and_then(|_| {
+                    let mut all = (0, Vec::new());
+                    for key in &keys {
+                        let (version, outdated) =
+                            Self::manage_check_grants(&inner, &core, ctx, key, request)?;
+                        all.0 = version;
+                        all.1.extend(outdated);
+                    }
+                    Ok(all)
+                });
             Self::manage_note(&inner, &mut core, ctx, "grants.set", bot, false, &checked);
             checked
         };
         let (version, outdated) = checked?;
+        // Taking away comes first, for all scopes at once; then one write adds the rest. So this
+        // is not all or nothing: stopping in between leaves every scope with the same list, which
+        // holds only the devices that were allowed before and still are to be. The Mac compares it
+        // with what it asked for and tells the user to repeat the change.
         if !outdated.is_empty() {
             self.manage_begin(&mut inner, outdated)?;
             self.manage_end(&mut inner)?;
         }
         let mut core = self.manage_core().ok_or(ManageCode::Unsupported)?;
-        let epoch = core
+        let epochs = core
             .ensure_open(inner.security_state.manage_fence)
-            .and_then(|_| core.allow(&key, &ctx.device_id, version, &request.grantees));
-        let bot = Some(key.bot.as_str());
-        Self::manage_note(&inner, &mut core, ctx, "grants.set", bot, true, &epoch);
-        Ok(json!({ "ok": true, "epoch": epoch? }))
+            .and_then(|_| core.allow(&keys, &ctx.device_id, version, &request.grantees));
+        Self::manage_note(&inner, &mut core, ctx, "grants.set", bot, true, &epochs);
+        let epochs = epochs?;
+        Ok(json!({ "ok": true, "epoch": epochs[0], "epochs": epochs }))
+    }
+
+    /// For the calling Mac only. See `ManageCore::withdraw_ticket`.
+    pub fn manage_withdraw_ticket(&self, ctx: &RequestContext) -> HubResult<String> {
+        let inner = self.inner.read().unwrap();
+        Self::ensure_device_active_locked(&inner, &ctx.tenant_id, &ctx.device_id, true)?;
+        if !is_mac(&inner, &ctx.tenant_id, &ctx.actor_id, &ctx.device_id) {
+            return Err(ManageCode::SourceOnly.into());
+        }
+        let core = self.manage_core().ok_or(ManageCode::Unsupported)?;
+        Ok(core.withdraw_ticket(&ctx.tenant_id, &ctx.device_id)?)
+    }
+
+    /// Ends the login the ticket names, as its own logout would. Can be repeated. `Ok` means that
+    /// nothing this login shared is left; `WithdrawInvalid` that the ticket names no login and
+    /// nothing was withdrawn. Anything else says neither.
+    pub fn manage_withdraw(&self, hub_id: &str, ticket: &str) -> HubResult<()> {
+        if hub_id != self.config.hub_id {
+            return Err(ManageCode::InvalidRequest.into());
+        }
+        let (tenant, device) = self
+            .manage_core()
+            .ok_or(ManageCode::Unsupported)?
+            .open_withdraw_ticket(ticket)?;
+        let owner = {
+            let inner = self.inner.read().unwrap();
+            let mut devices = inner.security_state.devices.iter();
+            devices
+                .find(|d| d.tenant_id == tenant && d.device_id == device)
+                .map(|d| d.owner_id.clone())
+        };
+        // A login that is not even listed any more has ended as well.
+        if let Some(owner) = owner {
+            self.revoke_device(&owner, &device, &device, &tenant, false)?;
+        }
+        let mut inner = self.inner.write().unwrap();
+        self.manage_end(&mut inner)?;
+        let left = {
+            let mut core = self.manage_core().ok_or(ManageCode::Unsupported)?;
+            // While closed nobody can tell what is still shared.
+            core.ensure_open(inner.security_state.manage_fence)?;
+            let mut scopes = core.scopes().iter();
+            scopes.any(|s| s.key.tenant == tenant && s.source_device == device)
+        };
+        if left {
+            self.manage_begin_device(&mut inner, &tenant, &device)?;
+            self.manage_end(&mut inner)?;
+        }
+        Ok(())
     }
 
     /// The user's token version and what has to be withdrawn before anything is added.
@@ -576,6 +690,8 @@ impl HubEngine {
         if !Self::manage_fresh_login(inner, core, ctx) {
             return Err(ManageCode::ReloginRequired.into());
         }
+        let mut wanted = request.grantees.iter().flat_map(|g| &g.actions);
+        wanted.try_for_each(|a| core.may_offer(*a))?;
         let bot = live_bot(inner, key).filter(|b| b.route.account_id == ctx.account_id);
         let mut users = inner.users_state.users.iter();
         let version = users
@@ -708,7 +824,7 @@ impl HubEngine {
         })
     }
 
-    pub fn manage_commit_upload(&self, ctx: &RequestContext, upload: &str) -> HubResult<CopyInfo> {
+    pub fn manage_commit_upload(&self, ctx: &RequestContext, upload: &str) -> HubResult<Committed> {
         let mut notices = Vec::new();
         let info = self.with_manage(ctx, "upload.publish", None, true, |inner, core| {
             let (key, requested_by) = core
@@ -721,10 +837,17 @@ impl HubEngine {
                     return Err(e);
                 }
             }
-            let info = core.commit_upload(upload, &ctx.device_id)?;
-            notices = Self::manage_notices(core, &key, &info);
-            Ok(info)
+            let done = core.commit_upload(upload, &ctx.device_id)?;
+            if let Committed::Published(info) = &done {
+                notices = Self::manage_notices(core, &key, info.snapshot_seq, info.published_at_ms);
+            }
+            Ok(done)
         })?;
+        self.manage_send(notices);
+        Ok(info)
+    }
+
+    fn manage_send(&self, notices: Vec<ManageNotice>) {
         let inner = self.inner.read().unwrap();
         for notice in notices {
             for s in inner.ws_sessions.values() {
@@ -736,17 +859,16 @@ impl HubEngine {
                 }
             }
         }
-        Ok(info)
     }
 
-    fn manage_notices(core: &ManageCore, key: &ScopeKey, info: &CopyInfo) -> Vec<ManageNotice> {
+    fn manage_notices(core: &ManageCore, key: &ScopeKey, seq: u64, at: i64) -> Vec<ManageNotice> {
         let Some(scope) = core.scope(key) else {
             return Vec::new();
         };
         let frame = json!({
             "type": "manage.changed",
-            "snapshotSeq": info.snapshot_seq,
-            "atMs": info.published_at_ms,
+            "snapshotSeq": seq,
+            "atMs": at,
         })
         .to_string();
         core.grants()
@@ -802,7 +924,13 @@ impl HubEngine {
                 .iter()
                 .filter(|s| s.key.tenant == ctx.tenant_id && s.key.owner == ctx.actor_id)
                 .filter(|s| may(inner, core, &s.key, Action::Read, &ctx.device_id).is_ok())
-                .map(|s| json!({ "scope": s.key.reference(), "copy": core.copy_info(&s.key).ok() }))
+                .map(|s| {
+                    json!({
+                        "scope": s.key.reference(),
+                        "copy": core.copy_info(&s.key).ok(),
+                        "refresh": core.refresh_view(&s.key),
+                    })
+                })
                 .collect();
             Ok(json!({
                 "ok": true,
@@ -843,12 +971,104 @@ impl HubEngine {
         Ok((info, content))
     }
 
+    // --- refresh ---------------------------------------------------------
+
+    /// A page wants newer content. Several pages asking at once are one request.
+    pub fn manage_ask_refresh(
+        &self,
+        ctx: &RequestContext,
+        scope: &ScopeRef,
+    ) -> HubResult<RefreshState> {
+        let key = key_of(ctx, scope);
+        let bot = Some(scope.bot.as_str());
+        let state = self.with_manage(ctx, "refresh.ask", bot, false, |inner, core| {
+            may(inner, core, &key, Action::Read, &ctx.device_id)?;
+            let mut nodes = inner.event_log.execution_nodes.iter();
+            let online = nodes.any(|n| {
+                n.tenant_id == key.tenant
+                    && n.node_id == key.source_node
+                    && Self::manage_node_online(n)
+                    && core.node_capable(&n.tenant_id, &n.node_id, &n.device_id) == Some(true)
+            });
+            if !online {
+                return Ok(RefreshState::Offline);
+            }
+            core.ask_refresh(&key, &ctx.device_id)
+        })?;
+        if state == RefreshState::Requested {
+            self.manage_signal.notify_waiters();
+        }
+        Ok(state)
+    }
+
+    pub fn manage_take_refreshes(
+        &self,
+        ctx: &RequestContext,
+        node: &str,
+    ) -> HubResult<Vec<RefreshJob>> {
+        self.with_manage(ctx, "refresh.claim", None, false, |inner, core| {
+            own_node(inner, ctx, node)?;
+            Ok(
+                core.take_refreshes(&ctx.tenant_id, node, &ctx.device_id, |core, key, by| {
+                    may(inner, core, key, Action::Read, by).is_ok()
+                }),
+            )
+        })
+    }
+
+    pub fn manage_refresh_failed(
+        &self,
+        ctx: &RequestContext,
+        scope: &ScopeRef,
+        epoch: &str,
+        failure: ReadFailure,
+    ) -> HubResult<()> {
+        let key = key_of(ctx, scope);
+        let bot = Some(scope.bot.as_str());
+        let mut notices = Vec::new();
+        self.with_manage(ctx, "refresh.failed", bot, false, |inner, core| {
+            source(inner, core, &key, ctx)?;
+            core.refresh_failed(&key, epoch, &ctx.device_id, failure)?;
+            let seq = core.copy_info(&key).map_or(0, |c| c.snapshot_seq);
+            notices = Self::manage_notices(core, &key, seq, now_ms());
+            Ok(())
+        })?;
+        self.manage_send(notices);
+        Ok(())
+    }
+
+    /// For the calls every node makes anyway. `capable` is what this one declares. The answer goes
+    /// into the response only for a Mac that declares support; every other node sees no difference.
+    /// What counts here is the system the node reports: a Mac whose login was recorded as Linux
+    /// must learn that it has to log in again. It gets nothing from this, `own_node` decides.
+    pub fn manage_pending(
+        &self,
+        ctx: &RequestContext,
+        node: &str,
+        capable: bool,
+        once: bool,
+    ) -> Option<bool> {
+        let inner = self.inner.read().unwrap();
+        let mut core = self.manage_core()?;
+        let mut nodes = inner.event_log.execution_nodes.iter();
+        let own = nodes.find(|n| {
+            n.tenant_id == ctx.tenant_id && n.node_id == node && n.device_id == ctx.device_id
+        })?;
+        core.node_seen(&ctx.tenant_id, node, &ctx.device_id, capable);
+        (capable && own.platform == "mac").then(|| {
+            core.ensure_open(inner.security_state.manage_fence).is_ok()
+                && own_node(&inner, ctx, node).is_ok()
+                && core.refresh_waiting(&ctx.tenant_id, node, &ctx.device_id, once)
+        })
+    }
+
     // --- operations ------------------------------------------------------
 
     pub fn manage_submit_op(&self, ctx: &RequestContext, request: &SubmitOp) -> HubResult<OpView> {
         let key = key_of(ctx, &request.scope);
         let bot = Some(request.scope.bot.as_str());
         let view = self.with_manage(ctx, "op.submit", bot, true, |inner, core| {
+            core.may_offer(request.action.action())?;
             may(inner, core, &key, request.action.action(), &ctx.device_id)?;
             if live_bot(inner, &key).is_none_or(|b| b.provider_id != "grok") {
                 return Err(ManageCode::InvalidRequest.into());
