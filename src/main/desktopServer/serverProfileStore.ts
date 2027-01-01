@@ -111,6 +111,11 @@ export class DesktopServerProfileStore {
   private readonly ss: DesktopSafeStorageAdapter | null | undefined
   private readonly now: () => number
   private readonly withLock = createMutex()
+  /**
+   * Held while a login is saved, and by the caller for everything that belongs to deleting one.
+   * Taken before `withLock`; nothing may save a login while holding it.
+   */
+  readonly withLoginLock = createMutex()
 
   constructor(options: DesktopServerProfileStoreOptions) {
     this.userDataDir = options.userDataDir
@@ -477,7 +482,7 @@ export class DesktopServerProfileStore {
   async saveSessionCredential(
     input: DesktopServerSessionCredentialInput
   ): Promise<DesktopServerSessionStatusView> {
-    return this.withLock(async () => {
+    return this.withLoginLock(() => this.withLock(async () => {
       const namespaceKey = makeHubAccountNamespace(input.hubId, input.accountId)
       const hubId = input.hubId.trim()
       const accountId = input.accountId.trim()
@@ -563,7 +568,7 @@ export class DesktopServerProfileStore {
         encryptedAtRest: true,
         updatedAtMs
       }
-    })
+    }))
   }
 
   /**
@@ -636,6 +641,16 @@ export class DesktopServerProfileStore {
       encryptedAtRest: true,
       updatedAtMs: secret.updatedAtMs
     }
+  }
+
+  /** Which login is stored, also when the keychain cannot open it. Undefined if there is none. */
+  storedDeviceId(ref: DesktopServerNamespaceRef): string | undefined {
+    const namespaceKey = makeHubAccountNamespace(ref.hubId, ref.accountId)
+    const store = this.readCredentialStore()
+    if (!Object.hasOwn(store, namespaceKey)) return undefined
+    const deviceId: unknown = store[namespaceKey]?.deviceId
+    if (typeof deviceId !== 'string' || !deviceId) throw new Error('The stored login does not say which one it is.')
+    return deviceId
   }
 
   async clearSession(

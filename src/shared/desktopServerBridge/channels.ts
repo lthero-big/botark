@@ -12,6 +12,7 @@ export const DESKTOP_SERVER_PROFILE_CHANNELS = {
   saveSession: 'desktop-server:profiles:save-session',
   getSessionStatus: 'desktop-server:profiles:get-session-status',
   clearSession: 'desktop-server:profiles:clear-session',
+  deleteEndedLogin: 'desktop-server:profiles:delete-ended-login',
   proxyRequest: 'desktop-server:profiles:proxy-request',
   refreshSession: 'desktop-server:profiles:refresh-session',
   socket: 'desktop-server:profiles:socket',

@@ -40,9 +40,11 @@ function setup(accessTtlMs: number) {
   const issueWsTicket = vi.fn()
   const refreshSession = vi.fn()
   const clearSession = vi.fn(async () => ({ ok: true, namespaceKey: SCOPE }))
+  const deleteEndedLogin = vi.fn(async () => ({ ok: true, replaced: false }))
   const remove = vi.fn(async () => ({ ok: true, hubId: HUB, purgedNamespaces: [] }))
   const bridge = {
     remove,
+    deleteEndedLogin,
     list: async () => [],
     setActive: async (input: { hubId: string; accountId?: string }) => ({
       ok: true,
@@ -110,7 +112,7 @@ function setup(accessTtlMs: number) {
     wsLastRevokeReason: null,
     notice: null
   })
-  return { issueWsTicket, refreshSession, clearSession, remove }
+  return { issueWsTicket, refreshSession, clearSession, remove, deleteEndedLogin }
 }
 
 function expectLoginKept(clearSession: ReturnType<typeof vi.fn>) {
@@ -199,28 +201,28 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     [403, 'USER_DISABLED'],
     [401, 'REPLAY_DETECTED']
   ])('token refresh: an explicit %s %s still signs out and clears everything', async (statusCode, errorCode) => {
-    const { refreshSession, clearSession } = setup(EXPIRED)
+    const { refreshSession, deleteEndedLogin } = setup(EXPIRED)
     refreshSession.mockResolvedValue({ ok: false, statusCode, errorCode, errorMessage: 'no' })
     await connect()
     const st = useHubConnectionStore.getState()
     expect(st.wsStatus).toBe('revoked')
     expect(st.profiles[0]?.accounts).toEqual([])
     expect(st.scopedData[SCOPE]).toBeUndefined()
-    expect(clearSession).toHaveBeenCalled()
+    expect(deleteEndedLogin).toHaveBeenCalledWith({ hubId: HUB, accountId: ACCOUNT, deviceId: 'dev_1' })
   })
 
   it.each([
     [401, 'DEVICE_REVOKED'],
     [403, 'USER_DISABLED']
   ])('realtime ticket: an explicit %s %s still signs out and clears everything', async (statusCode, errorCode) => {
-    const { issueWsTicket, clearSession } = setup(HOUR)
+    const { issueWsTicket, deleteEndedLogin } = setup(HOUR)
     issueWsTicket.mockResolvedValue({ ok: false, statusCode, errorCode, errorMessage: 'no' })
     await connect()
     const st = useHubConnectionStore.getState()
     expect(st.wsStatus).toBe('revoked')
     expect(st.profiles[0]?.accounts).toEqual([])
     expect(st.scopedData[SCOPE]).toBeUndefined()
-    expect(clearSession).toHaveBeenCalled()
+    expect(deleteEndedLogin).toHaveBeenCalledWith({ hubId: HUB, accountId: ACCOUNT, deviceId: 'dev_1' })
   })
 
   it('realtime ticket: a plain 401 whose refresh gets no answer keeps the login', async () => {
@@ -276,15 +278,15 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
   })
 
   it('a login ended by the Hub: says that it is still stored here until it is deleted, and can retry', async () => {
-    const { clearSession } = setup(HOUR)
+    const { deleteEndedLogin } = setup(HOUR)
     let fail: () => void = () => undefined
-    clearSession.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('EACCES')) }))
+    deleteEndedLogin.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('EACCES')) }))
     const left = () => useHubConnectionStore.getState().profiles[0]
     useHubConnectionStore.getState().handleSessionRevoked(HUB, ACCOUNT, 'device_revoked')
     // Cleared at once, without claiming what is not known yet.
     expect(useHubConnectionStore.getState()).toMatchObject({ wsStatus: 'revoked', activeAccountId: null })
     expect(useHubConnectionStore.getState().scopedData[SCOPE]).toBeUndefined()
-    expect(left()).toMatchObject({ accounts: [], undeletedLogins: [ACCOUNT] })
+    expect(left()).toMatchObject({ accounts: [], undeletedLogins: [{ accountId: ACCOUNT, deviceId: 'dev_1' }] })
     expect(left()?.lastError).toContain('设备授权已被撤销')
     expect(left()?.lastError).not.toContain('凭据')
     expect(useHubConnectionStore.getState().notice?.text).not.toContain('令牌')
@@ -292,19 +294,11 @@ describe('desktop: a Hub that does not answer never ends the login', () => {
     fail()
     await vi.waitFor(() => expect(useHubConnectionStore.getState().notice?.kind).toBe('error'))
     expect(useHubConnectionStore.getState().notice?.text).toContain('重试删除')
-    expect(left()?.undeletedLogins).toEqual([ACCOUNT])
+    expect(left()?.undeletedLogins).toEqual([{ accountId: ACCOUNT, deviceId: 'dev_1' }])
 
     expect(await useHubConnectionStore.getState().deleteEndedLogins('srv_offline')).toBe(true)
-    expect(clearSession).toHaveBeenCalledTimes(2)
+    expect(deleteEndedLogin).toHaveBeenCalledTimes(2)
     expect(left()?.undeletedLogins).toBeUndefined()
-  })
-
-  it('never deletes a newer login of the same account', async () => {
-    const { clearSession } = setup(HOUR)
-    useHubConnectionStore.setState((st) => ({ profiles: st.profiles.map((p) => ({ ...p, undeletedLogins: [ACCOUNT] })) }))
-    expect(await useHubConnectionStore.getState().deleteEndedLogins('srv_offline')).toBe(true)
-    expect(clearSession).not.toHaveBeenCalled()
-    expect(useHubConnectionStore.getState().profiles[0]).toMatchObject({ undeletedLogins: undefined, accounts: [{ accountId: ACCOUNT }] })
   })
 
   it('keeps the status the Hub sent and names other local failures as they are', () => {

@@ -1,6 +1,7 @@
 import {
   SERVER_NOT_REMOVED,
   type DesktopServerAbortScopeInput,
+  type DesktopServerEndedLogin,
   type DesktopServerProfilesBridge,
   type DesktopServerSessionStatusView
 } from '@shared/desktopServerBridge'
@@ -481,6 +482,23 @@ export async function clearDesktopSessionFromMain(
   verifiedVaultScopes.delete(makeScopeKey(hubId, accountId))
   if (activeAccountByHubId.get(hubId) === accountId) activeAccountByHubId.delete(hubId)
   return undefined
+}
+
+/**
+ * Deletes exactly this login, which the Hub has ended. True as well if the account has logged in
+ * again since; that login stays as it is. False if the ended one may still be stored.
+ */
+export async function deleteEndedLoginFromMain(login: DesktopServerEndedLogin): Promise<boolean> {
+  const { hubId, accountId } = login
+  try {
+    const result = await getDesktopServerProfilesBridge()?.deleteEndedLogin(login)
+    if (result?.replaced) return true
+  } catch {
+    return false
+  }
+  verifiedVaultScopes.delete(makeScopeKey(hubId, accountId))
+  if (activeAccountByHubId.get(hubId) === accountId) activeAccountByHubId.delete(hubId)
+  return true
 }
 
 /**

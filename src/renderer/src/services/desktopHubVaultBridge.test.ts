@@ -130,6 +130,7 @@ function makeFakeBridge(opts: {
         }
       )
     }),
+    deleteEndedLogin: vi.fn(async () => ({ ok: true as const, replaced: false })),
     clearSession: vi.fn(async (ref) => ({
       ok: true as const,
       namespaceKey: `${ref.hubId}::${ref.accountId}` as `${string}::${string}`

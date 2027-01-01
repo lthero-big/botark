@@ -206,8 +206,8 @@ import {
   DESKTOP_VAULT_TOKEN_SENTINEL,
   ENDED_LOGIN_NOT_DELETED,
   getDesktopServerProfilesBridge,
+  deleteEndedLoginFromMain,
   isDesktopVaultTokenSentinel,
-  LOGIN_NOT_DELETED,
   migrateAndHydrateDesktopVaultSessions,
   registerDesktopProxyEndpoint,
   removeDesktopProfileFromMain,
@@ -284,8 +284,8 @@ export interface HubServerProfile {
   readonly lastError: string | null
   readonly lastProbedAtMs: number | null
   readonly accounts: readonly PairedAccountSession[]
-  /** Accounts that are gone from the list while their login is not yet known to be deleted here. */
-  readonly undeletedLogins?: readonly string[]
+  /** Logins the Hub has ended that are not yet known to be deleted here. Not just the account: it may log in again. */
+  readonly undeletedLogins?: readonly { readonly accountId: string; readonly deviceId: string }[]
 }
 
 export interface OfflineOutboxItem {
@@ -1094,6 +1094,9 @@ function persistState(state: Pick<HubConnectionStoreState, 'profiles' | 'activeP
     /* ignore storage quota errors */
   }
 }
+
+/** Logins the Hub has confirmed to be logged out while they could not be deleted here. */
+const loggedOutOnHub = new Set<string>()
 
 // Runtime WebSocket & refresh-mutex handles (kept outside serializable Zustand state)
 let activeWs: LiveHubWsHandle | null = null
@@ -2315,6 +2318,10 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
     const bridge = getDesktopServerProfilesBridge()
     if (!bridge) {
       return { ok: true, migratedCount: 0, hydratedCount: 0 }
+    }
+    // Left over from before the restart. The main process knows which login is stored now.
+    for (const { id, undeletedLogins } of get().profiles) {
+      if (undeletedLogins?.length) await get().deleteEndedLogins(id)
     }
     const summary = await migrateAndHydrateDesktopVaultSessions(get().profiles, bridge)
     if (!summary.storageAvailable) {
@@ -6107,8 +6114,13 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
         isOrdinaryWebBrowser() &&
         isSameOriginEndpoint(profile.endpointUrl)
 
-      let confirmed = true
-      try {
+      // Already confirmed when only deleting it here had failed: the Hub would not know this login now.
+      const ended = `${key}::${session.deviceId}`
+      let confirmed = loggedOutOnHub.has(ended)
+      // Ended by the Hub in the meantime: then the page is cleared already and keeps its own retry.
+      const clearedMeanwhile = () => Boolean(getDesktopServerProfilesBridge()) &&
+        !get().profiles.some((p) => p.id === profile.id && p.accounts.some((a) => a.accountId === accountId))
+      if (!confirmed) try {
         await runAuthed<unknown>((auth, _p, liveSession) => {
           if (isCookieTrack) {
             // RHEA-708 v2 §3.2 / NV-ISO-05: Cookie track ALWAYS uses POST /api/hub/v1/auth/logout
@@ -6123,15 +6135,22 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
             ? logoutHubUser(auth)
             : revokeHubDevice(auth, session.deviceId)
         })
+        confirmed = true
+        loggedOutOnHub.add(ended)
       } catch {
-        confirmed = false
+        if (clearedMeanwhile()) return get().deleteEndedLogins(profile.id)
       }
       // Nothing is cleared here before the login is gone, or there would be no way to try again.
-      const kept = await clearDesktopSessionFromMain({ hubId, accountId })
+      // Once the Hub has ended this login, only this one is deleted, not one that replaced it since.
+      const kept = !confirmed
+        ? await clearDesktopSessionFromMain({ hubId, accountId })
+        : await deleteEndedLoginFromMain({ hubId, accountId, deviceId: session.deviceId }) ? undefined : ENDED_LOGIN_NOT_DELETED
       if (kept) {
-        pushNotice('error', confirmed && kept === LOGIN_NOT_DELETED ? ENDED_LOGIN_NOT_DELETED : kept)
+        if (clearedMeanwhile()) return get().deleteEndedLogins(profile.id)
+        pushNotice('error', kept)
         return false
       }
+      loggedOutOnHub.delete(ended)
       clearPendingRefreshAttempt({ hubId, accountId })
       webAuth.notifyLogout({ hubId, accountId })
 
@@ -6542,7 +6561,14 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
                   ...p,
                   connectionState: 'revoked',
                   lastError: revokedLastError,
-                  ...(inMain ? { undeletedLogins: [...new Set([...(p.undeletedLogins ?? []), accountId])] } : {}),
+                  ...(inMain ? {
+                    undeletedLogins: [
+                      ...(p.undeletedLogins ?? []),
+                      ...p.accounts.filter((a) => a.accountId === accountId &&
+                        !p.undeletedLogins?.some((l) => l.accountId === accountId && l.deviceId === a.deviceId)
+                      ).map(({ deviceId }) => ({ accountId, deviceId }))
+                    ]
+                  } : {}),
                   accounts: p.accounts.filter((a) => a.accountId !== accountId)
                 }
           ),
@@ -6555,33 +6581,31 @@ export const useHubConnectionStore = create<HubConnectionStoreState>((set, get, 
       })
       pushNotice('warning', revokedNotice)
       // The Hub has ended this login already, so the page is cleared without waiting for this.
-      const profileId = get().profiles.find((p) => p.hubId === hubId)?.id
-      if (profileId) {
-        if (inMain) void get().deleteEndedLogins(profileId)
-      } else void clearDesktopSessionFromMain({ hubId, accountId })
+      for (const p of get().profiles) {
+        if (inMain && p.hubId === hubId) void get().deleteEndedLogins(p.id)
+      }
     },
 
     deleteEndedLogins: async (profileId) => {
       const find = () => get().profiles.find((p) => p.id === profileId)
       const hubId = find()?.hubId
       let failed = false
-      for (const accountId of hubId ? find()?.undeletedLogins ?? [] : []) {
-        // Logged in again since: what is stored now belongs to the new login.
-        const again = find()?.accounts.some((a) => a.accountId === accountId)
-        if (!again && await clearDesktopSessionFromMain({ hubId: hubId!, accountId })) {
+      for (const { accountId, deviceId } of hubId ? find()?.undeletedLogins ?? [] : []) {
+        // What this page shows does not decide: the main process compares with what is stored.
+        if (!(await deleteEndedLoginFromMain({ hubId: hubId!, accountId, deviceId }))) {
           failed = true
           continue
         }
         updateAndPersist((st) => ({
           profiles: st.profiles.map((p) => {
             if (p.hubId !== hubId) return p
-            const left = p.undeletedLogins?.filter((id) => id !== accountId)
+            const left = p.undeletedLogins?.filter((l) => l.accountId !== accountId || l.deviceId !== deviceId)
             return { ...p, undeletedLogins: left?.length ? left : undefined }
           })
         }))
       }
       if (failed) {
-        pushNotice('error', '这台电脑没能删除本机保存的登录信息。请检查磁盘空间后，在服务器设置里点“重试删除”。')
+        pushNotice('error', '服务器上的登录已经结束，但这台电脑没能删除本机保存的登录信息。请检查磁盘空间后，在服务器设置里点“重试删除”。')
       }
       return !failed
     },

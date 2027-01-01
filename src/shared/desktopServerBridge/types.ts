@@ -33,6 +33,11 @@ export interface DesktopServerNamespaceRef {
   readonly accountId: string
 }
 
+/** Every login gets a new device from the Hub. Its session changes with every refresh. */
+export interface DesktopServerEndedLogin extends DesktopServerNamespaceRef {
+  readonly deviceId: string
+}
+
 export interface DesktopServerSessionCredentialInput {
   readonly hubId: string
   readonly accountId: string
@@ -218,6 +223,8 @@ export interface DesktopHubProxyResponse {
   readonly errorMessage?: string
   readonly errorDetails?: Record<string, unknown>
   readonly sessionUpdated?: DesktopServerSessionStatusView
+  /** The Hub did what was asked, but this computer could not delete the login that ended with it. */
+  readonly localErrorCode?: 'login_not_deleted'
 }
 
 export interface DesktopHubRefreshSessionInput {
@@ -296,6 +303,11 @@ export interface DesktopServerProfilesBridge {
   saveSession(input: DesktopServerSessionCredentialInput): Promise<DesktopServerSessionStatusView>
   getSessionStatus(ref: DesktopServerNamespaceRef): Promise<DesktopServerSessionStatusView>
   clearSession(ref: DesktopServerNamespaceRef): Promise<{ ok: true; namespaceKey: HubAccountNamespaceKey }>
+  /**
+   * Deletes one login the Hub has ended. `replaced` means that the account has logged in again
+   * since; then nothing was touched. Rejects if the login is still stored.
+   */
+  deleteEndedLogin(login: DesktopServerEndedLogin): Promise<{ ok: true; replaced: boolean }>
   proxyRequest(input: DesktopHubProxyRequestInput): Promise<DesktopHubProxyResponse>
   refreshSession(input: DesktopHubRefreshSessionInput): Promise<DesktopHubRefreshSessionResult>
   issueWsTicket(ref: DesktopServerNamespaceRef): Promise<

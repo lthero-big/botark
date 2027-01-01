@@ -687,6 +687,7 @@ const bridge: BotHubBridge = {
     saveSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.saveSession, input),
     getSessionStatus: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.getSessionStatus, ref),
     clearSession: (ref) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.clearSession, ref),
+    deleteEndedLogin: (login) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.deleteEndedLogin, login),
     proxyRequest: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.proxyRequest, input),
     refreshSession: (input) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.refreshSession, input),
     socket: (command) => ipcRenderer.invoke(DESKTOP_SERVER_PROFILE_CHANNELS.socket, command),
